@@ -493,7 +493,7 @@ func observedBatteryState(battery object, reported string) string {
 		if reported == "Charging" {
 			current, currentKnown := battery["ma"].(float64)
 			average, averageKnown := battery["avgMa"].(float64)
-			// This M3A gauge reports a positive current while charging.
+			// The legacy battery gauge reports a positive current while charging.
 			if currentKnown && current < -50 && (!averageKnown || average < -50) {
 				return "Discharging"
 			}

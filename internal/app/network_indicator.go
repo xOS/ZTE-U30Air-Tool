@@ -177,7 +177,7 @@ func readCellularLEDLink(ctx context.Context, command commandFunc) cellularLEDLi
 	if len(native) != 0 {
 		rat = networkLEDRAT(native[1])
 	}
-	// This single-SIM M3A reports NR_NSA in the modem property while the
+	// The legacy single-SIM driver reports NR_NSA in the modem property while the
 	// Android default mobile network can still be described as LTE.
 	if rat != "5g" {
 		if mode, err := command(ctx, "/system/bin/getprop", "gsm.network.type"); err == nil {

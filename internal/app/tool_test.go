@@ -53,7 +53,7 @@ func TestBatteryAlertsThresholdsAndDeduplication(t *testing.T) {
 	defer server.Close()
 
 	a := &app{client: server.Client(), dir: t.TempDir(), config: settings{
-		Server: server.URL, Key: "fixture", Device: "M3A", Battery: defaultBatteryPolicy,
+		Server: server.URL, Key: "fixture", Device: "测试设备", Battery: defaultBatteryPolicy,
 	}}
 	var state batteryCheckpoint
 	check := func(level float64, pushes int32) {
@@ -122,7 +122,7 @@ func TestMediaTekQoSResponse(t *testing.T) {
 func TestClientHostsFile(t *testing.T) {
 	c := clientSettings{path: filepath.Join(t.TempDir(), "dhcp-hosts")}
 	state := map[string]clientPreference{"02:01:02:03:04:05": {Name: "客厅设备", FixedIP: "192.168.43.50"}}
-	legacy := "02:01:02:03:04:05,192.168.43.50\n# M3A-Tool 02:01:02:03:04:05 {\"name\":\"客厅设备\",\"fixedIP\":\"192.168.43.50\"}\n"
+	legacy := "02:01:02:03:04:05,192.168.43.50\n# ZTE-U30Air-Tool 02:01:02:03:04:05 {\"name\":\"客厅设备\",\"fixedIP\":\"192.168.43.50\"}\n"
 	if err := os.WriteFile(c.path, []byte(legacy), 0644); err != nil {
 		t.Fatal(err)
 	}

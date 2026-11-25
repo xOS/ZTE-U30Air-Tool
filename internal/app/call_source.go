@@ -13,7 +13,7 @@ import (
 
 const defaultCallDB = "/data/user/0/com.android.providers.contacts/databases/calllog.db"
 
-// Transaction 32 is ITelephony.getCallStateForSlot on the M3A Android 11 firmware.
+// Transaction 32 is ITelephony.getCallStateForSlot on the legacy Android 11 ABI.
 var callStateParcel = regexp.MustCompile(`Result: Parcel\(00000000 0000000([012])\b`)
 
 type ringingCall struct {

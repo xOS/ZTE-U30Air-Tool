@@ -317,7 +317,7 @@ func (c *batteryIndicator) applyLocked(next string) error {
 		c.level = next
 		return nil
 	}
-	// On M3A the vendor uses the channel named blue for the orange die.
+	// The legacy LED driver uses the channel named blue for the orange die.
 	selected := "blue"
 	if next == "red" {
 		selected = "red"

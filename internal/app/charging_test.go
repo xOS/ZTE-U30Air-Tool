@@ -177,7 +177,7 @@ func TestChargeNoticeRetriesUntilAcknowledged(t *testing.T) {
 	defer server.Close()
 	a := &app{client: server.Client()}
 	a.charge.pending = &chargeNotice{title: "已暂停充电 · 外部供电", body: "当前电量：80%"}
-	config := settings{Server: server.URL, Key: "test-device", Device: "M3A", Charging: defaultChargePolicy}
+	config := settings{Server: server.URL, Key: "test-device", Device: "测试设备", Charging: defaultChargePolicy}
 	config.Charging.Enabled = true
 	if err := a.sendChargeNotice(config); err == nil || a.charge.pending == nil {
 		t.Fatalf("failed notification should remain queued: %v", err)
@@ -186,7 +186,7 @@ func TestChargeNoticeRetriesUntilAcknowledged(t *testing.T) {
 	if err := a.sendChargeNotice(config); err != nil || a.charge.pending != nil {
 		t.Fatalf("acknowledged notification should leave the queue: %v", err)
 	}
-	if push["group"] != "ZTE-U30Air-Tool 充电" || push["title"] != "M3A · 已暂停充电 · 外部供电" || push["body"] != "当前电量：80%" {
+	if push["group"] != "ZTE-U30Air-Tool 充电" || push["title"] != "测试设备 · 已暂停充电 · 外部供电" || push["body"] != "当前电量：80%" {
 		t.Fatalf("unexpected Bark content: %v", push)
 	}
 }

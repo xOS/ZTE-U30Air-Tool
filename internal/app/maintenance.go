@@ -104,7 +104,7 @@ func (u *webUI) upload(w http.ResponseWriter, r *http.Request) {
 	cmd := 222
 	name := "config.txt"
 	if ticket.kind == "firmware" {
-		if err := checkM3AFirmware(file, size); err != nil {
+		if err := checkLegacyFirmware(file, size); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -125,10 +125,10 @@ func (u *webUI) upload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, object{"code": 200, "ok": true})
 }
 
-func checkM3AFirmware(file io.ReaderAt, size int64) error {
+func checkLegacyFirmware(file io.ReaderAt, size int64) error {
 	z, err := zip.NewReader(file, size)
 	if err != nil {
-		return fmt.Errorf("M3A 升级文件必须是完整 ZIP")
+		return fmt.Errorf("升级文件必须是完整 ZIP")
 	}
 	count := 0
 	matches := false
@@ -162,7 +162,7 @@ func checkM3AFirmware(file io.ReaderAt, size int64) error {
 		}
 	}
 	if count != 1 || !matches {
-		return fmt.Errorf("升级包无法确认适用 M3A，请使用包含 M3A 型号元数据的原厂 OTA ZIP")
+		return fmt.Errorf("升级包未包含受支持的设备型号元数据")
 	}
 	return nil
 }
@@ -229,7 +229,7 @@ func (s stockAPI) backup(ctx context.Context, password string) (object, error) {
 	if name == "" {
 		return nil, fmt.Errorf("原厂未返回备份文件")
 	}
-	return s.download(ctx, password, "setuploaddataback", object{"cmd": 223, "backup_file": name}, "M3A-backup.txt")
+	return s.download(ctx, password, "setuploaddataback", object{"cmd": 223, "backup_file": name}, "ZTE-U30Air-backup.txt")
 }
 
 func (s stockAPI) download(ctx context.Context, password, endpoint string, fields object, filename string) (object, error) {

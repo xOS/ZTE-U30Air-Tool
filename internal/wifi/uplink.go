@@ -70,7 +70,7 @@ func supplicantUplink(ctx context.Context, command string) error {
 }
 
 func setFirmwareWifiAutoJoin(ctx context.Context, enabled bool) error {
-	// The M3A Android 11 shell has no auto-join command. Check the exact Binder
+	// The legacy Android 11 shell has no auto-join command. Check the exact Binder
 	// interface JAR before using the transaction for IWifiManager.allowAutojoinGlobal.
 	const framework = "/apex/com.android.wifi/javalib/framework-wifi.jar"
 	const verified = "12dc9b1d85071d1c5084a9f2b8484b8e4dcd803c1113b9e6d9c09308557ed0b2"

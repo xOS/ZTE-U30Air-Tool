@@ -174,7 +174,7 @@ func TestCallWorkerDeliversNewEvents(t *testing.T) {
 			return nil, fmt.Errorf("unexpected command: %s", command)
 		}
 	}
-	a := &app{dir: t.TempDir(), client: server.Client(), config: settings{Key: "fake", Server: server.URL, Device: "M3A"}}
+	a := &app{dir: t.TempDir(), client: server.Client(), config: settings{Key: "fake", Server: server.URL, Device: "测试设备"}}
 	a.calls.wake = make(chan struct{}, 1)
 	changes := make(chan struct{}, 1)
 	signals := make(chan callSignal, 4)
@@ -209,11 +209,11 @@ func TestCallWorkerDeliversNewEvents(t *testing.T) {
 	start := time.Now().UnixMilli()
 	signals <- callSignal{ringing: true, at: start}
 	signals <- callSignal{ringing: true, at: start + 15}
-	expect("M3A · 来电", "12345")
+	expect("测试设备 · 来电", "12345")
 	signals <- callSignal{ringing: false, at: start + 2500}
 	newMissed.Store(true)
 	changes <- struct{}{}
-	expect("M3A · 未接来电", "未知或隐藏号码")
+	expect("测试设备 · 未接来电", "未知或隐藏号码")
 	if err := a.setCallAlertPolicy(object{"enabled": false}); err != nil || a.callAlertStatus()["enabled"] != false {
 		t.Fatalf("call switch did not disable worker: %v", err)
 	}

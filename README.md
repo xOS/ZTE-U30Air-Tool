@@ -1,8 +1,8 @@
 # ZTE-U30Air-Tool
 
-KT-M3A-Tool 的独立中兴版，目标设备是 ZTE U30 Air（`U30Air`、`ums9620`、Android 13、arm64）。开发期间读取到的原厂固件为 `U30Air_ABSSV1.0.0B14`。
+适配中兴 ZTE U30 Air（`U30Air`、`ums9620`、Android 13、arm64）。已验证的原厂固件为 `U30Air_ABSSV1.0.0B14`。
 
-沿用 KT-M3A-Tool 的 HTML、样式、图标、脚本和 WASM。后端将原有页面契约转换为中兴原厂的 Goform 接口。登录使用中兴原厂管理员密码，版本使用独立的 Magisk 模块 ID 和 `/data/adb/ZTE-U30Air-Tool` 数据目录。
+控制台通过中兴 Goform 和设备系统接口管理 U30 Air。登录使用中兴原厂管理员密码。Magisk 模块 ID 为 `ZTE-U30Air-Tool`，设置保存在 `/data/adb/ZTE-U30Air-Tool`。
 
 ## 构建
 
@@ -13,7 +13,7 @@ go test ./...
 sh scripts/build-module.sh
 ```
 
-生成 `dist/ZTE-U30Air-Tool-v1.10.3.zip`。在 U30 Air 上通过 Magisk 安装，管理端口为 `8899`。厂商登录接口默认使用设备本机的 `127.0.0.1:8080`。
+生成 `dist/ZTE-U30Air-Tool-v1.10.4.zip`。在 U30 Air 上通过 Magisk 安装，管理端口为 `8899`。厂商登录接口默认使用设备本机的 `127.0.0.1:8080`。
 
 从 `KT-U30Air-Tool` 安装升级时，模块迁移原有设置、通知进度和浏览器会话，再停用旧模块。导出的旧版通知备份也可继续恢复。
 

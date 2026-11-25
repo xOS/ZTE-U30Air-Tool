@@ -107,7 +107,7 @@ function finishSignOut() {
 
 function checkSession(response) {
   if (password !== sessionMarker || signingOut ||
-      response.status !== 401 || response.headers.get('X-M3A-Session') !== 'expired') return;
+      response.status !== 401 || response.headers.get('X-ZTE-Session') !== 'expired') return;
   signingOut = true;
   finishSignOut();
 }

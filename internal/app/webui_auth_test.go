@@ -17,7 +17,7 @@ func TestWebUILoginChecksFactoryStatus(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		// M3A firmware reports success on /set cmd 1 even for a wrong password.
+		// The firmware fixture reports success on /set cmd 1 even for a wrong password.
 		if r.URL.Path == "/set" && stockInt(payload, "cmd") == 1 {
 			writeJSON(w, http.StatusOK, object{"code": 200})
 			return

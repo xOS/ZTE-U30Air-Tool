@@ -113,7 +113,7 @@ func TestWebSessionSurvivesRestartAndFactoryOutageUntilLogout(t *testing.T) {
 	}
 	restarted := newUI()
 	if result := call(restarted, "ui-diagnostics", sessionMarker, cookie); result.Code != 503 ||
-		result.Header().Get("X-M3A-Session") != "" {
+		result.Header().Get("X-ZTE-Session") != "" {
 		t.Fatalf("a cold factory outage was treated as logout: %d", result.Code)
 	}
 	unavailable.Store(false)
@@ -132,7 +132,7 @@ func TestWebSessionSurvivesRestartAndFactoryOutageUntilLogout(t *testing.T) {
 	}
 	restarted = newUI()
 	if result := call(restarted, "ui-diagnostics", sessionMarker, cookie); result.Code != 401 ||
-		result.Header().Get("X-M3A-Session") != "expired" {
+		result.Header().Get("X-ZTE-Session") != "expired" {
 		t.Fatal("a revoked session survived restart")
 	}
 	if call(restarted, "ui-diagnostics", sessionMarker, second).Code != 200 {
@@ -142,7 +142,7 @@ func TestWebSessionSurvivesRestartAndFactoryOutageUntilLogout(t *testing.T) {
 	credential.Store("changed-fixture")
 	restarted.authUntil = time.Time{}
 	if result := call(restarted, "ui-diagnostics", sessionMarker, second); result.Code != 401 ||
-		result.Header().Get("X-M3A-Session") != "expired" {
+		result.Header().Get("X-ZTE-Session") != "expired" {
 		t.Fatal("changing the administrator password did not revoke the old session")
 	}
 }

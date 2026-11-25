@@ -52,7 +52,7 @@ func TestForwardOnlyNewInboxAndRetryOnBarkFailure(t *testing.T) {
 	}))
 	defer service.Close()
 	a := &app{dir: dir, db: sms.DB{Tool: sqlite, Path: database}, client: service.Client(), wake: make(chan struct{}, 1)}
-	if err := a.save(settings{Server: service.URL, Key: "synthetic-key", Enabled: true, Device: "M3A", Prefix: "新短信", Interval: 15}, false); err != nil {
+	if err := a.save(settings{Server: service.URL, Key: "synthetic-key", Enabled: true, Device: "测试设备", Prefix: "新短信", Interval: 15}, false); err != nil {
 		t.Fatal(err)
 	}
 	if a.delivery.Cursor != (sms.Position{Date: 100, ID: 5}) {
@@ -70,7 +70,7 @@ func TestForwardOnlyNewInboxAndRetryOnBarkFailure(t *testing.T) {
 	got := payloads[1]
 	payloadMu.Unlock()
 	if got["device_key"] != "synthetic-key" || got["body"] != "一行|\n二行" ||
-		got["title"] != "M3A 新短信 · 测试号码" {
+		got["title"] != "测试设备 新短信 · 测试号码" {
 		t.Fatalf("incorrect message encoding: %+v", got)
 	}
 	if _, _, err := a.process(); err != nil {

@@ -36,7 +36,7 @@ func TestZTENotificationBackupRoundTrip(t *testing.T) {
 	if saved.Key != original.Key || saved.Device != original.Device || saved.Battery != original.Battery || saved.Charging != original.Charging {
 		t.Fatalf("restored settings differ: %+v", saved)
 	}
-	wrongModule := strings.Replace(string(backup), "ZTE-U30Air-Tool", "KT-M3A-Tool", 1)
+	wrongModule := strings.Replace(string(backup), "ZTE-U30Air-Tool", "unrelated-module", 1)
 	if err := a.restoreNotificationSettings(strings.NewReader(wrongModule)); err == nil {
 		t.Fatal("accepted another module's backup")
 	}

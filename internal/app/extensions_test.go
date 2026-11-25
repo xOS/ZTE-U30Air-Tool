@@ -149,10 +149,10 @@ func otaFixture(t *testing.T, device string) []byte {
 func TestMaintenanceOneTimeUploadAndFactoryMultipart(t *testing.T) {
 	good := otaFixture(t, "k6877v1_64_mifi_m3")
 	bad := otaFixture(t, "m2a")
-	if checkM3AFirmware(bytes.NewReader(bad), int64(len(bad))) == nil {
+	if checkLegacyFirmware(bytes.NewReader(bad), int64(len(bad))) == nil {
 		t.Fatal("wrong target accepted")
 	}
-	if err := checkM3AFirmware(bytes.NewReader(good), int64(len(good))); err != nil {
+	if err := checkLegacyFirmware(bytes.NewReader(good), int64(len(good))); err != nil {
 		t.Fatal(err)
 	}
 	var requests atomic.Int32

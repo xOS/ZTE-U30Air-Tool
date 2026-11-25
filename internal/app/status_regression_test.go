@@ -28,9 +28,9 @@ func TestCellularStatusUsesFactoryLinkAndMode(t *testing.T) {
 }
 
 func TestHotspotStatusUsesActiveChannelAndPreservesSSID(t *testing.T) {
-	status := parseHotspotStatus("state=ENABLED\r\nfreq=5745\nchannel=149\nssid[0]=M3A=WiFi \nieee80211ax=1\nieee80211n=1\nieee80211ac=1\n")
+	status := parseHotspotStatus("state=ENABLED\r\nfreq=5745\nchannel=149\nssid[0]=测试设备=WiFi \nieee80211ax=1\nieee80211n=1\nieee80211ac=1\n")
 	if status["state"] != "ENABLED" || status["freq"] != 5745 || status["channel"] != 149 ||
-		status["ssid"] != "M3A=WiFi " || status["standard"] != "Wi-Fi 6" {
+		status["ssid"] != "测试设备=WiFi " || status["standard"] != "Wi-Fi 6" {
 		t.Fatalf("incorrect active Wi-Fi status: %v", status)
 	}
 	if disabled := parseHotspotStatus("state=DISABLED\nfreq=0\n"); disabled["state"] != "DISABLED" || disabled["freq"] != nil {
@@ -39,7 +39,7 @@ func TestHotspotStatusUsesActiveChannelAndPreservesSSID(t *testing.T) {
 }
 
 func TestHotspotSecurityDistinguishesActiveEncryptionModes(t *testing.T) {
-	const header = "bssid=02:12:34:56:78:9a\nssid=M3A\n"
+	const header = "bssid=02:12:34:56:78:9a\nssid=测试设备\n"
 	for _, test := range []struct{ config, want string }{
 		{header + "wpa=2\nkey_mgmt=WPA-PSK SAE\npassphrase=ignored\n", "WPA2/WPA3"},
 		{header + "wpa=2\nkey_mgmt=WPA-PSK\n", "WPA2"},

@@ -125,7 +125,7 @@ func exchangeAT(ctx context.Context, path, command string) (string, error) {
 func exchangeATContext(ctx context.Context, path, command string) (string, error) {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
 	if err != nil {
-		return "", fmt.Errorf("M3A 的 AT 通道不可用")
+		return "", fmt.Errorf("设备的 AT 通道不可用")
 	}
 	defer conn.Close()
 	deadline, _ := ctx.Deadline()
@@ -156,7 +156,7 @@ func exchangeATContext(ctx context.Context, path, command string) (string, error
 	if len(lines) > 0 {
 		return strings.Join(lines, "\n"), nil
 	}
-	return "", fmt.Errorf("M3A 基带未应答，请核对原厂 AT 开关")
+	return "", fmt.Errorf("基带未应答，请核对原厂 AT 开关")
 }
 
 func (u *webUI) zteModemQoS(ctx context.Context, rat, slot string) []object {

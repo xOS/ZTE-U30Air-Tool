@@ -39,17 +39,17 @@ func (s stockAPI) call(ctx context.Context, method string, password string, fiel
 	req.Header.Set("Content-Type", "application/json")
 	res, err := s.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("无法访问 M3A 原厂管理接口")
+		return nil, fmt.Errorf("无法访问 原厂管理接口")
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("M3A 原厂管理接口返回 HTTP %d", res.StatusCode)
+		return nil, fmt.Errorf("原厂管理接口返回 HTTP %d", res.StatusCode)
 	}
 	var result object
 	decoder := json.NewDecoder(io.LimitReader(res.Body, 2<<20))
 	decoder.UseNumber()
 	if decoder.Decode(&result) != nil || result == nil {
-		return nil, fmt.Errorf("M3A 原厂管理接口返回无效数据")
+		return nil, fmt.Errorf("原厂管理接口返回无效数据")
 	}
 	return result, nil
 }

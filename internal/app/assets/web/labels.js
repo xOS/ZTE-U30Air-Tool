@@ -1,8 +1,6 @@
 const projectName = 'ZTE-U30Air-Tool';
 const headerTitle = 'ZTE-U30 Air';
 const replacements = [
-  ['KT-M3A-Tool', projectName],
-  ['KT-M3A 随身WiFi', headerTitle],
   ['粘贴钉钉机器人的完整 Webhook 地址', 'https://api.day.app/你的设备密钥'],
   ['地址只保存在设备中，保存后不回显。', '粘贴 Bark App 中复制的完整地址，包含服务器和设备密钥。'],
   ['机器人使用关键词校验时，请在钉钉中添加相同关键词。', '通知前缀会显示在每条 Bark 通知的标题。'],
@@ -51,6 +49,7 @@ const actionLabels = new Map([
   ['保存设备设置', '保存设置'],
 ]);
 function translate(s) {
+  s = s.replace(/\bKT-[A-Z0-9]+-Tool\b/g, projectName).replace(/\bKT-[A-Z0-9]+ 随身WiFi/g, headerTitle);
   for (const [before, after] of replacements) s = s.replaceAll(before, after);
   return s;
 }

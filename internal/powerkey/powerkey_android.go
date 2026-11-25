@@ -119,7 +119,7 @@ func Run(ctx context.Context) error {
 			return nil
 		}
 		if poll[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
-			return errors.New("M3A keypad disconnected")
+			return errors.New("device keypad disconnected")
 		}
 		if poll[0].Revents&unix.POLLIN != 0 {
 			var raw [eventSize]byte
@@ -135,7 +135,7 @@ func Run(ctx context.Context) error {
 					return err
 				}
 				if n != eventSize {
-					return errors.New("incomplete M3A keypad event")
+					return errors.New("incomplete device keypad event")
 				}
 				kind := binary.LittleEndian.Uint16(raw[16:])
 				code := binary.LittleEndian.Uint16(raw[18:])

@@ -7,15 +7,13 @@ import (
 )
 
 const (
-	ID               = "ZTE-U30Air-Tool"
-	PreviousID       = "KT-U30Air-Tool"
-	StateDir         = "/data/adb/" + ID
-	RenamedStateDir  = "/data/adb/" + PreviousID
-	PreviousStateDir = "/data/adb/M3A-Tool"
-	LegacyStateDir   = "/data/adb/m3a_bark_sms"
-	HotspotDir       = "/data/misc/zte-u30air-tool"
-	ClientHosts      = HotspotDir + "/dhcp-hosts"
-	DNSHosts         = HotspotDir + "/dns-hosts"
+	ID              = "ZTE-U30Air-Tool"
+	PreviousID      = "KT-U30Air-Tool"
+	StateDir        = "/data/adb/" + ID
+	RenamedStateDir = "/data/adb/" + PreviousID
+	HotspotDir      = "/data/misc/zte-u30air-tool"
+	ClientHosts     = HotspotDir + "/dhcp-hosts"
+	DNSHosts        = HotspotDir + "/dns-hosts"
 )
 
 func BundledCorePath(exe, binDir, core string) bool {

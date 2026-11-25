@@ -152,11 +152,7 @@ func setOpenListPort(path string, port int) error {
 	}
 	relocated := false
 	if path == filepath.Join(moduleinfo.StateDir, "openlist", "data", "config.json") {
-		for _, previous := range []string{moduleinfo.RenamedStateDir, moduleinfo.PreviousStateDir, moduleinfo.LegacyStateDir} {
-			if relocateOpenListPaths(cfg, previous, moduleinfo.StateDir) {
-				relocated = true
-			}
-		}
+		relocated = relocateOpenListPaths(cfg, moduleinfo.RenamedStateDir, moduleinfo.StateDir)
 	}
 	scheme := map[string]json.RawMessage{}
 	if raw := cfg["scheme"]; raw != nil {

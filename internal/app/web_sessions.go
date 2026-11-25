@@ -215,7 +215,7 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
 }
 
 func expireSession(w http.ResponseWriter) {
-	w.Header().Set("X-M3A-Session", "expired")
+	w.Header().Set("X-ZTE-Session", "expired")
 }
 
 func (s stockAPI) localAdminPassword(ctx context.Context) (string, error) {

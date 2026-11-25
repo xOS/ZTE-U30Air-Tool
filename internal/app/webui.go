@@ -592,7 +592,7 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			if u.stock.zte != nil {
 				data, err = u.diagnosticDownload()
 			} else {
-				data, err = u.stock.download(r.Context(), password, "mtkloggerpath", object{"cmd": 402}, "M3A-logs.zip")
+				data, err = u.stock.download(r.Context(), password, "mtkloggerpath", object{"cmd": 402}, "ZTE-U30Air-logs.zip")
 			}
 		default:
 			err = fmt.Errorf("未知的维护文件类型")
