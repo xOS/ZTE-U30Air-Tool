@@ -57,6 +57,7 @@ func (a *app) saveLocked(config settings, clearKey bool) error {
 	config.Battery = a.config.Battery
 	config.Charging = a.config.Charging
 	config.Calls = a.config.Calls
+	config.ClientAlerts = a.config.ClientAlerts
 	if a.config.Key == "" && config.callPolicy().Enabled {
 		config.Calls = &callAlertPolicy{Enabled: true, Epoch: time.Now().UnixNano()}
 	}

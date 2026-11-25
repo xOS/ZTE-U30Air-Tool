@@ -119,6 +119,7 @@ func Run() {
 	ui.firewall.dnsPath = firewallDNSFile
 	ui.firewall.wake = make(chan struct{}, 1)
 	ui.batteryLED.initialize(*dir)
+	ui.physicalKeys = powerkey.New(filepath.Join(*dir, "physical-keys.json"))
 	ui.networkLED.zte = ui.stock.zte
 	ui.networkLED.zteWiFi, ui.networkLED.zteCellular = zteNetworkLEDGroups(zteB14)
 	ui.networkLED.initialize(*dir)
@@ -162,8 +163,10 @@ func Run() {
 	}
 	go a.worker(smsCtx, dbwatch.Watch(smsCtx, a.db.Path))
 	if runtime.GOOS == "android" {
+		go ui.preloadInternetAPNs(smsCtx)
 		calls := deviceCallLog{path: defaultCallDB, sqlite: *tool, run: ui.runner(), zte: true, voice: ui.zteVoiceCall}
 		go a.callWorker(smsCtx, calls, dbwatch.Watch(smsCtx, calls.path), watchCallSignals)
+		go ui.clientAlertWorker(smsCtx)
 	}
 	go a.batteryWorker()
 	go ui.tailscale.Restore()
@@ -190,8 +193,8 @@ func Run() {
 	defer cancelKey()
 	var keyWorker sync.WaitGroup
 	keyWorker.Go(func() {
-		if err := powerkey.Run(keyCtx); err != nil {
-			log.Printf("无法接管电源键，继续使用原厂按键：%v", err)
+		if err := ui.physicalKeys.Run(keyCtx); err != nil {
+			log.Printf("无法接管机身按键，继续使用原厂按键：%v", err)
 		}
 	})
 	go a.chargeWorker(stop, chargeDone)

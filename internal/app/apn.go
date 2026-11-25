@@ -5,6 +5,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -52,7 +53,7 @@ func (u *webUI) apnView(ctx context.Context, stock object) object {
 		add(asObject(row))
 	}
 	if len(rows) == 0 || (active != "" && !hasActive) {
-		for _, row := range u.androidInternetAPNs(ctx, stockText(base, "simselect")) {
+		for _, row := range u.cachedInternetAPNs(ctx, stockText(base, "simselect")) {
 			add(row)
 		}
 	}
@@ -61,6 +62,81 @@ func (u *webUI) apnView(ctx context.Context, stock object) object {
 	}
 	base["apnlist"] = rows
 	return base
+}
+
+type apnCache struct {
+	mu    sync.Mutex
+	slots [2]apnSnapshot
+}
+
+type apnSnapshot struct {
+	rows  []object
+	until time.Time
+	done  chan struct{}
+}
+
+func (u *webUI) cachedInternetAPNs(ctx context.Context, slot string) []object {
+	if u.stock.zte == nil {
+		return u.androidInternetAPNs(ctx, slot)
+	}
+	index, err := strconv.Atoi(slot)
+	if err != nil || index < 0 || index >= len(u.apnCache.slots) {
+		return nil
+	}
+	cache := &u.apnCache
+	cache.mu.Lock()
+	entry := &cache.slots[index]
+	if time.Now().Before(entry.until) {
+		rows := entry.rows
+		cache.mu.Unlock()
+		return rows
+	}
+	if entry.done == nil {
+		entry.done = make(chan struct{})
+		go u.refreshInternetAPNs(context.WithoutCancel(ctx), slot, index)
+	}
+	rows, done := entry.rows, entry.done
+	cache.mu.Unlock()
+	if len(rows) > 0 {
+		return rows
+	}
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-done:
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		return entry.rows
+	}
+}
+
+func (u *webUI) refreshInternetAPNs(ctx context.Context, slot string, index int) {
+	rows := u.androidInternetAPNs(ctx, slot)
+	cache := &u.apnCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	entry := &cache.slots[index]
+	if len(rows) > 0 {
+		entry.rows, entry.until = rows, time.Now().Add(5*time.Minute)
+	} else {
+		entry.until = time.Now().Add(15 * time.Second)
+	}
+	close(entry.done)
+	entry.done = nil
+}
+
+func (u *webUI) preloadInternetAPNs(ctx context.Context) {
+	probe, cancel := context.WithTimeout(ctx, time.Second)
+	output, err := u.runner()(probe, getpropPath, "gsm.sim.state")
+	cancel()
+	if err != nil {
+		return
+	}
+	for index, state := range strings.Split(strings.TrimSpace(string(output)), ",") {
+		if state == "LOADED" || state == "READY" {
+			u.cachedInternetAPNs(ctx, strconv.Itoa(index))
+		}
+	}
 }
 
 func (u *webUI) androidInternetAPNs(ctx context.Context, slot string) []object {

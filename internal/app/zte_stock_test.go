@@ -273,3 +273,49 @@ func TestZTENativeATReply(t *testing.T) {
 		t.Fatal("invalid parcel length accepted")
 	}
 }
+
+func TestZTECurrentClientLimitAgreesAcrossWiFiViews(t *testing.T) {
+	raw := object{"MAX_Access_num": "16"}
+	zteMergeAP(raw, object{"ApMaxStationNumber": "7"})
+	view := zteBase(raw)
+	for _, key := range []string{"ap_max_clients", "ap_max_clients_supported", "wifi_max_num"} {
+		if got := stockInt(view, key); got != 7 {
+			t.Errorf("%s = %d; want active AP limit 7", key, got)
+		}
+	}
+}
+
+func TestZTEBandWriteAcceptsFirmwareAutomaticReadback(t *testing.T) {
+	var selection string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+			return
+		}
+		write := func(body string) { _, _ = w.Write([]byte(body)) }
+		switch r.Form.Get("cmd") {
+		case zteBandsFields:
+			if selection == "" {
+				write(`{"frequency_support_4g":[1,3,41],"lte_band_lock":"3,41","frequency_support_5g":[41,78],"nr_band_lock":"41,78"}`)
+			} else {
+				write(`{"frequency_support_4g":[1,3,41],"lte_band_lock":"","frequency_support_5g":[41,78],"nr_band_lock":"41,78"}`)
+			}
+		case "wa_inner_version,cr_version":
+			write(`{"wa_inner_version":"web","cr_version":"modem"}`)
+		case "RD":
+			write(`{"RD":"challenge"}`)
+		default:
+			if r.Form.Get("goformId") != "LTE_BAND_LOCK" {
+				t.Errorf("unexpected request %v", r.Form)
+			}
+			selection = r.Form.Get("lte_band_lock")
+			write(`{"result":"success"}`)
+		}
+	}))
+	defer server.Close()
+	z := &zteAPI{base: server.URL, client: server.Client()}
+	result, err := z.writeBandSettings(t.Context(), object{"rat": "lte", "bands": []any{"1", "3", "41"}})
+	if err != nil || selection != "1,3,41" || len(result["lteLocked"].([]string)) != 0 || len(result["nrLocked"].([]string)) != 2 {
+		t.Fatalf("unexpected saved configuration %q: %v (%v)", selection, result, err)
+	}
+}

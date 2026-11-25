@@ -64,9 +64,25 @@ func zteDHCPRange(gateway, mask, first, last, lease string) (string, error) {
 func (u *webUI) clientReservationStatus(ctx context.Context) (bool, string) {
 	if u.stock.zte != nil {
 		if !strings.Contains(statefile.ReadText(dnsmasqConfigPath), hotspotDHCPDirective) {
-			return false, "unavailable"
+			return false, "framework"
 		}
 		return reservationStatusOn(ctx, u.runner(), zteLAN)
 	}
 	return reservationStatus(ctx, u.runner())
+}
+
+// Report the active bridge network. An unverified or stale DHCP pool is omitted.
+func zteStaticIPv4Settings(view object, subnet *net.IPNet) object {
+	if subnet == nil || subnet.IP.To4() == nil || len(subnet.Mask) != net.IPv4len {
+		return nil
+	}
+	gateway := subnet.IP.To4().String()
+	data := object{"gateway": gateway, "mask": net.IP(subnet.Mask).String(), "dns": gateway}
+	first, firstErr := netip.ParseAddr(stockText(view, "dhcp_start"))
+	last, lastErr := netip.ParseAddr(stockText(view, "dhcp_end"))
+	if firstErr == nil && lastErr == nil && first.Is4() && last.Is4() &&
+		validClientIP(first, subnet) && validClientIP(last, subnet) && first.Compare(last) <= 0 {
+		data["poolStart"], data["poolEnd"] = first.String(), last.String()
+	}
+	return data
 }

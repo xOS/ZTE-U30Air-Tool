@@ -19,6 +19,7 @@ import (
 
 	"local/zte-u30air-tool/internal/jsonvalue"
 	"local/zte-u30air-tool/internal/nettuning"
+	"local/zte-u30air-tool/internal/powerkey"
 	"local/zte-u30air-tool/internal/services"
 	"local/zte-u30air-tool/internal/sms"
 	"local/zte-u30air-tool/internal/sshserver"
@@ -68,11 +69,14 @@ type webUI struct {
 	firewall        firewallSettings
 	dns             dnsSettings
 	batteryLED      batteryIndicator
+	physicalKeys    *powerkey.Control
 	networkLED      networkIndicator
 	ledScheme       indicatorScheme
 	monitor         deviceMonitor
 	live            liveMonitor
 	registry        radioRegistry
+	mobileRadioData mobileRadioCache
+	apnCache        apnCache
 	traffic         trafficMonitor
 	wifiUplink      wifi.Uplink
 	stationMode     bool
@@ -347,6 +351,8 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		}
 	case "/v1/devices/config":
 		data, err = u.setClient(r.Context(), password, input)
+	case "/v1/device/keys":
+		data, err = u.physicalKeySettings(input)
 	case "/v1/device/settings":
 		if u.stock.zte == nil {
 			err = fmt.Errorf("当前固件未提供中兴设备设置")
@@ -369,6 +375,8 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			err = u.app.saveBatteryPolicy(input)
 		}
 		data = u.app.batteryAlertStatus()
+	case "/v1/devices/alerts":
+		data, err = u.app.clientAlertSettings(input)
 	case "/v1/calls/alerts":
 		if _, changed := input["enabled"]; changed {
 			err = u.app.setCallAlertPolicy(input)
@@ -446,7 +454,11 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		data = u.app.forwardStatus()
 	case "/v1/dashboard", "/v1/wifi", "/v1/devices":
 		var base object
-		base, err = u.stock.call(r.Context(), "query", password, object{"cmd": 100})
+		if r.URL.Path == "/v1/dashboard" && u.stock.zte != nil {
+			base = u.zteDashboardBase(r.Context(), password)
+		} else {
+			base, err = u.stock.call(r.Context(), "query", password, object{"cmd": 100})
+		}
 		if err == nil && stockInt(base, "code") == 400 {
 			if requestSession(r) != "" {
 				writeError(w, http.StatusBadGateway, "原厂管理接口暂时未接受状态查询")
@@ -469,7 +481,7 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		if err == nil && r.URL.Path == "/v1/devices" {
 			err = u.readDevices(r.Context(), password, data)
 		}
-		if err == nil && r.URL.Path == "/v1/dashboard" {
+		if err == nil && r.URL.Path == "/v1/dashboard" && u.stock.zte == nil {
 			// Reuse the device-list count so the two pages agree with hostapd.
 			clients := object{}
 			if u.readDeviceLists(r.Context(), password, clients, false) == nil && clients["conn_sum"] != nil {
@@ -481,6 +493,12 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		}
 	case "/v1/advanced/read":
 		data, err = u.advanced(r.Context(), password, jsonvalue.Text(input["group"]))
+	case "/v1/mobile/radio":
+		if u.stock.zte == nil {
+			data = u.telemetry(r.Context(), password)
+		} else {
+			data = u.mobileRadio(r.Context(), password)
+		}
 	case "/v1/mobile/volte":
 		var requested *bool
 		if value, present := input["enabled"]; present {
@@ -748,6 +766,35 @@ func (a *app) forwardStatus() object {
 	}
 	result["forward"] = object{"config": config, "status": stats, "sent": a.delivery.Sent}
 	return result
+}
+
+func (u *webUI) physicalKeySettings(input object) (object, error) {
+	if u.physicalKeys == nil {
+		return object{"active": false, "secondary": "restart", "blockSIMSwitch": true}, nil
+	}
+	var secondary *string
+	var blockSIM *bool
+	if raw, present := input["secondary"]; present {
+		value, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("请选择有效的按键策略")
+		}
+		secondary = &value
+	}
+	if raw, present := input["blockSIMSwitch"]; present {
+		value, ok := raw.(bool)
+		if !ok {
+			return nil, fmt.Errorf("请选择是否屏蔽电源键双击切卡")
+		}
+		blockSIM = &value
+	}
+	if secondary != nil || blockSIM != nil {
+		if err := u.physicalKeys.Configure(secondary, blockSIM); err != nil {
+			return nil, err
+		}
+	}
+	keys := u.physicalKeys.Status()
+	return object{"active": keys.Active, "secondary": keys.Secondary, "blockSIMSwitch": keys.BlockSIMSwitch}, nil
 }
 
 func (a *app) applySettings(input object) error {

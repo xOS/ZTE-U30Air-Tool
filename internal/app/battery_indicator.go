@@ -17,6 +17,7 @@ import (
 
 const ledRoot = "/sys/class/leds"
 const batteryTempPath = "/sys/class/power_supply/battery/temp"
+const batteryFlashInterval = 800 * time.Millisecond
 
 var batteryLEDChannels = [3]string{"red", "green", "blue"}
 
@@ -28,16 +29,27 @@ type batteryIndicatorPolicy struct {
 	CriticalColor string `json:"criticalColor,omitempty"`
 	ChargingColor string `json:"chargingColor,omitempty"`
 	FullColor     string `json:"fullColor,omitempty"`
+	ChargeFlash   bool   `json:"chargeFlash"`
+	CapacityLamp  bool   `json:"capacityLamp"`
+	LowMax        int    `json:"lowMax"`
+	MidMax        int    `json:"midMax"`
+	LowColor      string `json:"lowColor"`
+	MidColor      string `json:"midColor"`
+	UpperColor    string `json:"upperColor"`
 }
 
-var defaultBatteryIndicator = batteryIndicatorPolicy{Enabled: true, High: 45, Critical: 50}
+var defaultBatteryIndicator = batteryIndicatorPolicy{
+	Enabled: true, High: 45, Critical: 50,
+	ChargeFlash: true, CapacityLamp: true, LowMax: 20, MidMax: 60,
+	LowColor: "red", MidColor: "pink", UpperColor: "white",
+}
 
 var zteBatteryColors = map[string][3]int{
 	"red": {3, 0, 0}, "white": {0, 3, 0}, "blue": {0, 0, 3},
-	"orange": {3, 1, 0}, "cyan": {0, 3, 3}, "purple": {3, 0, 3},
+	"pink": {1, 3, 0}, "orange": {3, 1, 0}, "cyan": {0, 3, 3}, "purple": {3, 0, 3},
 }
 
-var zteBatteryColorNames = map[string]string{"red": "红色", "white": "白色", "blue": "蓝色", "orange": "红白混合", "cyan": "蓝白混合", "purple": "红蓝混合"}
+var zteBatteryColorNames = map[string]string{"red": "红色", "white": "白色", "blue": "蓝色", "pink": "粉色（红＋白）", "orange": "红白混合", "cyan": "蓝白混合", "purple": "红蓝混合"}
 
 func (p batteryIndicatorPolicy) color(level string) string {
 	switch level {
@@ -55,6 +67,12 @@ func (p batteryIndicatorPolicy) color(level string) string {
 		return p.ChargingColor
 	case "full":
 		return p.FullColor
+	case "low":
+		return p.LowColor
+	case "mid":
+		return p.MidColor
+	case "upper":
+		return p.UpperColor
 	}
 	return ""
 }
@@ -78,6 +96,10 @@ type batteryIndicator struct {
 	previewUntil     time.Time
 	previewColor     string
 	level            string
+	thermalLevel     string
+	flashPhase       string
+	flashAt          time.Time
+	power            object
 	celsius          any
 	fault            string
 	wake             chan struct{}
@@ -98,6 +120,42 @@ func isZTELed(root string) bool {
 
 func validIndicatorPolicy(policy batteryIndicatorPolicy) bool {
 	return policy.High >= 30 && policy.High <= 63 && policy.Critical <= 65 && policy.Critical >= policy.High+2
+}
+
+func (p batteryIndicatorPolicy) capacityLevel(percent any) string {
+	value, ok := percent.(float64)
+	if !p.CapacityLamp || !ok || value < 0 || value > 100 {
+		return ""
+	}
+	switch {
+	case value <= float64(p.LowMax):
+		return "low"
+	case value <= float64(p.MidMax):
+		return "mid"
+	default:
+		return "upper"
+	}
+}
+
+func (p batteryIndicatorPolicy) lampLevel(thermal string, power object) string {
+	level := p.capacityLevel(power["percent"])
+	if thermal == "red" {
+		return thermal
+	}
+	if level == "low" {
+		return level
+	}
+	if thermal != "" {
+		return thermal
+	}
+	state := strings.ToLower(stockText(power, "state"))
+	if state == "charging" && p.ChargeFlash {
+		return "charge-flash"
+	}
+	if p.color(state) != "" {
+		return state
+	}
+	return level
 }
 
 func (c *batteryIndicator) initialize(state string) {
@@ -303,20 +361,46 @@ func (c *batteryIndicator) applyLocked(next string) error {
 		c.before = &snapshot
 	}
 	if isZTELed(c.root) {
-		mix := zteBatteryColors[c.policy.color(next)]
+		color := c.policy.color(next)
+		if next == "charge-flash" {
+			now := time.Now()
+			switch {
+			case c.level != next || c.flashPhase == "":
+				c.flashPhase, c.flashAt = "blue", now
+			case now.Sub(c.flashAt) >= batteryFlashInterval:
+				if c.flashPhase == "blue" {
+					c.flashPhase = "white"
+				} else {
+					c.flashPhase = "blue"
+				}
+				c.flashAt = now
+			}
+			color = c.flashPhase
+		}
+		mix := zteBatteryColors[color]
 		for i, channel := range batteryLEDChannels {
-			maximum, _ := strconv.Atoi(c.maximum[i])
-			value := strconv.Itoa(maximum * mix[i] / 3)
 			if err := setIndicatorTrigger(ledPath(c.root, channel, "trigger"), "none"); err != nil {
 				return err
 			}
-			if err := setIndicatorBrightness(ledPath(c.root, channel, "brightness"), value); err != nil {
-				return err
+			if mix[i] == 0 {
+				if err := setIndicatorBrightness(ledPath(c.root, channel, "brightness"), "0"); err != nil {
+					return err
+				}
+			}
+		}
+		for i, channel := range batteryLEDChannels {
+			if mix[i] != 0 {
+				maximum, _ := strconv.Atoi(c.maximum[i])
+				value := strconv.Itoa(max(1, maximum*mix[i]/3))
+				if err := setIndicatorBrightness(ledPath(c.root, channel, "brightness"), value); err != nil {
+					return err
+				}
 			}
 		}
 		c.level = next
 		return nil
 	}
+
 	// The legacy LED driver uses the channel named blue for the orange die.
 	selected := "blue"
 	if next == "red" {
@@ -346,11 +430,17 @@ func (c *batteryIndicator) applyLocked(next string) error {
 }
 
 func (c *batteryIndicator) refreshLocked(previous string) {
-	c.celsius = sysNumber(c.temp, 10)
-	if value, ok := c.celsius.(float64); ok && (value < -30 || value > 100) {
-		c.celsius = nil
+	now := time.Now()
+	if previous == "" || now.UnixMilli()-c.sampledAt >= 3500 {
+		c.celsius = sysNumber(c.temp, 10)
+		if value, ok := c.celsius.(float64); ok && (value < -30 || value > 100) {
+			c.celsius = nil
+		}
+		if c.supported && !c.factory && isZTELed(c.root) {
+			c.power = batteryStatus()
+		}
+		c.sampledAt = now.UnixMilli()
 	}
-	c.sampledAt = time.Now().UnixMilli()
 	previousFault := c.fault
 	c.fault = ""
 	if !c.supported {
@@ -358,28 +448,27 @@ func (c *batteryIndicator) refreshLocked(previous string) {
 	}
 	var next string
 	if !c.factory {
-		if previous != "red" && previous != "orange" {
-			previous = ""
+		if previous == "" {
+			c.thermalLevel = ""
 		}
-		next = indicatorLevel(c.policy, c.celsius, previous)
-		if next == "" && isZTELed(c.root) && (c.policy.ChargingColor != "" || c.policy.FullColor != "") {
-			state := strings.ToLower(stockText(batteryStatus(), "state"))
-			if c.policy.color(state) != "" {
-				next = state
-			}
+		c.thermalLevel = indicatorLevel(c.policy, c.celsius, c.thermalLevel)
+		next = c.thermalLevel
+		if isZTELed(c.root) {
+			next = c.policy.lampLevel(c.thermalLevel, c.power)
 		}
 	}
-	var err error
-	if c.factory || next != "" || (!c.previewUntil.IsZero() && !time.Now().Before(c.previewUntil)) {
-		err = c.restorePreviewLocked()
+	urgent := c.thermalLevel != "" || next == "low"
+	if !c.factory && !urgent && now.Before(c.previewUntil) {
+		return
 	}
+	err := c.restorePreviewLocked()
 	if err == nil {
 		err = c.applyLocked(next)
 	}
 	if err != nil {
 		c.fault = "灯光未应用，正在重试"
 		if previousFault == "" {
-			log.Print("电池温度灯：", err)
+			log.Print("电池指示灯：", err)
 		}
 		if next != "" {
 			_ = c.restoreLocked()
@@ -390,6 +479,7 @@ func (c *batteryIndicator) refreshLocked(previous string) {
 func (c *batteryIndicator) statusLocked() object {
 	return object{"policy": c.policy, "supported": c.supported, "temperature": c.celsius,
 		"level": c.level, "color": zteBatteryColorNames[c.policy.color(c.level)], "rgb": isZTELed(c.root),
+		"percent": c.power["percent"],
 		"preview": zteBatteryColorNames[c.previewColor],
 		"fault":   c.fault, "sampledAt": c.sampledAt, "factory": c.factory}
 }
@@ -409,8 +499,11 @@ func (c *batteryIndicator) route(input object) (object, error) {
 		if !isZTELed(c.root) || !ok || c.factory || !c.supported {
 			return nil, fmt.Errorf("请开启自定义方案并选择可用灯色")
 		}
-		if c.before != nil {
-			return nil, fmt.Errorf("当前正在显示充电或温度状态，退出该状态后可试亮")
+		if c.thermalLevel != "" || c.level == "low" {
+			return nil, fmt.Errorf("电量或温度告警期间无法试亮")
+		}
+		if err := c.restoreLocked(); err != nil {
+			return nil, err
 		}
 		for i, channel := range batteryLEDChannels {
 			maximum, _ := strconv.Atoi(c.maximum[i])
@@ -429,7 +522,8 @@ func (c *batteryIndicator) route(input object) (object, error) {
 		policy.Enabled, policy.High, policy.Critical = enabled, stockInt(input, "high"), stockInt(input, "critical")
 		if isZTELed(c.root) {
 			for key, dst := range map[string]*string{"highColor": &policy.HighColor, "criticalColor": &policy.CriticalColor,
-				"chargingColor": &policy.ChargingColor, "fullColor": &policy.FullColor} {
+				"chargingColor": &policy.ChargingColor, "fullColor": &policy.FullColor,
+				"lowColor": &policy.LowColor, "midColor": &policy.MidColor, "upperColor": &policy.UpperColor} {
 				if raw, present := input[key]; present {
 					color, valid := raw.(string)
 					if _, known := zteBatteryColors[color]; !valid || (color != "" && !known) {
@@ -439,6 +533,28 @@ func (c *batteryIndicator) route(input object) (object, error) {
 				}
 			}
 		}
+		for key, dst := range map[string]*bool{"capacityLamp": &policy.CapacityLamp, "chargeFlash": &policy.ChargeFlash} {
+			if raw, present := input[key]; present {
+				value, ok := raw.(bool)
+				if !ok {
+					return nil, fmt.Errorf("电池灯开关无效")
+				}
+				*dst = value
+			}
+		}
+		for key, dst := range map[string]*int{"lowMax": &policy.LowMax, "midMax": &policy.MidMax} {
+			if raw, present := input[key]; present {
+				value, err := strconv.Atoi(fmt.Sprint(raw))
+				if err != nil || value < 0 || value > 99 {
+					return nil, fmt.Errorf("请输入 0–99 之间的整数电量")
+				}
+				*dst = value
+			}
+		}
+		if policy.LowMax >= policy.MidMax || policy.LowColor == "" || policy.MidColor == "" || policy.UpperColor == "" {
+			return nil, fmt.Errorf("电量档位须依次升高，并选择每档颜色")
+		}
+
 		if !valid || !validIndicatorPolicy(policy) {
 			return nil, fmt.Errorf("请填写 30–65°C 的整数，严重高温须至少比高温高 2°C")
 		}
@@ -480,8 +596,10 @@ func (c *batteryIndicator) run(ctx context.Context) {
 		c.mu.Lock()
 		c.refreshLocked(c.level)
 		active := c.before != nil
+		flashAt := c.flashAt
+		flashing := c.level == "charge-flash"
 		previewUntil := c.previewUntil
-		monitor := c.supported && ((!c.factory && (c.policy.Enabled || c.policy.ChargingColor != "" || c.policy.FullColor != "" || !previewUntil.IsZero())) || active ||
+		monitor := c.supported && ((!c.factory && (c.policy.Enabled || (isZTELed(c.root) && (c.policy.CapacityLamp || c.policy.ChargeFlash)) || c.policy.ChargingColor != "" || c.policy.FullColor != "" || !previewUntil.IsZero())) || active ||
 			(c.factory && c.preview != [3]ledReading{}))
 		c.mu.Unlock()
 		if active && unwatch == nil {
@@ -502,6 +620,9 @@ func (c *batteryIndicator) run(ctx context.Context) {
 			}
 			if active && changed == nil {
 				interval = time.Second
+			}
+			if flashing {
+				interval = min(interval, max(20*time.Millisecond, time.Until(flashAt.Add(batteryFlashInterval))))
 			}
 			timer = time.NewTimer(interval)
 			tick = timer.C

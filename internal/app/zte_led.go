@@ -25,28 +25,39 @@ var zteDefaultNetworkLEDPolicy = networkLEDPolicy{
 	WiFiMode: "alternate", CellMode: "alternate",
 }
 
-func zteHostapdStatus(ctx context.Context) (int, bool, bool) {
+func openZTEHostapd() (*net.UnixConn, error) {
+	local := &net.UnixAddr{Name: fmt.Sprintf("@zte-status-%d-%d", os.Getpid(), hostapdProbeID.Add(1)), Net: "unixgram"}
+	remote := &net.UnixAddr{Name: "/data/vendor/wifi/hostapd/ctrl/wlan0", Net: "unixgram"}
+	return net.DialUnix("unixgram", local, remote)
+}
+
+func zteHostapdRequest(ctx context.Context, conn *net.UnixConn, command string) (string, error) {
 	deadline := time.Now().Add(500 * time.Millisecond)
 	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
 		deadline = end
 	}
-	local := &net.UnixAddr{Name: fmt.Sprintf("@zte-status-%d-%d", os.Getpid(), hostapdProbeID.Add(1)), Net: "unixgram"}
-	remote := &net.UnixAddr{Name: "/data/vendor/wifi/hostapd/ctrl/wlan0", Net: "unixgram"}
-	conn, err := net.DialUnix("unixgram", local, remote)
+	if err := conn.SetDeadline(deadline); err != nil {
+		return "", err
+	}
+	if _, err := conn.Write([]byte(command)); err != nil {
+		return "", err
+	}
+	var reply [4096]byte
+	n, err := conn.Read(reply[:])
+	return string(reply[:n]), err
+}
+
+func zteHostapdStatus(ctx context.Context) (int, bool, bool) {
+	conn, err := openZTEHostapd()
 	if err != nil {
 		return -1, false, false
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(deadline)
-	if _, err := conn.Write([]byte("STATUS")); err != nil {
-		return -1, false, false
-	}
-	var reply [4096]byte
-	n, err := conn.Read(reply[:])
+	reply, err := zteHostapdRequest(ctx, conn, "STATUS")
 	if err != nil {
 		return -1, false, false
 	}
-	return parseZTEHostapdStatus(string(reply[:n]))
+	return parseZTEHostapdStatus(reply)
 }
 
 func parseZTEHostapdStatus(reply string) (clients int, enabled, known bool) {

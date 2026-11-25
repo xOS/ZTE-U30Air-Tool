@@ -49,6 +49,10 @@ type liveMonitor struct {
 	cpu         map[string]cpuSample
 	last        object
 	cpuTempPath string
+	factory     object
+	network     object
+	nextNetwork time.Time
+	networkBusy bool
 }
 
 func cellularStatus(raw object) object {
@@ -81,6 +85,9 @@ func cellularStatus(raw object) object {
 }
 
 func (u *webUI) liveStatus(ctx context.Context, password string) object {
+	if u.stock.zte != nil {
+		return u.zteLiveStatus(ctx, password)
+	}
 	m := &u.live
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -104,6 +111,43 @@ func (u *webUI) liveStatus(ctx context.Context, password string) object {
 	if !stockOK(raw) {
 		raw = nil
 	}
+	m.at = time.Now()
+	m.last = u.liveHostStatus(m, current, previous, m.at)
+	maps.Copy(m.last, u.liveNetworkStatus(ctx, password, raw))
+	return m.last
+}
+
+func (u *webUI) liveHostStatus(m *liveMonitor, current, previous map[string]cpuSample, now time.Time) object {
+	if m.cpuTempPath == "" {
+		m.cpuTempPath = thermalPath()
+	}
+	var online any
+	if current["cpu"].total > 0 {
+		online = len(current) - 1
+	}
+	clocks := object{}
+	for _, policy := range cpuPolicies() {
+		if mhz, ok := sysNumber(filepath.Join(cpuRoot, "cpufreq", policy, "scaling_cur_freq"), 1000).(float64); ok && mhz > 0 {
+			clocks[policy] = mhz
+		}
+	}
+	return object{
+		"sampledAt":  now.UnixMilli(),
+		"uptime":     sysNumber("/proc/uptime", 1),
+		"load":       systemLoad(),
+		"cpu":        cpuPercent(current["cpu"], previous["cpu"]),
+		"cpuCores":   liveCoreUsages(current, previous),
+		"cpuOnline":  online,
+		"cpuClocks":  clocks,
+		"cpuCelsius": sysNumber(m.cpuTempPath, 1000),
+		"memory":     memoryStatus(),
+		"storage":    storageStatus(),
+		"battery":    u.app.batteryLiveStatus(),
+		"interfaces": interfaceStatus(false),
+	}
+}
+
+func (u *webUI) liveNetworkStatus(ctx context.Context, password string, raw object) object {
 	signal := object{}
 	for _, fields := range [][3]string{{"rsrp", "ss_rsrp", "rsrp"}, {"rsrq", "ss_rsrq", "rsrq"}, {"sinr", "ss_sinr", "sinr"}} {
 		for _, key := range fields[1:] {
@@ -122,7 +166,7 @@ func (u *webUI) liveStatus(ctx context.Context, password string) object {
 		}
 	}
 	var clients any
-	if u.stock.zte != nil && raw != nil {
+	if u.stock.zte != nil {
 		if count, err := strconv.Atoi(stockText(raw, "conn_sum")); err == nil {
 			clients = count
 		}
@@ -131,19 +175,6 @@ func (u *webUI) liveStatus(ctx context.Context, password string) object {
 	} else if statefile.ReadText("/sys/class/net/"+hotspotAP+"/operstate") == "" {
 		if _, err := os.Stat("/sys/class/net/" + hotspotAP); os.IsNotExist(err) {
 			clients = 0
-		}
-	}
-	if m.cpuTempPath == "" {
-		m.cpuTempPath = thermalPath()
-	}
-	var online any
-	if current["cpu"].total > 0 {
-		online = len(current) - 1
-	}
-	clocks := object{}
-	for _, policy := range cpuPolicies() {
-		if mhz, ok := sysNumber(filepath.Join(cpuRoot, "cpufreq", policy, "scaling_cur_freq"), 1000).(float64); ok && mhz > 0 {
-			clocks[policy] = mhz
 		}
 	}
 	cellular := cellularStatus(raw)
@@ -173,31 +204,17 @@ func (u *webUI) liveStatus(ctx context.Context, password string) object {
 	} else {
 		uplink = u.wifiUplink.Status(ctx, false)
 	}
-	m.at = time.Now()
-	m.last = object{
-		"sampledAt":  m.at.UnixMilli(),
-		"uptime":     sysNumber("/proc/uptime", 1),
-		"load":       systemLoad(),
-		"cpu":        cpuPercent(current["cpu"], previous["cpu"]),
-		"cpuCores":   liveCoreUsages(current, previous),
-		"cpuOnline":  online,
-		"cpuClocks":  clocks,
-		"cpuCelsius": sysNumber(m.cpuTempPath, 1000),
-		"memory":     memoryStatus(),
-		"storage":    storageStatus(),
-		"battery":    u.app.batteryLiveStatus(),
+	return object{
 		"rates":      rates,
 		"traffic":    u.traffic.usage(ctx, u.runner(), raw),
 		"signal":     signal,
 		"cellular":   cellular,
 		"radio":      radio,
-		"interfaces": interfaceStatus(false),
 		"operator":   stockText(raw, "nws"),
 		"wifi":       u.hotspotStatus(ctx, raw),
 		"wifiUplink": uplink,
 		"clients":    clients,
 	}
-	return m.last
 }
 
 func liveCoreUsages(current, previous map[string]cpuSample) []liveCoreUsage {
@@ -252,8 +269,51 @@ func (u *webUI) telemetry(ctx context.Context, password string) object {
 		raw = nil
 	}
 	slot := stockText(raw, "simselect")
-	radio := maps.Clone(u.registry.sample(ctx, slot))
-	if u.stock.zte != nil {
+	radio := radioView(u.registry.sample(ctx, slot), raw, u.stock.zte != nil)
+	rat := jsonvalue.Text(asObject(radio["serving"])["rat"])
+	if rat == "NR" || rat == "LTE" {
+		key := rat + "/" + slot
+		if m.qosKey != key || time.Since(m.qosAt) >= 45*time.Second {
+			m.qosAt, m.qosKey = time.Now(), key
+			m.qos = u.readModemQoS(ctx, rat, slot)
+		}
+		if len(m.qos) > 0 {
+			radio["qosContexts"] = m.qos
+		}
+	} else {
+		m.qosKey = ""
+		m.qos = nil
+	}
+
+	battery := batteryStatus()
+	addGaugeCycleCount(battery)
+	thermals := temperatures()
+	m.last = object{
+		"sampledAt":    time.Now().UnixMilli(),
+		"cpu":          cpu,
+		"memory":       memoryStatus(),
+		"battery":      battery,
+		"charging":     u.app.chargingStatus(battery),
+		"indicator":    u.batteryLED.status(),
+		"networkLED":   u.networkLED.statusView(),
+		"temperatures": thermals,
+		"cpuCelsius":   cpuTemperature(thermals),
+		"storage":      storageStatus(),
+		"uptime":       sysNumber("/proc/uptime", 1),
+		"radio":        radio,
+		"traffic":      u.traffic.usage(ctx, u.runner(), raw),
+		"interfaces":   interfaceStatus(true),
+	}
+	m.at = time.Now()
+	return m.last
+}
+
+func radioView(registry, raw object, zte bool) object {
+	radio := maps.Clone(registry)
+	if radio == nil {
+		radio = object{}
+	}
+	if zte {
 		serving := maps.Clone(asObject(radio["serving"]))
 		if serving == nil {
 			serving = object{}
@@ -275,21 +335,7 @@ func (u *webUI) telemetry(ctx context.Context, password string) object {
 			radio["nativeNeighbors"] = neighbors
 		}
 	}
-	rat := jsonvalue.Text(asObject(radio["serving"])["rat"])
-	if rat == "NR" || rat == "LTE" {
-		key := rat + "/" + slot
-		if m.qosKey != key || time.Since(m.qosAt) >= 45*time.Second {
-			m.qosAt, m.qosKey = time.Now(), key
-			m.qos = u.readModemQoS(ctx, rat, slot)
-		}
-		if len(m.qos) > 0 {
-			radio["qosContexts"] = m.qos
-		}
-	} else {
-		m.qosKey = ""
-		m.qos = nil
-	}
-	for _, key := range []string{"nws", "band", "rsrp", "rsrq", "sinr", "ss_rsrp", "ss_rsrq", "ss_sinr", "rssi", "wan_ipv4", "wan_ipv6", "conn_sum", "used_flow_today", "used_flow_cur", "uds", "dds", "c_apn"} {
+	for _, key := range []string{"nws", "band", "rsrp", "rsrq", "sinr", "ss_rsrp", "ss_rsrq", "ss_sinr", "rssi", "cqi", "qci", "5qi", "wan_ipv4", "wan_ipv6", "conn_sum", "used_flow_today", "used_flow_cur", "uds", "dds", "c_apn"} {
 		if value := raw[key]; value != nil && value != "" && jsonvalue.Text(value) != "2147483647" {
 			radio[key] = value
 		}
@@ -297,27 +343,7 @@ func (u *webUI) telemetry(ctx context.Context, password string) object {
 	if bandwidth := reportedCellBandwidth(raw, radio); bandwidth != "" {
 		radio["bandwidth"] = bandwidth
 	}
-
-	battery := batteryStatus()
-	thermals := temperatures()
-	m.last = object{
-		"sampledAt":    time.Now().UnixMilli(),
-		"cpu":          cpu,
-		"memory":       memoryStatus(),
-		"battery":      battery,
-		"charging":     u.app.chargingStatus(battery),
-		"indicator":    u.batteryLED.status(),
-		"networkLED":   u.networkLED.statusView(),
-		"temperatures": thermals,
-		"cpuCelsius":   cpuTemperature(thermals),
-		"storage":      storageStatus(),
-		"uptime":       sysNumber("/proc/uptime", 1),
-		"radio":        radio,
-		"traffic":      u.traffic.usage(ctx, u.runner(), raw),
-		"interfaces":   interfaceStatus(true),
-	}
-	m.at = time.Now()
-	return m.last
+	return radio
 }
 
 func systemLoad() []float64 {
@@ -409,6 +435,16 @@ func memoryStatus() object {
 	return result
 }
 
+// B14 increments this counter within a single charge. Label it as raw telemetry.
+func addGaugeCycleCount(battery object) {
+	if battery["present"] == false {
+		return
+	}
+	if count, err := strconv.ParseUint(statefile.ReadText("/sys/class/power_supply/battery/cycle_count"), 10, 32); err == nil {
+		battery["gaugeCycleRaw"] = count
+	}
+}
+
 func batteryStatus() object {
 	const supplies = "/sys/class/power_supply"
 	status := batteryStatusAt(supplies, "/proc/mtk_battery_cmd/current_cmd")
@@ -472,7 +508,6 @@ func batteryStatusAt(supplies, chargeCommand string) object {
 	battery["avgMa"] = sysNumber(dir+"current_avg", 1000)
 	battery["remainingMah"] = sysNumber(dir+"charge_counter", 1000)
 	battery["fullMah"] = sysNumber(dir+"charge_full", 1000)
-	battery["cycles"] = sysNumber(dir+"cycle_count", 1)
 	battery["state"] = observedBatteryState(battery, gaugeState)
 	return battery
 }
@@ -582,7 +617,7 @@ func interfaceStatus(includeLinkLocal bool) []object {
 func (m *radioRegistry) sample(ctx context.Context, slot string) object {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.last == nil || slot != m.slot || time.Since(m.at) >= 25*time.Second {
+	if m.last == nil || slot != m.slot || time.Since(m.at) >= 5*time.Second {
 		if ctx.Err() != nil {
 			return object{}
 		}
@@ -596,12 +631,13 @@ func (m *radioRegistry) sample(ctx context.Context, slot string) object {
 }
 
 var (
-	registeredCell = regexp.MustCompile(`domain=PS transportType=WWAN registrationState=(?:HOME|ROAMING)[^{}]*?cellIdentity=CellIdentity(Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{([^}]*)`)
-	allCells       = regexp.MustCompile(`CellInfo(?:Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{[^{}]*?mRegistered=(YES|NO)[^{}]*?CellIdentity(Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{([^}]*)`)
-	cellValue      = regexp.MustCompile(`(m\w+)\s*=\s*([0-9]+)(?:\s|$)`)
-	lteCQI         = regexp.MustCompile(`CellSignalStrengthLte:[^}]*?\bcqi=(\d+)\b`)
-	stockBandwidth = regexp.MustCompile(`(?i)^([0-9]+(?:\.[0-9]+)?)\s*(?:MHz|kHz)?$`)
-	internetBearer = regexp.MustCompile(`(?i)\b(?:LteQos|NrQos)\b[^\r\n]{0,360}?\b(qci|5qi)\s*=\s*([0-9]+)`)
+	registryOperator = regexp.MustCompile(`(?i)operatorAlphaLong\s*=\s*([^,}]+)`)
+	registeredCell   = regexp.MustCompile(`domain=PS transportType=WWAN registrationState=(?:HOME|ROAMING)[^{}]*?cellIdentity=CellIdentity(Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{([^}]*)`)
+	allCells         = regexp.MustCompile(`CellInfo(?:Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{[^{}]*?mRegistered=(YES|NO)[^{}]*?CellIdentity(Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{([^}]*)`)
+	cellValue        = regexp.MustCompile(`(m\w+)\s*=\s*([0-9]+)(?:\s|$)`)
+	lteCQI           = regexp.MustCompile(`CellSignalStrengthLte:[^}]*?\bcqi=(\d+)\b`)
+	stockBandwidth   = regexp.MustCompile(`(?i)^([0-9]+(?:\.[0-9]+)?)\s*(?:MHz|kHz)?$`)
+	internetBearer   = regexp.MustCompile(`(?i)\b(?:LteQos|NrQos)\b[^\r\n]{0,360}?\b(qci|5qi)\s*=\s*([0-9]+)`)
 )
 
 func reportedCellBandwidth(raw, registry object) string {
@@ -648,12 +684,18 @@ func parseRegistry(dump, preferred string) object {
 	registered := map[string]object{}
 	neighbors := map[string][]object{}
 	signal := map[string]string{}
+	operators := map[string]string{}
 	for line := range strings.SplitSeq(dump, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(line, "Phone Id="):
 			phone = strings.TrimPrefix(line, "Phone Id=")
 		case strings.HasPrefix(line, "mServiceState="):
+			if match := registryOperator.FindStringSubmatch(line); len(match) > 1 {
+				if name := strings.TrimSpace(match[1]); name != "null" {
+					operators[phone] = name
+				}
+			}
 			if m := registeredCell.FindStringSubmatch(line); m != nil {
 				registered[phone] = cellIdentity(m[1], m[2])
 			}
@@ -689,7 +731,8 @@ func parseRegistry(dump, preferred string) object {
 		}
 		break
 	}
-	result := object{"serving": serving, "cells": cells}
+	result := object{"serving": serving, "cells": cells, "nws": operators[preferred]}
+	addRegistrySignal(result, signal[preferred], jsonvalue.Text(serving["rat"]))
 	if serving["rat"] == "LTE" {
 		if m := lteCQI.FindStringSubmatch(signal[preferred]); m != nil {
 			if n, err := strconv.Atoi(m[1]); err == nil && n <= 15 {
@@ -705,6 +748,36 @@ func parseRegistry(dump, preferred string) object {
 		}
 	}
 	return result
+}
+
+var registrySignal = regexp.MustCompile(`\b(ssRsrp|ssRsrq|ssSinr|rsrp|rsrq|rssnr|rssi)\s*=\s*(-?[0-9]+)`)
+
+func addRegistrySignal(result object, line, rat string) {
+	var selectType string
+	var fields map[string]string
+	switch rat {
+	case "LTE":
+		selectType = "CellSignalStrengthLte:"
+		fields = map[string]string{"rsrp": "rsrp", "rsrq": "rsrq", "rssnr": "sinr", "rssi": "rssi"}
+	case "NR":
+		selectType = "CellSignalStrengthNr:"
+		fields = map[string]string{"ssRsrp": "ss_rsrp", "ssRsrq": "ss_rsrq", "ssSinr": "ss_sinr"}
+	default:
+		return
+	}
+	_, detail, ok := strings.Cut(line, selectType)
+	if !ok {
+		return
+	}
+	if next := strings.Index(detail, "CellSignalStrength"); next >= 0 {
+		detail = detail[:next]
+	}
+	for _, item := range registrySignal.FindAllStringSubmatch(detail, -1) {
+		key := fields[item[1]]
+		if value, err := strconv.Atoi(item[2]); key != "" && err == nil && value > -200 && value < 100 {
+			result[key] = value
+		}
+	}
 }
 
 func cellIdentity(rat, identity string) object {

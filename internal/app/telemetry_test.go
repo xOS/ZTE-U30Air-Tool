@@ -1,6 +1,9 @@
 package app
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestBarkCombinedAddress(t *testing.T) {
 	config := settings{Server: "https://example.net/bark", Key: "fixture-device"}
@@ -79,5 +82,26 @@ func TestServingCellBandwidthAndCQI(t *testing.T) {
 	}
 	if got := reportedCellBandwidth(object{"bandwidth": "100 MHz"}, registry); got != "100 MHz" {
 		t.Errorf("valid factory bandwidth = %q", got)
+	}
+}
+
+func TestMobileRadioUsesRegistryWhileFactoryRefreshes(t *testing.T) {
+	dump := "Phone Id=0\n" +
+		"mServiceState={mOperatorAlphaLong=Fixture, domain=PS transportType=WWAN registrationState=HOME " +
+		"cellIdentity=CellIdentityNr: { mNci=1234 mPci=251 mNrArfcn=627264 }}\n" +
+		"mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rsrp=-95, " +
+		"mNr=CellSignalStrengthNr:{ ssRsrp = -75 ssRsrq = 2147483647 ssSinr = 21 }}"
+	now := time.Now()
+	u := webUI{
+		stock:           stockAPI{zte: &zteAPI{}},
+		registry:        radioRegistry{slot: "0", at: now, last: parseRegistry(dump, "0")},
+		mobileRadioData: mobileRadioCache{factoryBusy: true, qosKey: "NR/0", qosNext: now.Add(time.Minute)},
+	}
+	data := u.mobileRadio(t.Context(), "")
+	radio := asObject(data["radio"])
+	if data["refreshing"] != true || radio["nws"] != "Fixture" ||
+		radio["ss_rsrp"] != -75 || radio["ss_sinr"] != 21 || radio["ss_rsrq"] != nil ||
+		stockText(asObject(radio["serving"]), "id") != "1234" {
+		t.Fatalf("mobile radio did not return the registry snapshot: %v", data)
 	}
 }

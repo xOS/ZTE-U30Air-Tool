@@ -86,7 +86,7 @@ func parseHotspotStatus(output string) object {
 		case "state":
 			status["state"] = value
 		case "ssid[0]":
-			status["ssid"] = value
+			status["ssid"] = decodeHostapdSSID(value)
 		case "freq", "channel":
 			if number, err := strconv.Atoi(value); err == nil && number > 0 {
 				status[key] = number
@@ -108,6 +108,51 @@ func parseHotspotStatus(output string) object {
 		status["standard"] = "Wi-Fi 4"
 	}
 	return status
+}
+
+// Hostapd STATUS uses printf-style escaping for arbitrary SSID bytes.
+func decodeHostapdSSID(value string) string {
+	if !strings.Contains(value, `\`) {
+		return value
+	}
+	var decoded strings.Builder
+	decoded.Grow(len(value))
+	for i := 0; i < len(value); i++ {
+		if value[i] != '\\' || i+1 == len(value) {
+			decoded.WriteByte(value[i])
+			continue
+		}
+		switch value[i+1] {
+		case '\\', '"':
+			decoded.WriteByte(value[i+1])
+		case 'n':
+			decoded.WriteByte('\n')
+		case 'r':
+			decoded.WriteByte('\r')
+		case 't':
+			decoded.WriteByte('\t')
+		case 'e':
+			decoded.WriteByte(0x1b)
+		case 'x':
+			if i+3 < len(value) {
+				if n, err := strconv.ParseUint(value[i+2:i+4], 16, 8); err == nil {
+					decoded.WriteByte(byte(n))
+					i += 3
+					continue
+				}
+			}
+			fallthrough
+		default:
+			decoded.WriteByte(value[i])
+			continue
+		}
+		i++
+	}
+	if result := decoded.String(); utf8.ValidString(result) {
+		return result
+	}
+	// Keep non-UTF-8 SSIDs readable as the original byte escapes.
+	return value
 }
 
 func hotspotSecurity(output string) string {
@@ -173,9 +218,13 @@ func authorizedStations(output string) []string {
 }
 
 func hotspotNeighborIPs(ctx context.Context) map[string]string {
+	return neighborIPs(ctx, hotspotAP)
+}
+
+func neighborIPs(ctx context.Context, iface string) map[string]string {
 	probe, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	output, _ := exec.CommandContext(probe, "/system/bin/ip", "-4", "neigh", "show", "dev", hotspotAP).Output()
+	output, _ := exec.CommandContext(probe, "/system/bin/ip", "-4", "neigh", "show", "dev", iface).Output()
 	addresses := map[string]string{}
 	for line := range strings.SplitSeq(string(output), "\n") {
 		fields := strings.Fields(line)
@@ -358,7 +407,7 @@ func (u *webUI) setClient(ctx context.Context, password string, input object) (o
 	previous := state[mac]
 	if u.stock.zte != nil && ipText != previous.FixedIP {
 		if ready, _ := u.clientReservationStatus(ctx); !ready {
-			return nil, fmt.Errorf("当前使用原厂 DHCP，固定 IPv4 暂未启用")
+			return nil, fmt.Errorf("当前 DHCP 服务无法自动绑定地址，可在终端设置静态 IPv4")
 		}
 	}
 	if ipText != "" {

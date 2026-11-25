@@ -126,3 +126,17 @@ func TestReconcileAuthorizedHotspotStations(t *testing.T) {
 		t.Fatalf("inconsistent device lists: %v / %v", online, offline)
 	}
 }
+
+func TestHotspotStatusDecodesEscapedSSIDBytes(t *testing.T) {
+	for _, test := range []struct{ value, want string }{
+		{`\xe5\x96\xb5\xe5\x96\xb5`, "喵喵"},
+		{`WiFi=\\"\x41 `, "WiFi=\\\"A "},
+		{`WiFi\\x41`, `WiFi\x41`},
+		{`Wifi\xc3\xzz`, `Wifi\xc3\xzz`},
+	} {
+		status := parseHotspotStatus("state=ENABLED\nssid[0]=" + test.value + "\n")
+		if status["ssid"] != test.want {
+			t.Errorf("SSID for %q = %q; want %q", test.value, status["ssid"], test.want)
+		}
+	}
+}

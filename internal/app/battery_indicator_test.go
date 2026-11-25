@@ -43,3 +43,33 @@ func TestBatteryIndicatorPolicyValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestBatteryLampPriorityAndCapacityBoundaries(t *testing.T) {
+	policy := defaultBatteryIndicator
+	for _, tc := range []struct {
+		percent float64
+		state   string
+		thermal string
+		want    string
+	}{
+		{0, "Discharging", "", "low"},
+		{20, "Charging", "", "low"},
+		{21, "Charging", "", "charge-flash"},
+		{21, "Discharging", "", "mid"},
+		{60, "Not charging", "", "mid"},
+		{61, "Discharging", "", "upper"},
+		{100, "Full", "", "upper"},
+		{17, "Charging", "orange", "low"},
+		{17, "Charging", "red", "red"},
+		{61, "Charging", "orange", "orange"},
+	} {
+		got := policy.lampLevel(tc.thermal, object{"percent": tc.percent, "state": tc.state})
+		if got != tc.want {
+			t.Errorf("battery %.0f%%, %s, %s: got %q; want %q", tc.percent, tc.state, tc.thermal, got, tc.want)
+		}
+	}
+	policy.LowMax, policy.MidMax = 15, 65
+	if got := policy.capacityLevel(float64(20)); got != "mid" {
+		t.Fatalf("customized thresholds returned %q at 20%%", got)
+	}
+}

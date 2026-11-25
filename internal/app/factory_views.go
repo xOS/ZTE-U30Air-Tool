@@ -30,6 +30,10 @@ func (u *webUI) readDevices(ctx context.Context, password string, view object) e
 		}
 	}
 	view["reservationsReady"], view["reservationsStatus"] = u.clientReservationStatus(ctx)
+	if u.stock.zte != nil && view["reservationsReady"] == false {
+		subnet, _ := hotspotIPv4(zteLAN)
+		view["staticIPv4"] = zteStaticIPv4Settings(view, subnet)
+	}
 	return nil
 }
 
@@ -80,7 +84,13 @@ func factoryReadEndpoint(cmd int) string {
 }
 
 func (u *webUI) advanced(ctx context.Context, password, group string) (object, error) {
-	base, err := u.stock.call(ctx, "query", password, object{"cmd": 100})
+	var base object
+	var err error
+	if u.stock.zte != nil && group == "移动网络" {
+		base, err = u.stock.zte.mobileAdvancedBase(ctx, password)
+	} else {
+		base, err = u.stock.call(ctx, "query", password, object{"cmd": 100})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +114,11 @@ func (u *webUI) advanced(ctx context.Context, password, group string) (object, e
 		}
 		if u.stock.zte != nil {
 			switch card.ID {
-			case "ddns", "firewall", "filter-ip", "filter-domain", "dmz", "upnp", "ports", "triggers", "diagnosis", "maintenance":
+			case "ddns", "firewall", "filter-ip", "filter-domain", "dmz", "upnp", "ports", "triggers", "diagnosis", "maintenance", "radio-info":
+				continue
+			case "bands", "channel", "pin", "operator":
+				// Dedicated card routes show these independently of the native settings page.
+				view[card.ID] = object{}
 				continue
 			}
 		}

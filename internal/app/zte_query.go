@@ -118,6 +118,7 @@ func zteBase(raw object) object {
 	}
 	if clients := stockInt(raw, "MAX_Access_num"); clients > 0 {
 		view["ap_max_clients"] = clients
+		view["ap_max_clients_supported"] = clients
 	}
 	for value, mode := range zteEncryption {
 		if stockText(raw, "AuthMode") == mode {

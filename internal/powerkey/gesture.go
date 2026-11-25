@@ -25,3 +25,14 @@ func releasedAfter(held time.Duration) powerAction {
 		return tap
 	}
 }
+
+// powerTaps suppresses repeats within a burst when the user wants to block
+// the firmware's double-tap SIM switch. Shutdown and reboot bypass the filter.
+type powerTaps struct{ last time.Duration }
+
+func (t *powerTaps) forward(now time.Duration, block bool) bool {
+	gap := now - t.last
+	first := t.last == 0
+	t.last = now
+	return !block || first || gap >= 700*time.Millisecond
+}

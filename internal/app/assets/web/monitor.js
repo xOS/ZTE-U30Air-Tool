@@ -23,11 +23,25 @@ layout.textContent = `
 .m3a-call-tasks li{grid-template-columns:minmax(0,1fr) minmax(0,max-content)}
 .m3a-call-tasks .m3a-call-task-main{text-align:start}
 .m3a-call-tasks .m3a-call-task-actions{display:flex;justify-content:flex-end;align-items:center;flex-wrap:wrap;gap:6px}
+.m3a-call-task-panel{min-width:0; margin-block:0 12px; box-sizing:border-box}
+.m3a-call-task-panel > .advanced-content{display:grid; grid-template-columns:minmax(0,1fr); gap:10px; min-width:0; padding-block-end:16px}
+.m3a-call-task-panel :is(.m3a-call-tasks,.field-note){margin:0;min-width:0;overflow-wrap:anywhere}
+.m3a-call-task-panel :is(.m3a-call-tasks,.field-note):empty{display:none}
+#m3a-device-monitor[data-mode="mobile"] > .advanced-stack{margin-top:0}
+#m3a-device-monitor[data-mode="mobile"] > .advanced-stack > #advanced-traffic{display:none}
+#m3a-wifi-uplink:last-child{margin-block:var(--space-panel) 0}
 #app .m3a-call-task-actions .button{inline-size:auto;min-inline-size:0;padding-inline:12px}
 .m3a-call-task-footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 @media(max-width:520px){.m3a-call-tasks li{grid-template-columns:minmax(0,1fr);gap:6px}.m3a-call-tasks .m3a-call-task-actions{justify-content:flex-start}}
 @media(max-width:850px){.m3a-at-fields{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
 @media(max-width:630px){.m3a-at-fields{grid-template-columns:minmax(0,1fr)}}
+#advanced-logs .zte-log-actions{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.zte-log-actions > .advanced-actions{margin-top:0}
+.zte-log-actions > output{display:block;overflow-wrap:anywhere;color:var(--muted);font-size:13px}
+.zte-band-groups{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:14px}
+.zte-band-groups fieldset{min-inline-size:0;margin:0;padding:10px 12px;border:1px solid var(--outline-variant);border-radius:12px}
+.zte-band-choices{display:flex;flex-wrap:wrap;gap:7px}
+#app .zte-band-choices .button{min-width:0;width:auto;min-height:34px;padding:4px 12px}
 `;
 document.head.append(layout);
 const nativeFetch = window.fetch.bind(window);
@@ -59,6 +73,7 @@ let barkURL;
 let password = '';
 let telemetry;
 let knownDevices = [];
+let clientIPv4;
 let panel;
 let pollTimer;
 let pendingSample;
@@ -187,10 +202,13 @@ window.fetch = async (input, options) => {
     if (['/v1/status', '/v1/settings', '/v1/test'].includes(url.pathname)) {
       const data = await response.clone().json();
       if (typeof data.config?.barkURL === 'string') barkURL = data.config.barkURL;
+      if (typeof data.config?.hasSecret === 'boolean') app.querySelector('#m3a-notifications')?.refreshArrivalBark?.(data.config.hasSecret);
     }
     if (url.pathname === '/v1/devices') {
       const data = await response.clone().json();
-      knownDevices = (data.sta_online || []).map(device => ({...device, reservationsStatus:data.reservationsStatus}));
+      knownDevices = (data.sta_online || []).map(device => ({...device, reservationsStatus:data.reservationsStatus,
+        reservationsReady:data.reservationsReady}));
+      clientIPv4 = data.staticIPv4;
     }
     if (url.pathname === '/v1/wifi') void app.querySelector('#m3a-wifi-qr')?.refreshQR();
     if (url.pathname === '/v1/sms/list') rememberSMSMessages((await response.clone().json()).records, body);
@@ -205,6 +223,7 @@ function reset() {
   barkURL = undefined;
   telemetry = undefined;
   knownDevices = [];
+  clientIPv4 = undefined;
   smsMessages.clear();
   headerStatus = undefined;
   clearTimeout(headerTimer);
@@ -680,9 +699,9 @@ const navigationGroups = [
 ];
 
 const modules = {
-  battery: {title:'电池与供电', label:'电池供电', group:'hardware'},
+  battery: {title:'电池与供电', label:'电池供电', sidebarLabel:'电池管理', group:'hardware'},
   hardware: {title:'硬件与系统', label:'硬件系统', group:'hardware'},
-  indicators: {title:'指示灯', group:'hardware', icon:'indicators', after:'hardware'},
+  indicators: {title:'指示灯', sidebarLabel:'灯光配置', group:'hardware', icon:'indicators', after:'hardware', sidebarAfter:'battery'},
   traffic: {title:'流量管理', group:'network', icon:'traffic', page:'network', after:'network'},
   'network-status': {title:'网络状态', group:'network', icon:'signal', after:'devices'},
   'network-settings': {title:'网络设置', group:'network-tools', icon:'settings', page:'more'},
@@ -872,10 +891,12 @@ function moduleShortcuts(container, style, names) {
       }
       const label = document.createElement('span');
       label.className = style === 'menu' ? 'more-label' : '';
-      label.textContent = style === 'dock' ? '电池' : module.label || module.title;
-      if (module.label && style !== 'dock') button.setAttribute('aria-label', module.title);
+      const sidebarLabel = style === 'sidebar' ? module.sidebarLabel : undefined;
+      label.textContent = style === 'dock' ? '电池' : sidebarLabel || module.label || module.title;
+      if (sidebarLabel || (module.label && style !== 'dock')) button.setAttribute('aria-label', sidebarLabel || module.title);
       button.append(label);
-      const previous = module.after && parent.querySelector('[data-action="nav:' + module.after + '"]');
+      const after = (style === 'sidebar' && module.sidebarAfter) || module.after;
+      const previous = after && parent.querySelector('[data-module="' + after + '"], [data-action="nav:' + after + '"]');
       if (previous) previous.after(button);
       else parent.append(button);
     }
@@ -945,6 +966,11 @@ function groupNavigation() {
   for (const item of app.querySelectorAll(':is(.sidebar, .mobile-navigation, #more-sheet) [data-action="nav:sms"]')) {
     const name = [...item.children].find(el => el.textContent.trim() === '短信');
     if (name) name.textContent = '短信服务';
+  }
+  for (const item of app.querySelectorAll('.sidebar [data-action="nav:forward"]')) {
+    const name = [...item.children].find(el => /^(?:(?:Bark|钉钉)\s*转发|转发设置|短信转发|转发)$/i.test(el.textContent.trim()));
+    if (name) name.textContent = '通知配置';
+    if (item.hasAttribute('aria-label') && item.getAttribute('aria-label') !== '通知配置') item.setAttribute('aria-label', '通知配置');
   }
   const current = moduleRoute();
   if (current) app.dataset.modulePage = current;
@@ -1070,7 +1096,7 @@ function mountLive(root) {
       '<span class="m3a-chart-row">' + meter('battery', '电池电量') + meter('battery-temperature', '电池温度') + '</span>' +
       '<span class="m3a-overview-readings m3a-battery-readings">' + reading('power', '充电状态') + reading('powerSource', '供电来源') +
       reading('batteryVoltage', '电池电压') + reading('batteryCurrent', '电池电流') + reading('chargingTime', '充电时长') +
-      reading('chargeTarget', '充电目标') + reading('batteryCycles', '循环次数') + reading('batteryHealth', '电池健康') + '</span>') +
+      reading('chargeTarget', '充电目标') + reading('batteryCycles', '循环次数（驱动）') + reading('batteryHealth', '电池健康') + '</span>') +
     '<div class="m3a-overview-stack">' + liveCard('traffic', 'traffic', '流量用量', trafficMetrics()) +
     liveCard('nav:devices', 'clients', '在线设备',
       '<span class="m3a-metric"><strong data-reading="clients">—</strong><small>台 · Wi-Fi 热点</small></span>') + '</div>' +
@@ -1174,7 +1200,11 @@ function mount(page, mode) {
       root.append(powerAndNetwork, batteryLights);
       void loadControls(leds, 'led-controls');
     }
-    if (mode === 'mobile') root.append(networkStatusTabs(true), block('蜂窝网络与基站', 'radio'));
+    if (mode === 'mobile') {
+      root.append(networkStatusTabs(true));
+      move(page.querySelector(':scope > .advanced-stack'), root);
+      root.append(block('蜂窝网络与基站', 'radio'));
+    }
     if (mode === 'traffic') {
       const traffic = block('流量统计', 'traffic');
       traffic.querySelector('.advanced-content').innerHTML = trafficMetrics(true);
@@ -1643,12 +1673,12 @@ function renderLive() {
   set('batteryVoltage', number(battery.mv, ' mV') || '—');
   set('batteryCurrent', (battery.ma > 0 ? '+' : '') + (number(battery.ma, ' mA') || '—'));
   set('batteryHealth', batteryHealth[battery.health] || battery.health || '—');
-  set('batteryCycles', number(battery.cycles, ' 次') || '—');
   set('chargingTime', Number.isFinite(battery.chargingSeconds)
     ? (battery.chargingStartObserved ? '' : '已观测 · ') + duration(battery.chargingSeconds)
     : battery.state === 'Charging' ? '等待采样' : batteryState[battery.state] ? '当前未充电' : '—');
   set('chargeTarget', battery.chargingLimit > 0 ? '限充至 ' + battery.chargingLimit + '%'
     : Number.isFinite(battery.secondsUntilFull) ? '约 ' + duration(battery.secondsUntilFull) + ' 充满' : '—');
+  set('batteryCycles', number(battery.gaugeCycleRaw, '') || '—');
   panel.querySelector('[data-live-card="battery"]').dataset.batteryLevel = batteryLevel(battery.percent);
   if (freshSample) {
     headerStatus = {...headerStatus, percent:battery.percent, batteryState:battery.state, present:battery.present};
@@ -1701,16 +1731,21 @@ function render() {
     ['健康状态', batteryHealth[battery.health] || battery.health], ['温度', number(battery.celsius, ' °C', 1)],
     ['端电压', number(battery.mv, ' mV')], ['实时电流', number(battery.ma, ' mA', 1)],
     ['平均电流', number(battery.avgMa, ' mA', 1)], ['估算剩余容量', number(battery.remainingMah, ' mAh')],
-    ['学习满充容量', number(battery.fullMah, ' mAh')], ['循环次数', number(battery.cycles, ' 次')],
+    ['学习满充容量', number(battery.fullMah, ' mAh')],
+    ['充电循环次数', '暂无可靠数据'],
+    ['电量计原始计数', Number.isFinite(battery.gaugeCycleRaw) ? battery.gaugeCycleRaw + '（驱动计数）' : ''],
   ]);
   const cell = radio.serving || {};
   const neighbors = (radio.cells || []).filter(item => !item.registered);
+  const signalRows = [['LTE', [radio.rsrp, radio.rsrq, radio.sinr]],
+    ['NR', [radio.ss_rsrp, radio.ss_rsrq, radio.ss_sinr]]].filter(([,values]) => values.some(value => value != null));
   rows('radio', [
     ['运营商 / 制式', [radio.nws, radio.mode || (cell.rat === 'NR' ? '5G NR' : cell.rat)].filter(Boolean).join(' · ')],
     ['PLMN', cell.mcc && cell.mnc ? cell.mcc + cell.mnc : ''],
     ['小区 ID', cell.id], ['TAC / LAC', cell.area], ['PCI / 扰码', cell.pci], ['ARFCN', cell.channel],
     ['频段', radio.band], ...(radio.bandwidth == null ? [] : [['带宽', radio.bandwidth]]),
-    ['RSRP / RSRQ / SINR', [radio.ss_rsrp ?? radio.rsrp, radio.ss_rsrq ?? radio.rsrq, radio.ss_sinr ?? radio.sinr].map((v, i) => v == null ? '—' : v + (i === 0 ? ' dBm' : ' dB')).join(' / ')],
+    ...signalRows.map(([rat,values]) => [rat + ' RSRP / RSRQ / SINR',
+      values.map((value,index) => value == null ? '—' : value + (index === 0 ? ' dBm' : ' dB')).join(' / ')]),
     ...(radio.rssi == null ? [] : [['RSSI', radio.rssi + ' dBm']]),
     ...(radio.cqi == null ? [] : [['CQI', radio.cqi]]), ['QCI / 5QI', radio.qosContexts?.length
       ? radio.qosContexts.map(q => 'CID ' + q.context + ' · ' + q.kind + ' ' + q.value).join('；')
@@ -1738,7 +1773,8 @@ async function sample() {
   try {
     const traffic = source.dataset.mode === 'traffic';
     const indicators = source.dataset.mode === 'indicators';
-    const response = await nativeFetch(overview ? '/v1/live' : traffic ? '/v1/traffic' : indicators ? '/v1/indicators/scheme' : '/v1/telemetry', {
+    const mobile = source.dataset.mode === 'mobile' && zte;
+    const response = await nativeFetch(overview ? '/v1/live' : traffic ? '/v1/traffic' : indicators ? '/v1/indicators/scheme' : mobile ? '/v1/mobile/radio' : '/v1/telemetry', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: auth }),
       signal: controller.signal,
     });
@@ -1757,7 +1793,9 @@ async function sample() {
   } finally {
     clearTimeout(timeout);
     pendingSample = undefined;
-    setSampling(source === panel ? (overview || ['traffic','indicators'].includes(source.dataset.mode)) ? 4000 : 10000 : 0);
+    const usual = overview || ['traffic','indicators','mobile'].includes(source.dataset.mode) ? 4000 : 10000;
+    const delay = telemetry?.refreshing ? (overview ? 650 : source.dataset.mode === 'mobile' ? 1200 : usual) : usual;
+    setSampling(source === panel ? delay : 0);
   }
 }
 
@@ -1874,7 +1912,10 @@ function sync() {
       mountZTENFC(page);
       if (page.zteWiFiDetails) mountZTEWiFiDetails(page, page.zteWiFiDetails);
       mountZTEAccessControl(page);
-      if (page.querySelector('#advanced-mobile') && selected !== 'traffic') mountZTEMobileSettings(page);
+      if (page.querySelector('#advanced-mobile') && selected !== 'traffic') {
+        page.querySelector('#advanced-radio-info')?.remove();
+        mountZTEMobileSettings(page);
+      }
       mountZTEDeviceSettings(page);
     }
     mountVoLTE(page);
@@ -1888,7 +1929,7 @@ function sync() {
       }
     }
     const nativeSummary = page.querySelector(':scope > .network-summary');
-    const nativeMobile = page.querySelector(':scope > .advanced-stack > #advanced-mobile');
+    const nativeMobile = page.querySelector(':scope > .advanced-stack > #advanced-mobile, :scope > #m3a-device-monitor[data-mode="mobile"] > .advanced-stack > #advanced-mobile');
     const base = selected ? modulePage(selected, route.view) : '';
     const mode = nativeSummary && (!base || base === 'overview') ? selected || 'overview'
       : nativeMobile && selected === 'traffic' ? 'traffic'
@@ -2017,9 +2058,37 @@ function mountNotifications(page) {
     callStatus.textContent = error.message;
   });
   calls.append(switchRow('来电通知', callControl), callStatus);
+  const arrivals = document.createElement('section');
+  const arrivalControl = document.createElement('input');
+  arrivalControl.type = 'checkbox';
+  arrivalControl.disabled = true;
+  const arrivalStatus = document.createElement('output');
+  arrivalStatus.setAttribute('aria-live', 'polite');
+  const showArrivals = data => {
+    arrivalControl.checked = data.enabled;
+    arrivalControl.disabled = !data.configured;
+    arrivalStatus.textContent = !data.configured ? '请先保存 Bark 地址' :
+      data.enabled ? '设备接入热点时通知' : '设备接入通知已关闭';
+  };
+  arrivalControl.addEventListener('change', async () => {
+    const enabled = arrivalControl.checked;
+    arrivalControl.disabled = true;
+    try {
+      showArrivals(await (await post('devices/alerts', {enabled})).json());
+    } catch (error) {
+      arrivalControl.checked = !enabled;
+      arrivalControl.disabled = false;
+      arrivalStatus.textContent = error.message;
+    }
+  });
+  block.refreshArrivalBark = configured => showArrivals({enabled:arrivalControl.checked, configured});
+  post('devices/alerts').then(r => r.json()).then(showArrivals).catch(error => {
+    arrivalStatus.textContent = error.message;
+  });
+  arrivals.append(switchRow('设备接入通知', arrivalControl), arrivalStatus);
   const batteryLink = actionButton('电量通知');
   batteryLink.dataset.jump = 'battery';
-  grid.append(card, calls, batteryLink);
+  grid.append(card, calls, arrivals, batteryLink);
   block.append(blockTitle,grid);
   page.prepend(block);
   post('sms/forwarding').then(r => r.json()).then(r => {
@@ -2279,6 +2348,7 @@ function callHistoryPanel() {
   more.hidden = true;
   const filters = [['all', '全部'], ['incoming', '来电'], ['missed', '未接'], ['outgoing', '呼出']];
   const tasks = block('通话任务', 'call-tasks');
+  tasks.classList.add('m3a-call-task-panel');
   const taskRows = tasks.querySelector('.advanced-content');
   const taskList = document.createElement('ol');
   taskList.className = 'm3a-call-list m3a-call-tasks';
@@ -2620,6 +2690,17 @@ function mountWifiShare(page) {
   void section.refreshQR();
 }
 
+function showZTEWiFiClientLimit(form, limit) {
+  const hint = form.parentElement.querySelector('aside.info-panel');
+  if (!hint) return;
+  const label = Array.from(hint.querySelectorAll('dt, small, span, p, div')).find(node =>
+    node.childElementCount === 0 && ['支持接入上限', '当前接入上限'].includes(node.textContent.trim()));
+  if (label?.nextElementSibling) {
+    label.textContent = '当前接入上限';
+    label.nextElementSibling.textContent = Number.isInteger(limit) ? limit + ' 台' : '暂不可读';
+  }
+}
+
 function bindZTEWiFiForm(page) {
   const form = page.querySelector('form[data-submit="save-wifi"]');
   if (!form || form.dataset.zteSave) return;
@@ -2651,6 +2732,7 @@ function bindZTEWiFiForm(page) {
       input.value = String(value);
       syncPickers.get(input)?.();
     }
+    showZTEWiFiClientLimit(form, details.maxClients);
     mountZTEWiFiDetails(page, details);
   };
   form.zteRefresh = () => { edited.clear(); return load(); };
@@ -2880,7 +2962,7 @@ function mountZTEAccessControl(page) {
 }
 
 function applyZTEControlLimits(page) {
-  for (const id of ['firewall','filter-ip','filter-domain','dmz','ports','diagnosis','maintenance']) {
+  for (const id of ['firewall','filter-ip','filter-domain','dmz','ports','diagnosis','maintenance','firmware-capabilities']) {
     page.querySelector('#advanced-' + id)?.remove();
   }
   page.querySelector('[data-action="adv:reset"]')?.remove();
@@ -2946,44 +3028,76 @@ function mountZTEMobileSettings(page) {
   const bands = zteSettingsCard(page, 'bands', '频段选择');
   if (bands) {
     const chooser = document.createElement('div');
-    chooser.className = 'advanced-fields';
+    chooser.className = 'zte-band-groups';
     bands.append(chooser);
-    const {action,status} = zteSettingActions(bands);
-    void request('bands').then(state => {
+    const {action,status,available} = zteSettingActions(bands);
+    status.textContent = '正在读取设备支持的频段';
+    const apply = action('立即应用', async () => {
+      status.textContent = '正在刷新蜂窝协议栈';
+      await request('apply-bands');
+      return '已应用配置，蜂窝协议栈已恢复';
+    });
+    const load = action('读取频段', async () => {
+      const state = await request('bands');
+      if (!bands.isConnected) return '';
+      chooser.replaceChildren();
       for (const [key,title,prefix] of [['lte','4G LTE','B'],['nr','5G NR','n']]) {
-        const supported = state[key] || [];
-        const enabled = new Set(state[key + 'Locked']);
+        const supported = (state[key] || []).map(String).sort((a,b) => Number(a) - Number(b));
+        const selected = new Set((state[key + 'Locked'] || []).map(String).filter(band => supported.includes(band)));
+        if (!selected.size) supported.forEach(band => selected.add(band));
         const group = document.createElement('fieldset');
         const heading = document.createElement('legend');
-        heading.textContent = title;
+        heading.textContent = title + (supported.length ? ' · ' + supported.length + ' 个' : '');
         const row = document.createElement('div');
-        row.className = 'advanced-actions';
+        row.className = 'zte-band-choices';
         group.append(heading,row);
-        const choices = supported.map(band => {
-          const checkbox = document.createElement('input');
-          checkbox.type = 'checkbox';
-          checkbox.value = band;
-          checkbox.checked = !enabled.size || enabled.has(band);
-          row.append(field(prefix + band,checkbox));
-          return checkbox;
-        });
+        for (const band of supported) {
+          const button = actionButton(prefix + band);
+          const reflectSelection = () => {
+            const checked = selected.has(band);
+            button.setAttribute('aria-pressed', String(checked));
+            button.classList.toggle('primary', checked);
+            button.classList.toggle('quiet', !checked);
+          };
+          reflectSelection();
+          button.addEventListener('click', event => {
+            event.stopPropagation();
+            if (selected.has(band)) selected.delete(band);
+            else selected.add(band);
+            reflectSelection();
+          });
+          row.append(button);
+        }
         chooser.append(group);
-        const save = action('保存' + (key === 'lte' ? '4G' : '5G'), async () => {
-          const checked = choices.filter(choice => choice.checked);
-          if (!checked.length) throw new Error('请至少选择一个频段');
-          await request('save-bands', {rat:key,bands:checked.length === choices.length ? [] : checked.map(choice=>choice.value)});
-          return '原厂已保存，可立即应用。';
+        const save = actionButton(key === 'lte' ? '保存 4G' : '保存 5G');
+        save.disabled = !supported.length;
+        const controls = document.createElement('div');
+        controls.className = 'advanced-actions';
+        controls.append(save);
+        group.append(controls);
+        if (!supported.length) tip(group,'固件未返回此制式的可选频段。');
+        save.addEventListener('click', async event => {
+          event.stopPropagation();
+          if (!selected.size) {
+            status.textContent = '请至少选择一个频段';
+            return;
+          }
+          group.disabled = true;
+          try {
+            await request('save-bands', {rat:key,bands:supported.filter(band => selected.has(band))});
+            status.textContent = title + ' 频段已保存并回读';
+          } catch (error) { status.textContent = error.message; }
+          finally { group.disabled = false; }
         });
-        save.disabled = !choices.length;
       }
-      const apply = action('立即应用', async () => {
-        status.textContent = '正在刷新蜂窝协议栈';
-        await request('apply-bands');
-        return '已应用配置，蜂窝协议栈已恢复';
-      });
-      apply.disabled = false;
-      tip(bands, '立即应用会短暂中断蜂窝网络。');
-    }).catch(error => { status.textContent = error.message; });
+      const usable = !!(state.lte?.length || state.nr?.length);
+      available(apply,usable);
+      load.hidden = usable;
+      return usable ? '' : '设备未返回可选频段，可重新读取';
+    });
+    available(load,true);
+    load.click();
+    tip(bands, '频段来自本机固件报告。立即应用会短暂中断蜂窝网络。');
   }
   const cells = zteSettingsCard(page, 'channel', '小区锁定');
   if (cells) {
@@ -3108,7 +3222,51 @@ function mountZTEMobileSettings(page) {
   }
 }
 
+function mountZTEPhysicalKeys(page) {
+  const power = zteSettingsCard(page, 'power-key', '电源键');
+  const wifi = zteSettingsCard(page, 'wifi-key', 'Wi‑Fi 键');
+  const panels = [];
+  if (power) {
+    const blockSIM = document.createElement('input');
+    blockSIM.type = 'checkbox';
+    power.append(switchRow('屏蔽双击切卡', blockSIM));
+    tip(power, '短按交由系统。按住至少 3 秒后松手关机，持续按住 5 秒重启。');
+    panels.push({content:power, input:blockSIM, values:() => ({blockSIMSwitch:blockSIM.checked}),
+      fill:data => {blockSIM.checked = data.blockSIMSwitch;}});
+  }
+  if (wifi) {
+    const select = document.createElement('select');
+    select.append(new Option('长按 5 秒重启', 'restart'), new Option('停用按键', 'blocked'));
+    wifi.append(field('按键行为', themedSelect(select, '读取策略')));
+    tip(wifi, '已屏蔽切换 Wi‑Fi 频段。重启模式仅响应持续按住 5 秒。');
+    panels.push({content:wifi, input:select, values:() => ({secondary:select.value}),
+      fill:data => {select.value = data.secondary; syncPickers.get(select)?.();}});
+  }
+  if (!panels.length) return;
+  const handlers = panels.map(({content,input,values,fill}) => {
+    const {action,status,available} = zteSettingActions(content);
+    input.disabled = true;
+    const apply = data => {
+      input.disabled = !data.active;
+      fill(data);
+      available(save,data.active);
+      status.textContent = data.active ? '' : '物理按键控制未启用';
+    };
+    const save = action('保存设置', async () => {
+      apply(await (await post('device/keys',values())).json());
+      return '已保存';
+    });
+    return {apply,status};
+  });
+  post('device/keys').then(response => response.json()).then(data => {
+    handlers.forEach(({apply}) => apply(data));
+  }).catch(error => {
+    handlers.forEach(({status}) => {status.textContent = error.message;});
+  });
+}
+
 function mountZTEDeviceSettings(page) {
+  if (page.querySelector('#advanced-system')) mountZTEPhysicalKeys(page);
   if (page.querySelector('#advanced-system')) {
     const content = zteSettingsCard(page, 'system', '设备与电源');
     if (content) {
@@ -3131,7 +3289,11 @@ function mountZTEDeviceSettings(page) {
   if (page.querySelector('#advanced-logs')) {
     const content = zteSettingsCard(page, 'logs', '设备日志');
     if (content) {
-      const {action,status,available} = zteSettingActions(content);
+      const layout = document.createElement('div');
+      layout.className = 'zte-log-actions';
+      content.append(layout);
+      const {action,status,available} = zteSettingActions(layout);
+      layout.prepend(status);
       const capture = async command => (await post('stock/set',{cmd:401,mtk_logger_status:command})).json();
       const apply = state => {
         available(start, !state.captureActive);
@@ -3821,7 +3983,12 @@ function mountVoLTE(page) {
 }
 
 function mountWifiUplink(page) {
-  if (!page.querySelector('#wifi-password') || page.querySelector('#m3a-wifi-uplink')) return;
+  if (!page.querySelector('#wifi-password')) return;
+  const existing = page.querySelector(':scope > #m3a-wifi-uplink');
+  if (existing) {
+    if (page.lastElementChild !== existing) page.append(existing);
+    return;
+  }
   const card = block('Wi‑Fi 上联', 'wifi-uplink');
   card.id = 'm3a-wifi-uplink';
   const rows = card.querySelector('[data-monitor-rows]');
@@ -3849,7 +4016,7 @@ function mountWifiUplink(page) {
   feedback.setAttribute('aria-live', 'polite');
   rows.append(switchRow('启用 Wi‑Fi 上联', toggle), stateText, controls, feedback);
   controls.append(field('可用网络', picker), passwordField, actions);
-  page.prepend(card);
+  page.append(card);
 
   const securityName = {open:'开放', owe:'OWE', wpa2:'WPA2', wpa3:'WPA3'};
   let networks = [];
@@ -4096,7 +4263,7 @@ function showNetworkIndicators(output, data) {
   if (output.textContent !== text) output.textContent = text;
 }
 
-const indicatorColorLabels = {white:'白色',blue:'蓝色',red:'红色',orange:'红白混合',cyan:'蓝白混合',purple:'红蓝混合'};
+const indicatorColorLabels = {white:'白色',blue:'蓝色',red:'红色',pink:'粉色（红＋白）',orange:'红白混合',cyan:'蓝白混合',purple:'红蓝混合'};
 
 function indicatorPreview(path, label, values, feedback) {
   const button = actionButton(label);
@@ -4197,10 +4364,13 @@ function networkIndicatorSettings() {
 function showBatteryIndicator(output, data) {
   if (Number(output.dataset.sampledAt || 0) > data.sampledAt) return;
   output.dataset.sampledAt = data.sampledAt;
-  const {supported, temperature, level, fault, factory, color, preview} = data;
+  const {supported, temperature, level, fault, factory, color, preview, percent} = data;
   const state = !supported ? '电池灯驱动暂不可用' : fault || (factory ? '原厂控制 · 已保留自定义设置' :
     preview ? preview + ' · 正在试亮' : level === 'red' ? (color || '红灯') + ' · 严重高温' : level === 'orange' ? (color || '橙灯') + ' · 高温' :
+    level === 'charge-flash' ? '蓝白交替 · 充电中' :
     level === 'charging' ? color + ' · 充电中' : level === 'full' ? color + ' · 已充满' :
+    level === 'low' ? color + ' · 低电量' :
+    level === 'mid' || level === 'upper' ? color + ' · 电量 ' + percent + '%' :
     Number.isFinite(temperature) ? '由原厂控制' : '电池温度暂不可读');
   const text = [factory ? '' : number(temperature, ' °C', 1), state].filter(Boolean).join(' · ');
   if (output.textContent !== text) output.textContent = text;
@@ -4222,12 +4392,21 @@ function batteryIndicatorSettings() {
   fields.className = 'advanced-fields';
   fields.append(field(zte ? '高温（°C）' : '高温 · 橙灯（°C）', high), field(zte ? '严重高温（°C）' : '严重高温 · 红灯（°C）', critical));
   const pickers = {};
+  const capacityLamp = document.createElement('input');
+  const chargeFlash = document.createElement('input');
+  capacityLamp.type = chargeFlash.type = 'checkbox';
+  const lowMax = percentInput();
+  const midMax = percentInput();
+  lowMax.min = '0';
+  lowMax.max = midMax.max = '99';
   if (zte) {
+    fields.append(field('低电量档上限（%）', lowMax), field('中电量档上限（%）', midMax));
     for (const [key,label,fallback] of [
       ['highColor','高温颜色','orange'], ['criticalColor','严重高温颜色','red'],
-      ['chargingColor','充电颜色',''], ['fullColor','满电颜色',''],
+      ['lowColor','低电量颜色','red'], ['midColor','中电量颜色','pink'], ['upperColor','高电量颜色','white'],
+      ['chargingColor','备用充电颜色',''], ['fullColor','满电时指定颜色',''],
     ]) {
-      const colors = fallback ? indicatorColorLabels : {'':'原厂控制',...indicatorColorLabels};
+      const colors = fallback ? indicatorColorLabels : {'':'随电量或原厂',...indicatorColorLabels};
       const picker = pickers[key] = {...indicatorPicker(colors,label),fallback};
       fields.append(field(label,picker.rendered));
     }
@@ -4245,20 +4424,29 @@ function batteryIndicatorSettings() {
   actions.className = 'advanced-actions';
   actions.append(save);
   if (zte) actions.append(indicatorPreview('battery/indicator','试亮高温',() => pickers.highColor.select.value,feedback),
-    indicatorPreview('battery/indicator','试亮临界',() => pickers.criticalColor.select.value,feedback));
+    indicatorPreview('battery/indicator','试亮临界',() => pickers.criticalColor.select.value,feedback),
+    indicatorPreview('battery/indicator','试亮电量',() => pickers.midColor.select.value,feedback));
   actions.append(feedback);
   const controls = document.createElement('fieldset');
   controls.disabled = true;
-  controls.append(switchRow('启用温度提示', enabled), fields, actions);
+  controls.append(switchRow('启用温度提示', enabled));
+  if (zte) controls.append(switchRow('按电量显示', capacityLamp), switchRow('充电蓝白交替', chargeFlash));
+  controls.append(fields, actions);
   form.append(state, controls);
   section.append(form);
-  tip(section, zte ? '温度提示优先于充电和满电颜色。电池灯使用红、白、蓝三路，混合选项同时点亮对应通道。' :
+  tip(section, zte ? '档位包含上限值。优先级依次为严重高温、低电量、高温、充电蓝白交替、普通电量。粉色使用红白通道混光。' :
     '温度提示优先于充电和电量灯光，每档回落 2 °C 后切换，恢复正常后由原厂控制。');
   const apply = data => {
     showBatteryIndicator(state, data);
     enabled.checked = data.policy.enabled;
     high.value = data.policy.high;
     critical.value = data.policy.critical;
+    if (zte) {
+      capacityLamp.checked = data.policy.capacityLamp;
+      chargeFlash.checked = data.policy.chargeFlash;
+      lowMax.value = data.policy.lowMax;
+      midMax.value = data.policy.midMax;
+    }
     for (const [key,{select,fallback}] of Object.entries(pickers)) {
       select.value = data.policy[key] || fallback;
       syncPickers.get(select)?.();
@@ -4274,6 +4462,8 @@ function batteryIndicatorSettings() {
     feedback.textContent = '';
     try {
       const policy = {enabled:enabled.checked, high:high.valueAsNumber, critical:critical.valueAsNumber};
+      if (zte) Object.assign(policy, {capacityLamp:capacityLamp.checked, chargeFlash:chargeFlash.checked,
+        lowMax:lowMax.valueAsNumber, midMax:midMax.valueAsNumber});
       for (const [key,{select}] of Object.entries(pickers)) policy[key] = select.value;
       apply(await (await post('battery/indicator', policy)).json());
       feedback.textContent = '已保存';
@@ -4793,13 +4983,23 @@ function mountATPresets(page) {
 
 const reservationMessages = {
   mount: '重启设备后加载固定 IP 配置',
-  framework: '固定 IP 已保存，等待设备启用 DHCP 固定租约',
+  framework: '系统 DHCP 暂无固定租约，可在终端设置静态 IPv4',
   unavailable: '暂时无法确认热点 DHCP 状态',
   reload: '已保存，热点 DHCP 暂未重新加载，请重试',
   pool: '热点网段已变更，重启设备后重新加载 DHCP 地址池',
 };
 
 function mountClientEditors(page) {
+  const devices = page.querySelector('.devices-panel');
+  if (devices && clientIPv4 && !devices.querySelector('.m3a-static-ipv4-note')) {
+    const {gateway, mask, dns, poolStart, poolEnd} = clientIPv4;
+    const note = document.createElement('p');
+    note.className = 'field-note m3a-static-ipv4-note';
+    const pool = poolStart && poolEnd ? ' · DHCP 地址池 ' + poolStart + ' 至 ' + poolEnd : '';
+    note.textContent = '终端静态 IPv4 · 网关 ' + gateway + ' · 掩码 ' + mask + ' · DNS ' + dns + pool +
+      '。请选择此网段内、DHCP 地址池之外且未使用的地址。';
+    devices.append(note);
+  }
   for (const card of page.querySelectorAll('.devices-panel .client-card')) {
     if (card.querySelector('.m3a-client-config')) continue;
     const device = knownDevices.find(d=>d.mac && card.textContent.toLowerCase().includes(String(d.mac).toLowerCase()));
@@ -4819,29 +5019,35 @@ function mountClientEditors(page) {
     ip.inputMode = 'decimal';
     ip.value = device.fixedIP || '';
     ip.placeholder = device.ipv4 || device.ip || '';
+    const canReserve = !zte || device.reservationsReady !== false;
+    ip.readOnly = !canReserve;
+    if (!canReserve) ip.value = ip.placeholder;
     const save = actionButton('保存设置');
     save.type = 'submit';
     const result = document.createElement('output');
     result.setAttribute('aria-live','polite');
-    if (device.fixedIP) {
+    if (!canReserve) {
+      result.textContent = reservationMessages[device.reservationsStatus] || '自动固定 IPv4 暂不可用';
+    } else if (device.fixedIP) {
       result.textContent = reservationMessages[device.reservationsStatus] ||
         (device.fixedIP === ip.placeholder ? '客户端已使用固定 IP' : '固定 IP 等待客户端续租');
     }
-    form.append(field('设备名称',name),field('固定 IPv4（留空自动分配）',ip),save,result);
+    form.append(field('设备名称',name),field(canReserve ? '固定 IPv4（留空自动分配）' : '当前 IPv4',ip),save,result);
     form.addEventListener('submit',async event=>{
       event.preventDefault();
-      const ipChanged = ip.value.trim() !== (device.fixedIP || '');
+      const fixedIP = canReserve ? ip.value.trim() : device.fixedIP || '';
+      const ipChanged = fixedIP !== (device.fixedIP || '');
       save.disabled = true;
       try {
-        const data = await (await post('devices/config',{mac:device.mac,name:name.value,fixedIP:ip.value})).json();
+        const data = await (await post('devices/config',{mac:device.mac,name:name.value,fixedIP})).json();
         device.alias = data.preference.name || '';
         device.fixedIP = data.preference.fixedIP || '';
         device.reservationsStatus = data.reservationsStatus;
         name.value = device.alias;
-        ip.value = device.fixedIP;
+        if (canReserve) ip.value = device.fixedIP;
         const title = card.querySelector('h3');
         if (title && (device.alias || original)) title.textContent = device.alias || original;
-        result.textContent = ipChanged || device.fixedIP
+        result.textContent = canReserve && (ipChanged || device.fixedIP)
           ? reservationMessages[data.reservationsStatus] || (device.fixedIP === ip.placeholder
             ? '客户端已使用固定 IP' : '已保存，等待客户端续租')
           : '设备名称已保存';

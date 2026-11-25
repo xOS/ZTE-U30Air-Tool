@@ -29,6 +29,37 @@ func (u *webUI) zteOperatorAT(ctx context.Context, slot int, at string) (string,
 	return zteAT(ctx, u.runner(), slot, at)
 }
 
+func (z *zteAPI) mobileAdvancedBase(ctx context.Context, password string) (object, error) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	if err := z.authenticate(ctx, password); err != nil {
+		return nil, err
+	}
+	const fields = "sim_slot,network_type,network_net_select,net_select,ppp_status,ConnectionMode,apn,apn_wan_apn,flux_monthly_rx_bytes,flux_monthly_tx_bytes,monthly_rx_bytes,monthly_tx_bytes"
+	raw, err := z.read(ctx, fields+","+zteMonthlyFields)
+	if err != nil {
+		return nil, err
+	}
+	stockMode := stockText(raw, "network_net_select", "net_select")
+	if stockText(raw, "sim_slot", "ppp_status") == "" && stockMode == "" {
+		return nil, fmt.Errorf("中兴原厂未返回移动网络配置")
+	}
+	if slot := stockText(raw, "sim_slot"); slot == "0" || slot == "1" {
+		z.slot.Store(int32(stockInt(raw, "sim_slot")))
+	}
+	if stockText(raw, "autoConnectWhenRoaming") == "" {
+		if connection, err := z.read(ctx, "ConnectionMode"); err == nil {
+			raw["autoConnectWhenRoaming"] = connection["autoConnectWhenRoaming"]
+		}
+	}
+	view := zteBase(raw)
+	z.addDailyQuota(view)
+	if state, err := zteAirplaneMode(ctx, ""); err == nil {
+		view["airplane_state"] = state
+	}
+	return view, nil
+}
+
 func zteBands(values []any) []string {
 	bands := []string{}
 	for _, value := range values {
@@ -55,8 +86,12 @@ func (z *zteAPI) readBandSettings(ctx context.Context) (object, error) {
 	if err != nil {
 		return nil, err
 	}
+	return zteBandView(raw), nil
+}
+
+func zteBandView(raw object) object {
 	return object{"lte": zteBands(asList(raw["frequency_support_4g"])), "nr": zteBands(asList(raw["frequency_support_5g"])),
-		"lteLocked": zteBandLock(raw, "lte_band_lock"), "nrLocked": zteBandLock(raw, "nr_band_lock")}, nil
+		"lteLocked": zteBandLock(raw, "lte_band_lock"), "nrLocked": zteBandLock(raw, "nr_band_lock")}
 }
 
 func (z *zteAPI) writeBandSettings(ctx context.Context, input object) (object, error) {
@@ -88,15 +123,25 @@ func (z *zteAPI) writeBandSettings(ctx context.Context, input object) (object, e
 		return nil, err
 	}
 	slices.Sort(bands)
+	slices.Sort(supported)
+	automatic := len(bands) == 0 || slices.Equal(bands, supported)
+	var confirmed object
 	if !zteWait(ctx, 4*time.Second, func(ctx context.Context) bool {
 		readback, err := z.read(ctx, zteBandsFields)
 		actual := zteBandLock(readback, lockKey)
 		slices.Sort(actual)
-		return err == nil && slices.Equal(bands, actual)
+		if err != nil {
+			return false
+		}
+		if !slices.Equal(bands, actual) && !(automatic && (len(actual) == 0 || slices.Equal(supported, actual))) {
+			return false
+		}
+		confirmed = zteBandView(readback)
+		return true
 	}) {
 		return nil, fmt.Errorf("中兴未确认频段配置已保存")
 	}
-	return z.readBandSettings(ctx)
+	return confirmed, nil
 }
 
 func (u *webUI) applyZTEBands(ctx context.Context, password string) (object, error) {
@@ -306,7 +351,7 @@ func (z *zteAPI) mobileSettings(ctx context.Context, password string, run comman
 			return nil, err
 		}
 		view := zteOperatorView(raw)
-		if action == "auto-operator" || (action == "operator" && view["scanning"] == false) {
+		if action == "auto-operator" || (action == "operator" && view["scanning"] == false && view["mode"] != "auto_select" && view["mode"] != "manual_select") {
 			if mode := readMode(ctx); mode != "" {
 				view["mode"] = mode
 			}

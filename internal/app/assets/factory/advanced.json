@@ -1740,16 +1740,6 @@
     ]
   },
   {
-    "id": "firmware-capabilities",
-    "title": "固件功能",
-    "group": "无线网络",
-    "fields": [],
-    "ops": [],
-    "query": {},
-    "custom": "capabilities",
-    "note": "原版中的访客网络、Wi-Fi 中继及 WPS 页面只有静态占位内容，没有可执行的固件接口；本模块保留功能说明，不显示无法执行的保存按钮。 双频同时广播未由当前固件提供。"
-  },
-  {
     "id": "radio-info",
     "title": "移动信号详情",
     "group": "移动网络",

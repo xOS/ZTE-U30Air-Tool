@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"net"
 	"path/filepath"
 	"testing"
 
@@ -37,5 +38,22 @@ func TestPrepareZTEDHCPUsesSavedGatewayAndLeaseHours(t *testing.T) {
 	}
 	if value := statefile.ReadText(path); value != "dhcp-range=192.168.8.10,192.168.8.96,255.255.255.0,14400s" {
 		t.Fatalf("unexpected pool: %q", value)
+	}
+}
+
+func TestZTEConnectedDevicesManualIPv4UsesActiveBridge(t *testing.T) {
+	addr, subnet, err := net.ParseCIDR("192.168.0.1/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subnet.IP = addr.To4()
+	settings := zteStaticIPv4Settings(object{"dhcp_start": "192.168.0.2", "dhcp_end": "192.168.0.253"}, subnet)
+	if settings["gateway"] != "192.168.0.1" || settings["dns"] != settings["gateway"] ||
+		settings["mask"] != "255.255.255.0" || settings["poolEnd"] != "192.168.0.253" {
+		t.Fatalf("unexpected manual configuration: %v", settings)
+	}
+	settings = zteStaticIPv4Settings(object{"dhcp_start": "192.168.43.2", "dhcp_end": "192.168.43.253"}, subnet)
+	if settings["poolStart"] != nil || settings["poolEnd"] != nil {
+		t.Fatalf("stale pool exposed: %v", settings)
 	}
 }

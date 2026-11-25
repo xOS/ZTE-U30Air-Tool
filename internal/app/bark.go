@@ -14,15 +14,16 @@ import (
 const defaultServer = "https://api.day.app"
 
 type settings struct {
-	Server   string           `json:"server"`
-	Key      string           `json:"key"`
-	Enabled  bool             `json:"enabled"`
-	Device   string           `json:"device"`
-	Prefix   string           `json:"prefix"`
-	Interval int              `json:"interval"`
-	Battery  batteryPolicy    `json:"battery"`
-	Charging chargePolicy     `json:"charging"`
-	Calls    *callAlertPolicy `json:"calls,omitempty"`
+	Server       string           `json:"server"`
+	Key          string           `json:"key"`
+	Enabled      bool             `json:"enabled"`
+	Device       string           `json:"device"`
+	Prefix       string           `json:"prefix"`
+	Interval     int              `json:"interval"`
+	Battery      batteryPolicy    `json:"battery"`
+	Charging     chargePolicy     `json:"charging"`
+	ClientAlerts *bool            `json:"clientAlerts,omitempty"`
+	Calls        *callAlertPolicy `json:"calls,omitempty"`
 }
 
 func barkEndpoint(server string) (string, error) {
