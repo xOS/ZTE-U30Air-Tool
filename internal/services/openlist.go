@@ -1,0 +1,400 @@
+package services
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"local/zte-u30air-tool/internal/jsonvalue"
+	"local/zte-u30air-tool/internal/moduleinfo"
+	"local/zte-u30air-tool/internal/statefile"
+)
+
+const defaultOpenListPort = 5244
+
+var openListHealthClient = &http.Client{Timeout: 700 * time.Millisecond, Transport: &http.Transport{},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+type openListSettings struct {
+	Port      int  `json:"port"`
+	AutoStart bool `json:"autoStart"`
+}
+
+type openListInitialLogin struct {
+	Password string `json:"password"`
+	Ready    bool   `json:"ready"`
+}
+
+type openListProcess struct {
+	PID     int    `json:"pid"`
+	Birth   string `json:"birth"`
+	Boot    string `json:"boot"`
+	Port    int    `json:"port"`
+	Version string `json:"version"`
+}
+
+// OpenList manages the bundled server and its persisted configuration.
+type OpenList struct {
+	dir        string
+	binDir     string
+	mu         sync.Mutex
+	message    string
+	updateMu   sync.Mutex
+	updating   bool
+	updateText string
+}
+
+// NewOpenList constructs the OpenList manager for the given state and binary directories.
+func NewOpenList(dir, binDir string) OpenList {
+	return OpenList{dir: dir, binDir: binDir}
+}
+
+// SavedOpenListPID reads the existing process record for state migration.
+func SavedOpenListPID(dir string) int {
+	var p openListProcess
+	_ = statefile.ReadJSON(filepath.Join(dir, "openlist.pid"), &p)
+	return p.PID
+}
+
+func requestInt(input map[string]any, key string) int {
+	value, _ := strconv.Atoi(jsonvalue.Text(input[key]))
+	return value
+}
+
+func (o *OpenList) settings() (openListSettings, error) {
+	cfg := openListSettings{Port: defaultOpenListPort}
+	if err := statefile.ReadJSON(filepath.Join(o.dir, "settings.json"), &cfg); err != nil {
+		return openListSettings{}, fmt.Errorf("无法读取 OpenList 设置")
+	}
+	if !validOpenListPort(cfg.Port) {
+		return openListSettings{}, fmt.Errorf("OpenList 端口设置无效")
+	}
+	return cfg, nil
+}
+
+func validOpenListPort(port int) bool {
+	return port >= 1024 && port <= 65535 && port != 8899 && port != 8882
+}
+
+func procBirth(pid int) string {
+	if pid <= 1 {
+		return ""
+	}
+	line := statefile.ReadText("/proc/" + strconv.Itoa(pid) + "/stat")
+	index := strings.LastIndex(line, ") ")
+	if index < 0 {
+		return ""
+	}
+	fields := strings.Fields(line[index+2:])
+	if len(fields) <= 19 || fields[0] == "Z" {
+		return ""
+	}
+	return fields[19]
+}
+
+func (o *OpenList) pidPath() string     { return filepath.Join(o.dir, "openlist.pid") }
+func (o *OpenList) logPath() string     { return filepath.Join(o.dir, "service.log") }
+func (o *OpenList) initialPath() string { return filepath.Join(o.dir, "initial-password.json") }
+
+func (o *OpenList) owned(p openListProcess) bool {
+	if p.Boot == "" || p.Boot != statefile.ReadText("/proc/sys/kernel/random/boot_id") ||
+		p.Birth == "" || procBirth(p.PID) != p.Birth || !tailVersion.MatchString(p.Version) {
+		return false
+	}
+	exe, err := os.Readlink("/proc/" + strconv.Itoa(p.PID) + "/exe")
+	exe = strings.TrimSuffix(exe, " (deleted)")
+	return err == nil && (moduleinfo.BundledCorePath(exe, o.binDir, "openlist") ||
+		exe == filepath.Join(o.dir, "cores", p.Version, "openlist"))
+}
+
+func (o *OpenList) process() openListProcess {
+	var p openListProcess
+	if statefile.ReadJSON(o.pidPath(), &p) == nil && o.owned(p) {
+		return p
+	}
+	return openListProcess{}
+}
+
+func openListReady(ctx context.Context, port int) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		"http://127.0.0.1:"+strconv.Itoa(port)+"/ping", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := openListHealthClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 32))
+	return err == nil && resp.StatusCode == http.StatusOK && strings.TrimSpace(string(body)) == "pong"
+}
+
+// Preserve independently configured OpenList storage and database settings.
+func setOpenListPort(path string, port int) error {
+	cfg := map[string]json.RawMessage{}
+	if err := statefile.ReadJSON(path, &cfg); err != nil || cfg == nil {
+		return fmt.Errorf("无法读取 OpenList 原生配置")
+	}
+	relocated := false
+	if path == filepath.Join(moduleinfo.StateDir, "openlist", "data", "config.json") {
+		for _, previous := range []string{moduleinfo.RenamedStateDir, moduleinfo.PreviousStateDir, moduleinfo.LegacyStateDir} {
+			if relocateOpenListPaths(cfg, previous, moduleinfo.StateDir) {
+				relocated = true
+			}
+		}
+	}
+	scheme := map[string]json.RawMessage{}
+	if raw := cfg["scheme"]; raw != nil {
+		if err := json.Unmarshal(raw, &scheme); err != nil || scheme == nil {
+			return fmt.Errorf("无法读取 OpenList 监听配置")
+		}
+	}
+	value := json.RawMessage(strconv.Itoa(port))
+	if string(scheme["http_port"]) == string(value) && !relocated {
+		return nil
+	}
+	scheme["http_port"] = value
+	encoded, err := json.Marshal(scheme)
+	if err != nil {
+		return err
+	}
+	cfg["scheme"] = encoded
+	return statefile.SaveJSON(path, cfg)
+}
+
+func relocateOpenListPaths(cfg map[string]json.RawMessage, from, to string) bool {
+	replace := func(fields map[string]json.RawMessage, keys ...string) bool {
+		changed := false
+		for _, key := range keys {
+			var path string
+			if json.Unmarshal(fields[key], &path) == nil && moduleinfo.PathInState(path, from) {
+				fields[key], _ = json.Marshal(to + strings.TrimPrefix(path, from))
+				changed = true
+			}
+		}
+		return changed
+	}
+	changed := replace(cfg, "temp_dir", "bleve_dir", "dist_dir")
+	for _, group := range []struct {
+		name string
+		keys []string
+	}{
+		{"database", []string{"db_file"}},
+		{"log", []string{"name"}},
+		{"scheme", []string{"cert_file", "key_file", "unix_file"}},
+	} {
+		var section map[string]json.RawMessage
+		if json.Unmarshal(cfg[group.name], &section) == nil && replace(section, group.keys...) {
+			cfg[group.name], _ = json.Marshal(section)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (o *OpenList) prepareAdmin(ctx context.Context, core, data string, fresh bool) error {
+	var login openListInitialLogin
+	if err := statefile.ReadJSON(o.initialPath(), &login); err != nil {
+		return fmt.Errorf("无法读取 OpenList 初始登录设置")
+	}
+	if login.Ready || (!fresh && login.Password == "") {
+		return nil
+	}
+	if login.Password == "" {
+		var secret [24]byte
+		if _, err := rand.Read(secret[:]); err != nil {
+			return err
+		}
+		login.Password = base64.RawURLEncoding.EncodeToString(secret[:])
+		if err := statefile.SaveJSON(o.initialPath(), login); err != nil {
+			return fmt.Errorf("无法保存 OpenList 初始密码")
+		}
+	}
+	probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	// The admin command initializes the native database without opening a network port.
+	cmd := exec.CommandContext(probe, core, "admin", "--data", data)
+	cmd.Dir = o.dir
+	cmd.Env = append(cmd.Environ(), "OPENLIST_ADMIN_PASSWORD="+login.Password)
+	output, err := cmd.Output()
+	if err != nil || !strings.Contains(string(output), "Admin user's username: admin\n") {
+		return fmt.Errorf("无法初始化 OpenList 登录凭据")
+	}
+	login.Ready = true
+	if err := statefile.SaveJSON(o.initialPath(), login); err != nil {
+		return fmt.Errorf("无法保存 OpenList 初始密码")
+	}
+	return nil
+}
+
+func (o *OpenList) start(ctx context.Context, cfg openListSettings) error {
+	if o.process().PID != 0 {
+		return nil
+	}
+	core, version := o.core()
+	if info, err := os.Stat(core); err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0100 == 0 {
+		return fmt.Errorf("OpenList 核心不可用")
+	}
+	address := net.JoinHostPort("", strconv.Itoa(cfg.Port))
+	test, err := net.Listen("tcp", address)
+	if err != nil {
+		return fmt.Errorf("OpenList 端口 %d 已被占用或无法监听", cfg.Port)
+	}
+	_ = test.Close()
+	data := filepath.Join(o.dir, "data")
+	if err := os.MkdirAll(data, 0700); err != nil {
+		return err
+	}
+	configPath := filepath.Join(data, "config.json")
+	_, configErr := os.Stat(configPath)
+	_, dbErr := os.Stat(filepath.Join(data, "data.db"))
+	if err := o.prepareAdmin(ctx, core, data, os.IsNotExist(configErr) && os.IsNotExist(dbErr)); err != nil {
+		return err
+	}
+	if err := setOpenListPort(configPath, cfg.Port); err != nil {
+		return err
+	}
+	if info, err := os.Stat(o.logPath()); err == nil && info.Size() > 1<<20 {
+		_ = os.Rename(o.logPath(), o.logPath()+".old")
+	}
+	out, err := os.OpenFile(o.logPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("无法写入 OpenList 服务日志")
+	}
+	defer out.Close()
+	cmd := exec.Command(core, "server", "--data", data, "--log-std")
+	cmd.Dir, cmd.Stdout, cmd.Stderr = o.dir, out, out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("OpenList 启动失败：%w", err)
+	}
+	p := openListProcess{PID: cmd.Process.Pid, Birth: procBirth(cmd.Process.Pid),
+		Boot: statefile.ReadText("/proc/sys/kernel/random/boot_id"), Port: cfg.Port, Version: version}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	if p.Birth == "" {
+		_ = cmd.Process.Kill()
+		return fmt.Errorf("OpenList 核心提前退出")
+	}
+	if err := statefile.SaveJSON(o.pidPath(), p); err != nil {
+		_ = cmd.Process.Kill()
+		return fmt.Errorf("无法记录 OpenList 进程")
+	}
+	probe, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if o.owned(p) && openListReady(probe, cfg.Port) {
+			return nil
+		}
+		select {
+		case <-done:
+			_ = os.Remove(o.pidPath())
+			return fmt.Errorf("OpenList 核心提前退出")
+		case <-probe.Done():
+			_ = o.stop(p)
+			return fmt.Errorf("OpenList 未在端口 %d 就绪", cfg.Port)
+		case <-tick.C:
+		}
+	}
+}
+
+func (o *OpenList) stop(p openListProcess) error {
+	if o.owned(p) {
+		if err := syscall.Kill(p.PID, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return fmt.Errorf("停止 OpenList 失败")
+		}
+		for attempt := 0; attempt < 30 && o.owned(p); attempt++ {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if o.owned(p) {
+			return fmt.Errorf("OpenList 正在退出")
+		}
+	}
+	_ = os.Remove(o.pidPath())
+	return nil
+}
+
+// Restore starts OpenList when its startup preference is enabled.
+func (o *OpenList) Restore() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	cfg, err := o.settings()
+	if err == nil && cfg.AutoStart && o.process().PID == 0 {
+		err = o.start(context.Background(), cfg)
+	}
+	if err != nil {
+		o.message = err.Error()
+	}
+}
+
+// Route handles an OpenList request from the management service.
+func (o *OpenList) Route(ctx context.Context, input map[string]any) (map[string]any, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	cfg, err := o.settings()
+	if err != nil {
+		return nil, err
+	}
+	switch action := jsonvalue.Text(input["action"]); action {
+	case "":
+	case "start":
+		err = o.start(ctx, cfg)
+	case "stop":
+		err = o.stop(o.process())
+	case "autostart", "settings":
+		if action == "autostart" {
+			enabled, ok := input["enabled"].(bool)
+			if !ok {
+				return nil, fmt.Errorf("请输入有效的开机启动状态")
+			}
+			cfg.AutoStart = enabled
+		} else {
+			cfg.Port = requestInt(input, "port")
+			if !validOpenListPort(cfg.Port) {
+				return nil, fmt.Errorf("请填写可用的 OpenList 端口（1024–65535）")
+			}
+		}
+		if err = os.MkdirAll(o.dir, 0700); err == nil {
+			err = statefile.SaveJSON(filepath.Join(o.dir, "settings.json"), cfg)
+		}
+	case "update":
+		o.queueUpdate()
+	case "credentials":
+		var login openListInitialLogin
+		if statefile.ReadJSON(o.initialPath(), &login) == nil && login.Ready && login.Password != "" {
+			return map[string]any{"username": "admin", "initialPassword": login.Password}, nil
+		}
+		return nil, fmt.Errorf("启动 OpenList 完成初始化后可查看首次登录凭据")
+	default:
+		return nil, fmt.Errorf("未知的 OpenList 操作")
+	}
+	if err != nil {
+		o.message = err.Error()
+		return nil, err
+	}
+	if input["action"] != nil && input["action"] != "" {
+		o.message = ""
+	}
+	p := o.process()
+	_, version := o.core()
+	return map[string]any{"running": p.PID != 0 && openListReady(ctx, p.Port), "processActive": p.PID != 0,
+		"port": cfg.Port, "runningPort": p.Port, "version": version, "runningVersion": p.Version,
+		"autoStart": cfg.AutoStart, "update": o.updateStatus(), "message": o.message}, nil
+}

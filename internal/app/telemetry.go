@@ -1,0 +1,737 @@
+package app
+
+import (
+	"bufio"
+	"context"
+	"maps"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"local/zte-u30air-tool/internal/jsonvalue"
+	"local/zte-u30air-tool/internal/statefile"
+)
+
+type deviceMonitor struct {
+	mu     sync.Mutex
+	at     time.Time
+	cpu    map[string]cpuSample
+	last   object
+	qosAt  time.Time
+	qosKey string
+	qos    []object
+}
+
+type radioRegistry struct {
+	mu   sync.Mutex
+	at   time.Time
+	slot string
+	last object
+}
+
+type cpuSample struct{ total, idle uint64 }
+
+type liveCoreUsage struct {
+	Percent any  `json:"percent"`
+	Offline bool `json:"offline,omitempty"`
+}
+
+type liveMonitor struct {
+	mu          sync.Mutex
+	at          time.Time
+	cpu         map[string]cpuSample
+	last        object
+	cpuTempPath string
+}
+
+func cellularStatus(raw object) object {
+	if jsonvalue.Text(raw["airplane_state"]) == "1" {
+		return object{"state": "airplane"}
+	}
+	var network string
+	switch jsonvalue.Text(raw["internet_conn"]) {
+	case "0":
+		return object{"state": "disconnected"}
+	case "1":
+		network = "3G"
+	case "2":
+		network = "4G"
+	case "3":
+		network = "5G"
+		mode, _, _ := strings.Cut(jsonvalue.Text(raw["mode_info"]), "|")
+		switch strings.ToUpper(strings.TrimSpace(mode)) {
+		case "NR SA":
+			network = "5G SA"
+		case "NR NSA":
+			network = "5G NSA"
+		}
+	case "4":
+		return object{"state": "wifi"}
+	default:
+		return object{}
+	}
+	return object{"state": "connected", "network": network}
+}
+
+func (u *webUI) liveStatus(ctx context.Context, password string) object {
+	m := &u.live
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.last != nil && time.Since(m.at) < 3*time.Second {
+		return m.last
+	}
+	current := cpuTimes()
+	previous := m.cpu
+	if previous["cpu"].total == 0 || time.Since(m.at) > 15*time.Second {
+		previous = current
+		timer := time.NewTimer(160 * time.Millisecond)
+		select {
+		case <-timer.C:
+			current = cpuTimes()
+		case <-ctx.Done():
+			timer.Stop()
+		}
+	}
+	m.cpu = current
+	raw, _ := u.stock.call(ctx, "query", password, object{"cmd": 100})
+	if !stockOK(raw) {
+		raw = nil
+	}
+	signal := object{}
+	for _, fields := range [][3]string{{"rsrp", "ss_rsrp", "rsrp"}, {"rsrq", "ss_rsrq", "rsrq"}, {"sinr", "ss_sinr", "sinr"}} {
+		for _, key := range fields[1:] {
+			value, err := strconv.Atoi(jsonvalue.Text(raw[key]))
+			if err == nil && value > -200 && value < 100 {
+				signal[fields[0]] = value
+				break
+			}
+		}
+	}
+	rates := object{}
+	for _, pair := range [][2]string{{"download", "dds"}, {"upload", "uds"}} {
+		value, err := strconv.ParseUint(jsonvalue.Text(raw[pair[1]]), 10, 32)
+		if err == nil && value < 2147483647 {
+			rates[pair[0]] = value
+		}
+	}
+	var clients any
+	if u.stock.zte != nil && raw != nil {
+		if count, err := strconv.Atoi(stockText(raw, "conn_sum")); err == nil {
+			clients = count
+		}
+	} else if stations, verified := hotspotStations(ctx); verified {
+		clients = len(stations)
+	} else if statefile.ReadText("/sys/class/net/"+hotspotAP+"/operstate") == "" {
+		if _, err := os.Stat("/sys/class/net/" + hotspotAP); os.IsNotExist(err) {
+			clients = 0
+		}
+	}
+	if m.cpuTempPath == "" {
+		m.cpuTempPath = thermalPath()
+	}
+	var online any
+	if current["cpu"].total > 0 {
+		online = len(current) - 1
+	}
+	clocks := object{}
+	for _, policy := range cpuPolicies() {
+		if mhz, ok := sysNumber(filepath.Join(cpuRoot, "cpufreq", policy, "scaling_cur_freq"), 1000).(float64); ok && mhz > 0 {
+			clocks[policy] = mhz
+		}
+	}
+	cellular := cellularStatus(raw)
+	radio := object{}
+	if cellular["state"] != "airplane" {
+		registry := u.registry.sample(ctx, stockText(raw, "simselect"))
+		radio["serving"], radio["cells"] = registry["serving"], registry["cells"]
+		if cellular["state"] == "connected" {
+			for _, field := range []string{"band", "c_apn"} {
+				value := strings.TrimSpace(stockText(raw, field))
+				if value != "" && value != "-1" && value != "2147483647" {
+					radio[field] = value
+				}
+			}
+			if bandwidth := reportedCellBandwidth(raw, registry); bandwidth != "" {
+				radio["bandwidth"] = bandwidth
+			}
+		}
+	}
+	var uplink object
+	if u.stationMode {
+		uplink = u.wifiUplink.Status(ctx, false)
+	} else if u.stock.zte != nil {
+		if stockText(raw, "wifi_sta_switch_onoff") == "1" {
+			uplink, _ = u.stock.zte.uplink(ctx, password, object{})
+		}
+	} else {
+		uplink = u.wifiUplink.Status(ctx, false)
+	}
+	m.at = time.Now()
+	m.last = object{
+		"sampledAt":  m.at.UnixMilli(),
+		"uptime":     sysNumber("/proc/uptime", 1),
+		"load":       systemLoad(),
+		"cpu":        cpuPercent(current["cpu"], previous["cpu"]),
+		"cpuCores":   liveCoreUsages(current, previous),
+		"cpuOnline":  online,
+		"cpuClocks":  clocks,
+		"cpuCelsius": sysNumber(m.cpuTempPath, 1000),
+		"memory":     memoryStatus(),
+		"storage":    storageStatus(),
+		"battery":    u.app.batteryLiveStatus(),
+		"rates":      rates,
+		"traffic":    u.traffic.usage(ctx, u.runner(), raw),
+		"signal":     signal,
+		"cellular":   cellular,
+		"radio":      radio,
+		"interfaces": interfaceStatus(false),
+		"operator":   stockText(raw, "nws"),
+		"wifi":       u.hotspotStatus(ctx, raw),
+		"wifiUplink": uplink,
+		"clients":    clients,
+	}
+	return m.last
+}
+
+func liveCoreUsages(current, previous map[string]cpuSample) []liveCoreUsage {
+	cores := make([]liveCoreUsage, cpuCoreCount)
+	for i := range cores {
+		name := "cpu" + strconv.Itoa(i)
+		if i > 0 && statefile.ReadText(cpuRoot+name+"/online") == "0" {
+			cores[i].Offline = true
+		} else {
+			cores[i].Percent = cpuPercent(current[name], previous[name])
+		}
+	}
+	return cores
+}
+
+func cpuPercent(now, before cpuSample) any {
+	if before.total == 0 || now.total <= before.total || now.idle < before.idle {
+		return nil
+	}
+	delta, idle := now.total-before.total, now.idle-before.idle
+	if idle > delta {
+		return nil
+	}
+	return 100 * float64(delta-idle) / float64(delta)
+}
+
+func (u *webUI) telemetry(ctx context.Context, password string) object {
+	m := &u.monitor
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if time.Since(m.at) < 8*time.Second && m.last != nil {
+		return m.last
+	}
+
+	now := time.Now()
+	current := cpuTimes()
+	if len(m.cpu) == 0 || now.Sub(m.at) > 20*time.Second {
+		m.cpu = current
+		timer := time.NewTimer(180 * time.Millisecond)
+		select {
+		case <-timer.C:
+			current = cpuTimes()
+		case <-ctx.Done():
+			timer.Stop()
+		}
+	}
+	cpu := cpuUsage(current, m.cpu)
+	m.cpu = current
+
+	raw, _ := u.stock.call(ctx, "query", password, object{"cmd": 100})
+	if !stockOK(raw) {
+		raw = nil
+	}
+	slot := stockText(raw, "simselect")
+	radio := maps.Clone(u.registry.sample(ctx, slot))
+	if u.stock.zte != nil {
+		serving := maps.Clone(asObject(radio["serving"]))
+		if serving == nil {
+			serving = object{}
+		}
+		for target, source := range map[string]string{"channel": "earfcn", "pci": "pci", "area": "tac", "id": "cellid"} {
+			if value := stockText(raw, source); value != "" {
+				serving[target] = value
+			}
+		}
+		if mode := stockText(raw, "mode_info"); strings.HasPrefix(mode, "NR ") {
+			serving["rat"] = "NR"
+			radio["mode"] = strings.Replace(mode, "NR", "5G", 1)
+		}
+		if plmn := stockText(raw, "plmn"); operatorNumeric.MatchString(plmn) {
+			serving["mcc"], serving["mnc"] = plmn[:3], plmn[3:]
+		}
+		radio["serving"] = serving
+		if neighbors := asList(raw["neighbors"]); len(neighbors) != 0 {
+			radio["nativeNeighbors"] = neighbors
+		}
+	}
+	rat := jsonvalue.Text(asObject(radio["serving"])["rat"])
+	if rat == "NR" || rat == "LTE" {
+		key := rat + "/" + slot
+		if m.qosKey != key || time.Since(m.qosAt) >= 45*time.Second {
+			m.qosAt, m.qosKey = time.Now(), key
+			m.qos = u.readModemQoS(ctx, rat, slot)
+		}
+		if len(m.qos) > 0 {
+			radio["qosContexts"] = m.qos
+		}
+	} else {
+		m.qosKey = ""
+		m.qos = nil
+	}
+	for _, key := range []string{"nws", "band", "rsrp", "rsrq", "sinr", "ss_rsrp", "ss_rsrq", "ss_sinr", "rssi", "wan_ipv4", "wan_ipv6", "conn_sum", "used_flow_today", "used_flow_cur", "uds", "dds", "c_apn"} {
+		if value := raw[key]; value != nil && value != "" && jsonvalue.Text(value) != "2147483647" {
+			radio[key] = value
+		}
+	}
+	if bandwidth := reportedCellBandwidth(raw, radio); bandwidth != "" {
+		radio["bandwidth"] = bandwidth
+	}
+
+	battery := batteryStatus()
+	thermals := temperatures()
+	m.last = object{
+		"sampledAt":    time.Now().UnixMilli(),
+		"cpu":          cpu,
+		"memory":       memoryStatus(),
+		"battery":      battery,
+		"charging":     u.app.chargingStatus(battery),
+		"indicator":    u.batteryLED.status(),
+		"networkLED":   u.networkLED.statusView(),
+		"temperatures": thermals,
+		"cpuCelsius":   cpuTemperature(thermals),
+		"storage":      storageStatus(),
+		"uptime":       sysNumber("/proc/uptime", 1),
+		"radio":        radio,
+		"traffic":      u.traffic.usage(ctx, u.runner(), raw),
+		"interfaces":   interfaceStatus(true),
+	}
+	m.at = time.Now()
+	return m.last
+}
+
+func systemLoad() []float64 {
+	fields := strings.Fields(statefile.ReadText("/proc/loadavg"))
+	if len(fields) < 3 {
+		return nil
+	}
+	load := make([]float64, 3)
+	for i := range load {
+		value, err := strconv.ParseFloat(fields[i], 64)
+		if err != nil || !(value >= 0 && value < 1e6) {
+			return nil
+		}
+		load[i] = value
+	}
+	return load
+}
+
+func sysNumber(path string, divisor float64) any {
+	fields := strings.Fields(statefile.ReadText(path))
+	if len(fields) == 0 {
+		return nil
+	}
+	value, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return nil
+	}
+	return value / divisor
+}
+
+func cpuTimes() map[string]cpuSample {
+	out := map[string]cpuSample{}
+	f, err := os.Open("/proc/stat")
+	if err != nil {
+		return out
+	}
+	defer f.Close()
+	lines := bufio.NewScanner(f)
+	for lines.Scan() {
+		fields := strings.Fields(lines.Text())
+		if len(fields) < 9 || !strings.HasPrefix(fields[0], "cpu") {
+			break
+		}
+		var values [8]uint64
+		for i := range values {
+			values[i], _ = strconv.ParseUint(fields[i+1], 10, 64)
+		}
+		var total uint64
+		for _, tick := range values {
+			total += tick
+		}
+		out[fields[0]] = cpuSample{total: total, idle: values[3] + values[4]}
+	}
+	return out
+}
+
+func cpuUsage(current, previous map[string]cpuSample) object {
+	result := object{}
+	for core, now := range current {
+		entry := object{}
+		if core != "cpu" {
+			base := filepath.Join("/sys/devices/system/cpu", core)
+			if statefile.ReadText(filepath.Join(base, "online")) == "0" {
+				result[core] = object{"online": false}
+				continue
+			}
+			entry["mhz"] = sysNumber(filepath.Join(base, "cpufreq", "scaling_cur_freq"), 1000)
+		}
+		if percent := cpuPercent(now, previous[core]); percent != nil {
+			entry["percent"] = percent
+		}
+		result[core] = entry
+	}
+	return result
+}
+
+func memoryStatus() object {
+	wanted := map[string]string{"MemTotal:": "total", "MemAvailable:": "available", "SwapTotal:": "swapTotal", "SwapFree:": "swapFree"}
+	result := object{}
+	for _, line := range strings.Split(statefile.ReadText("/proc/meminfo"), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || wanted[fields[0]] == "" {
+			continue
+		}
+		if kb, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+			result[wanted[fields[0]]] = kb * 1024
+		}
+	}
+	return result
+}
+
+func batteryStatus() object {
+	const supplies = "/sys/class/power_supply"
+	status := batteryStatusAt(supplies, "/proc/mtk_battery_cmd/current_cmd")
+	if status["state"] == "Charging" && statefile.ReadText(supplies+"/bq2560x_charger/online") == "1" {
+		current, known := status["ma"].(float64)
+		if known && current >= -10 && current <= 10 && statefile.ReadText(supplies+"/bq2560x_charger/status") == "Not charging" {
+			status["state"] = "Not charging"
+		}
+	}
+	return status
+}
+
+func batteryStatusAt(supplies, chargeCommand string) object {
+	dir := filepath.Join(supplies, "battery") + "/"
+	sources := []string{}
+	var external any
+	wiredKnown := 0
+	for _, supply := range []string{"usb", "ac", "wireless"} {
+		online := statefile.ReadText(filepath.Join(supplies, supply, "online"))
+		if supply != "wireless" && (online == "0" || online == "1") {
+			wiredKnown++
+		}
+		if online == "1" {
+			sources = append(sources, supply)
+		}
+	}
+	if len(sources) > 0 {
+		external = true
+	} else if wiredKnown == 2 {
+		external = false
+	} else {
+		switch statefile.ReadText(filepath.Join(supplies, "charger", "online")) {
+		case "1":
+			sources = append(sources, "external")
+			external = true
+		case "0":
+			external = false
+		}
+	}
+
+	battery := object{"power": sources, "powerConnected": external}
+	switch statefile.ReadText(dir + "present") {
+	case "0":
+		battery["present"] = false
+		return battery
+	case "1":
+		battery["present"] = true
+	}
+	gaugeState := statefile.ReadText(dir + "status")
+	_, paused, pauseKnown := parseChargeCommand(statefile.ReadText(chargeCommand))
+	if pauseKnown {
+		battery["driverPaused"] = paused
+	}
+	if percent, ok := sysNumber(dir+"capacity", 1).(float64); ok && percent >= 0 && percent <= 100 {
+		battery["percent"] = percent
+	}
+	battery["health"] = statefile.ReadText(dir + "health")
+	battery["celsius"] = sysNumber(dir+"temp", 10)
+	battery["mv"] = sysNumber(dir+"voltage_now", 1000)
+	battery["ma"] = sysNumber(dir+"current_now", 1000)
+	battery["avgMa"] = sysNumber(dir+"current_avg", 1000)
+	battery["remainingMah"] = sysNumber(dir+"charge_counter", 1000)
+	battery["fullMah"] = sysNumber(dir+"charge_full", 1000)
+	battery["cycles"] = sysNumber(dir+"cycle_count", 1)
+	battery["state"] = observedBatteryState(battery, gaugeState)
+	return battery
+}
+
+func observedBatteryState(battery object, reported string) string {
+	if battery["present"] == false {
+		return ""
+	}
+	switch {
+	case battery["powerConnected"] == false:
+		if battery["present"] == true || battery["percent"] != nil {
+			return "Discharging"
+		}
+	case externalPower(battery):
+		if battery["driverPaused"] == true && reported != "Full" {
+			return "Not charging"
+		}
+		if reported == "Charging" {
+			current, currentKnown := battery["ma"].(float64)
+			average, averageKnown := battery["avgMa"].(float64)
+			// This M3A gauge reports a positive current while charging.
+			if currentKnown && current < -50 && (!averageKnown || average < -50) {
+				return "Discharging"
+			}
+			return "Charging"
+		}
+	}
+	switch reported {
+	case "Full", "Discharging", "Not charging":
+		return reported
+	default:
+		return ""
+	}
+}
+
+var cpuThermalTypes = []string{"apcpu0-thmzone", "mtktscpu", "apcpu1-thmzone", "big7-thmzone", "soc-thmzone"}
+
+func thermalPath() string {
+	paths, _ := filepath.Glob("/sys/class/thermal/thermal_zone*/type")
+	found := map[string]string{}
+	for _, path := range paths {
+		found[statefile.ReadText(path)] = filepath.Join(filepath.Dir(path), "temp")
+	}
+	for _, sensor := range cpuThermalTypes {
+		if value := found[sensor]; value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func cpuTemperature(thermal object) any {
+	for _, sensor := range cpuThermalTypes {
+		if value := thermal[sensor]; value != nil {
+			return value
+		}
+	}
+	return nil
+}
+
+func temperatures() object {
+	paths, _ := filepath.Glob("/sys/class/thermal/thermal_zone*/type")
+	out := object{}
+	for _, p := range paths {
+		switch sensor := statefile.ReadText(p); sensor {
+		case "mtktscpu", "mtktsbattery", "mtktsap", "mtktscharger", "mtktspa", "apcpu0-thmzone", "apcpu1-thmzone", "big7-thmzone", "soc-thmzone", "chg-thmzone":
+			out[sensor] = sysNumber(filepath.Join(filepath.Dir(p), "temp"), 1000)
+		}
+	}
+	return out
+}
+
+func storageStatus() object {
+	var stats syscall.Statfs_t
+	if syscall.Statfs("/data", &stats) != nil {
+		return object{}
+	}
+	return object{"total": uint64(stats.Blocks) * uint64(stats.Bsize), "available": uint64(stats.Bavail) * uint64(stats.Bsize)}
+}
+
+func interfaceStatus(includeLinkLocal bool) []object {
+	ifaces, _ := net.Interfaces()
+	out := []object{}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || !(strings.HasPrefix(iface.Name, "ccmni") || strings.HasPrefix(iface.Name, "sipa_eth") || iface.Name == zteLAN ||
+			strings.HasPrefix(iface.Name, "wlan") || strings.HasPrefix(iface.Name, "ap") ||
+			strings.HasPrefix(iface.Name, "eth") || iface.Name == "rndis0" || iface.Name == "usb0") {
+			continue
+		}
+		addresses, _ := iface.Addrs()
+		ips := []string{}
+		for _, address := range addresses {
+			if subnet, ok := address.(*net.IPNet); ok && (includeLinkLocal || !subnet.IP.IsLinkLocalUnicast()) {
+				ips = append(ips, subnet.String())
+			}
+		}
+		if len(ips) == 0 {
+			continue
+		}
+		stats := "/sys/class/net/" + iface.Name + "/statistics/"
+		out = append(out, object{"name": iface.Name, "addresses": ips,
+			"rx": sysNumber(stats+"rx_bytes", 1), "tx": sysNumber(stats+"tx_bytes", 1)})
+	}
+	return out
+}
+
+func (m *radioRegistry) sample(ctx context.Context, slot string) object {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.last == nil || slot != m.slot || time.Since(m.at) >= 25*time.Second {
+		if ctx.Err() != nil {
+			return object{}
+		}
+		status := radioStatus(ctx, slot)
+		if ctx.Err() != nil {
+			return object{}
+		}
+		m.last, m.at, m.slot = status, time.Now(), slot
+	}
+	return m.last
+}
+
+var (
+	registeredCell = regexp.MustCompile(`domain=PS transportType=WWAN registrationState=(?:HOME|ROAMING)[^{}]*?cellIdentity=CellIdentity(Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{([^}]*)`)
+	allCells       = regexp.MustCompile(`CellInfo(?:Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{[^{}]*?mRegistered=(YES|NO)[^{}]*?CellIdentity(Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{([^}]*)`)
+	cellValue      = regexp.MustCompile(`(m\w+)\s*=\s*([0-9]+)(?:\s|$)`)
+	lteCQI         = regexp.MustCompile(`CellSignalStrengthLte:[^}]*?\bcqi=(\d+)\b`)
+	stockBandwidth = regexp.MustCompile(`(?i)^([0-9]+(?:\.[0-9]+)?)\s*(?:MHz|kHz)?$`)
+	internetBearer = regexp.MustCompile(`(?i)\b(?:LteQos|NrQos)\b[^\r\n]{0,360}?\b(qci|5qi)\s*=\s*([0-9]+)`)
+)
+
+func reportedCellBandwidth(raw, registry object) string {
+	value := strings.TrimSpace(stockText(raw, "bandwidth"))
+	if value != "" {
+		valid := true
+		for component := range strings.FieldsFuncSeq(value, func(r rune) bool { return r == '+' || r == '/' || r == ',' }) {
+			match := stockBandwidth.FindStringSubmatch(strings.TrimSpace(component))
+			if match == nil {
+				valid = false
+				break
+			}
+			n, err := strconv.ParseFloat(match[1], 64)
+			if err != nil || n <= 0 || n > 1e6 {
+				valid = false
+				break
+			}
+		}
+		if valid && value[0] >= '0' && value[0] <= '9' && !strings.ContainsAny(value[len(value)-1:], "+/,") {
+			return value
+		}
+	}
+	cell := asObject(registry["serving"])
+	if cell["rat"] == "LTE" {
+		if khz, ok := cell["bandwidthKHz"].(int); ok {
+			return strconv.FormatFloat(float64(khz)/1000, 'f', -1, 64) + " MHz"
+		}
+	}
+	return ""
+}
+
+func radioStatus(ctx context.Context, preferred string) object {
+	ctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	defer cancel()
+	dump, _ := exec.CommandContext(ctx, "/system/bin/dumpsys", "telephony.registry").Output()
+	if len(dump) == 0 {
+		return object{}
+	}
+	return parseRegistry(string(dump), preferred)
+}
+
+func parseRegistry(dump, preferred string) object {
+	var phone string
+	registered := map[string]object{}
+	neighbors := map[string][]object{}
+	signal := map[string]string{}
+	for line := range strings.SplitSeq(dump, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "Phone Id="):
+			phone = strings.TrimPrefix(line, "Phone Id=")
+		case strings.HasPrefix(line, "mServiceState="):
+			if m := registeredCell.FindStringSubmatch(line); m != nil {
+				registered[phone] = cellIdentity(m[1], m[2])
+			}
+		case strings.HasPrefix(line, "mSignalStrength="):
+			signal[phone] = line
+		case strings.HasPrefix(line, "mCellInfo="):
+			for _, m := range allCells.FindAllStringSubmatch(line, 20) {
+				c := cellIdentity(m[2], m[3])
+				c["registered"] = m[1] == "YES"
+				neighbors[phone] = append(neighbors[phone], c)
+			}
+		}
+	}
+	if registered[preferred] == nil {
+		for _, slot := range []string{"0", "1"} {
+			if registered[slot] != nil {
+				preferred = slot
+				break
+			}
+		}
+	}
+	serving := registered[preferred]
+	cells := neighbors[preferred]
+	for _, cell := range cells {
+		// Some firmware omits PCI and ARFCN from the registration but reports them in CellInfo.
+		if serving["id"] == nil || cell["registered"] != true || cell["id"] != serving["id"] || cell["rat"] != serving["rat"] {
+			continue
+		}
+		for _, field := range []string{"pci", "channel", "area", "bandwidthKHz"} {
+			if serving[field] == nil && cell[field] != nil {
+				serving[field] = cell[field]
+			}
+		}
+		break
+	}
+	result := object{"serving": serving, "cells": cells}
+	if serving["rat"] == "LTE" {
+		if m := lteCQI.FindStringSubmatch(signal[preferred]); m != nil {
+			if n, err := strconv.Atoi(m[1]); err == nil && n <= 15 {
+				result["cqi"] = n
+			}
+		}
+	}
+	// Registry dumps with explicit bearer QoS can supply these fields. CQI
+	// describes radio quality and is intentionally never used as QCI or 5QI.
+	for _, m := range internetBearer.FindAllStringSubmatch(dump, 8) {
+		if n, err := strconv.Atoi(m[2]); err == nil && n > 0 && n < 256 {
+			result[strings.ToLower(m[1])] = n
+		}
+	}
+	return result
+}
+
+func cellIdentity(rat, identity string) object {
+	cell := object{"rat": strings.ToUpper(rat)}
+	for _, pair := range cellValue.FindAllStringSubmatch(identity, -1) {
+		key, value := pair[1], pair[2]
+		if value == "2147483647" || value == "9223372036854775807" {
+			continue
+		}
+		switch key {
+		case "mMcc":
+			cell["mcc"] = value
+		case "mMnc":
+			cell["mnc"] = value
+		case "mPci", "mPsc", "mBsic", "mCpid":
+			cell["pci"] = value
+		case "mTac", "mLac":
+			cell["area"] = value
+		case "mNci", "mCi", "mCid":
+			cell["id"] = value
+		case "mNrArfcn", "mEarfcn", "mUarfcn", "mArfcn":
+			cell["channel"] = value
+		case "mBandwidth":
+			if khz, err := strconv.Atoi(value); rat == "Lte" && err == nil && khz > 0 && khz <= 100000 {
+				cell["bandwidthKHz"] = khz
+			}
+		}
+	}
+	return cell
+}

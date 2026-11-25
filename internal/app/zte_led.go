@@ -1,0 +1,281 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"local/zte-u30air-tool/internal/statefile"
+)
+
+var zteWiFiColors = []string{"white", "blue"}
+var zteCellColors = []string{"white", "blue", "red"}
+var indicatorColors = map[string]string{"white": "白", "blue": "蓝", "red": "红"}
+var hostapdProbeID atomic.Uint64
+
+var zteDefaultNetworkLEDPolicy = networkLEDPolicy{
+	WiFi: true, Cellular: true, WiFiColor: "white", LTEColor: "blue", NRColor: "blue",
+	WiFiMode: "alternate", CellMode: "alternate",
+}
+
+func zteHostapdStatus(ctx context.Context) (int, bool, bool) {
+	deadline := time.Now().Add(500 * time.Millisecond)
+	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+		deadline = end
+	}
+	local := &net.UnixAddr{Name: fmt.Sprintf("@zte-status-%d-%d", os.Getpid(), hostapdProbeID.Add(1)), Net: "unixgram"}
+	remote := &net.UnixAddr{Name: "/data/vendor/wifi/hostapd/ctrl/wlan0", Net: "unixgram"}
+	conn, err := net.DialUnix("unixgram", local, remote)
+	if err != nil {
+		return -1, false, false
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(deadline)
+	if _, err := conn.Write([]byte("STATUS")); err != nil {
+		return -1, false, false
+	}
+	var reply [4096]byte
+	n, err := conn.Read(reply[:])
+	if err != nil {
+		return -1, false, false
+	}
+	return parseZTEHostapdStatus(string(reply[:n]))
+}
+
+func parseZTEHostapdStatus(reply string) (clients int, enabled, known bool) {
+	clients = -1
+	for line := range strings.SplitSeq(reply, "\n") {
+		if state, ok := strings.CutPrefix(line, "state="); ok {
+			enabled, known = state == "ENABLED", state == "ENABLED" || state == "DISABLED"
+		}
+		if count, ok := strings.CutPrefix(line, "num_sta[0]="); ok {
+			if value, err := strconv.Atoi(count); err == nil && value >= 0 && value <= 128 {
+				clients = value
+			}
+		}
+	}
+	return clients, enabled, known
+}
+
+type zteNetworkLED struct {
+	color, brightness, trigger, maximum string
+}
+
+func zteNetworkLEDGroups(b14 bool) (wifi, cellular []zteNetworkLED) {
+	gpio := func(name, color string) zteNetworkLED {
+		root := filepath.Join(ledRoot, name)
+		return zteNetworkLED{color, filepath.Join(root, "brightness"), filepath.Join(root, "trigger"), filepath.Join(root, "max_brightness")}
+	}
+	wifi = []zteNetworkLED{gpio("wifi_blue", "blue"), gpio("wifi_white", "white")}
+	cellular = []zteNetworkLED{gpio("net_blue", "blue"), gpio("net_white", "white"), gpio("net_red", "red")}
+	if b14 {
+		ldo := func(name, color string) zteNetworkLED {
+			return zteNetworkLED{color: color, brightness: filepath.Join("/sys/devices/platform/zte_ldo_leds", name)}
+		}
+		// The B14 HAL maps WIFI_LED_WHITE (101) to LDO1 and WIFI_LED_BLUE (102) to LDO2.
+		wifi[0].color, wifi[1].color, cellular[1].color = "", "", ""
+		wifi = append(wifi, ldo("vddcama1_status", "white"), ldo("vddcama2_status", "blue"))
+		cellular = append(cellular, ldo("vddcama0_status", "white"))
+	}
+	return wifi, cellular
+}
+
+func (lamp zteNetworkLED) onLevel() string {
+	if lamp.maximum == "" {
+		return "1"
+	}
+	return statefile.ReadText(lamp.maximum)
+}
+
+func zteNetworkLedSupported(lamps []zteNetworkLED) bool {
+	for _, lamp := range lamps {
+		level, err := strconv.Atoi(lamp.onLevel())
+		if err != nil || level < 1 || statefile.ReadText(lamp.brightness) == "" ||
+			(lamp.trigger != "" && activeLEDTrigger(statefile.ReadText(lamp.trigger)) == "") {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *networkIndicator) driveZTEChannel(lamp zteNetworkLED, level string, enabled bool) error {
+	before, taken := c.zteOriginal[lamp.brightness]
+	if !enabled && !taken {
+		return nil
+	}
+	if !taken {
+		before = ledReading{brightness: statefile.ReadText(lamp.brightness)}
+		if lamp.trigger != "" {
+			before.trigger = activeLEDTrigger(statefile.ReadText(lamp.trigger))
+		}
+		if _, err := strconv.Atoi(before.brightness); err != nil || (lamp.trigger != "" && before.trigger == "") {
+			return fmt.Errorf("无法读取原厂指示灯状态")
+		}
+		c.zteOriginal[lamp.brightness] = before
+	}
+	if enabled && lamp.trigger != "" {
+		if err := setIndicatorTrigger(lamp.trigger, "none"); err != nil {
+			return err
+		}
+	}
+	if !enabled {
+		level = before.brightness
+	}
+	if statefile.ReadText(lamp.brightness) != level {
+		if err := writeKernelSetting(lamp.brightness, level); err != nil {
+			return err
+		}
+	}
+	if !enabled {
+		if lamp.trigger != "" {
+			if err := setIndicatorTrigger(lamp.trigger, before.trigger); err != nil {
+				return err
+			}
+		}
+		delete(c.zteOriginal, lamp.brightness)
+	}
+	return nil
+}
+
+func (c *networkIndicator) driveZTEGroup(lamps []zteNetworkLED, color string, enabled bool) error {
+	var selected *zteNetworkLED
+	for i := range lamps {
+		lamp := &lamps[i]
+		if enabled && color != "" && lamp.color == color {
+			selected = lamp
+			continue
+		}
+		if err := c.driveZTEChannel(*lamp, "0", enabled); err != nil {
+			return err
+		}
+	}
+	if selected == nil {
+		return nil
+	}
+	level := selected.onLevel()
+	if level == "" {
+		return fmt.Errorf("无法读取指示灯最大亮度")
+	}
+	return c.driveZTEChannel(*selected, level, true)
+}
+
+func zteNetworkLEDPolicy(policy networkLEDPolicy, input object) (networkLEDPolicy, error) {
+	for _, entry := range []struct {
+		key, fallback string
+		dst           *string
+		allowed       []string
+	}{
+		{"wifiColor", zteDefaultNetworkLEDPolicy.WiFiColor, &policy.WiFiColor, zteWiFiColors},
+		{"lteColor", zteDefaultNetworkLEDPolicy.LTEColor, &policy.LTEColor, zteCellColors},
+		{"nrColor", zteDefaultNetworkLEDPolicy.NRColor, &policy.NRColor, zteCellColors},
+		{"wifiMode", zteDefaultNetworkLEDPolicy.WiFiMode, &policy.WiFiMode, []string{"steady", "blink", "alternate"}},
+		{"cellMode", zteDefaultNetworkLEDPolicy.CellMode, &policy.CellMode, []string{"traffic", "steady", "alternate"}},
+	} {
+		if !slices.Contains(entry.allowed, *entry.dst) {
+			*entry.dst = entry.fallback
+		}
+		if raw, present := input[entry.key]; present {
+			value, ok := raw.(string)
+			if !ok || !slices.Contains(entry.allowed, value) {
+				return policy, fmt.Errorf("指示灯设置 %s 无效", entry.key)
+			}
+			*entry.dst = value
+		}
+	}
+	return policy, nil
+}
+
+func (c *networkIndicator) applyZTE(sample networkLEDSample, now time.Time) (bool, time.Duration) {
+	interval := time.Second
+	c.fault = ""
+	lit := func(on bool, hz float64) bool {
+		if !on || hz == 0 {
+			return on
+		}
+		mode, until := networkLEDPhase(now, hz)
+		interval = min(interval, until)
+		return mode == "1"
+	}
+	radio := sample.uplink.rat
+	color := c.policy.LTEColor
+	if radio == "5g" {
+		color = c.policy.NRColor
+	}
+	var wifiHz, cellHz float64
+	if c.policy.WiFiMode == "blink" && sample.clients > 0 {
+		wifiHz = 1
+	}
+	if c.policy.CellMode != "steady" && c.policy.Cellular {
+		cellHz = cellularBlinkHz(sample.traffic.rate)
+	}
+	wifiColor, wifiEnabled := c.policy.WiFiColor, c.policy.WiFi
+	wifiOn := wifiEnabled && sample.wifiKnown && sample.wifiOn
+	cellEnabled, cellOn := c.policy.Cellular, c.policy.Cellular && radio != ""
+	if !now.Before(c.previewUntil) {
+		c.previewGroup, c.previewColor = "", ""
+	} else if c.previewGroup != "" {
+		interval = min(interval, c.previewUntil.Sub(now))
+	}
+	switch {
+	case c.previewGroup == "wifi":
+		wifiColor, wifiEnabled = c.previewColor, true
+	case wifiOn && c.policy.WiFiMode == "alternate":
+		wifiColor = "white"
+		if sample.clients > 0 && lit(true, 1) {
+			wifiColor = "blue"
+		}
+	case !lit(wifiOn, wifiHz):
+		wifiColor = ""
+	}
+	switch {
+	case c.previewGroup == "cellular":
+		color, cellEnabled = c.previewColor, true
+	case cellEnabled && c.policy.CellMode == "alternate":
+		color = "white"
+		if lit(cellOn, cellHz) {
+			color = "blue"
+		}
+	case !lit(cellOn, cellHz):
+		color = ""
+	}
+	wifi := c.driveZTEGroup(c.zteWiFi, wifiColor, wifiEnabled)
+	cell := c.driveZTEGroup(c.zteCellular, color, cellEnabled)
+	if wifi != nil || cell != nil {
+		c.fault = "网络指示灯状态暂未应用"
+	}
+	return c.policy.WiFi || c.policy.Cellular || len(c.zteOriginal) != 0 || c.previewGroup != "", interval
+}
+
+func (z *zteAPI) publicHotspotStatus(ctx context.Context) (int, bool, bool) {
+	if clients, enabled, known := zteHostapdStatus(ctx); known {
+		return clients, enabled, true
+	}
+	if _, err := os.Stat("/sys/class/net/wlan0"); os.IsNotExist(err) {
+		return 0, false, true
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	// A separate client view keeps the public status read independent of login cookies.
+	stats := zteAPI{base: z.base, client: z.client}
+	raw, err := stats.read(ctx, "wifi_access_sta_num,RadioOff")
+	if err != nil {
+		return -1, false, false
+	}
+	clients, err := strconv.Atoi(stockText(raw, "wifi_access_sta_num"))
+	if err != nil || clients < 0 || clients > 128 {
+		clients = -1
+	}
+	radioOff := stockText(raw, "RadioOff")
+	if radioOff != "0" && radioOff != "1" {
+		enabled, err := stats.hotspotSwitch(ctx)
+		return clients, enabled == "1", err == nil
+	}
+	return clients, radioOff == "0", radioOff == "0" || radioOff == "1"
+}

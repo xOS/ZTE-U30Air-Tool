@@ -1,0 +1,1826 @@
+[
+  {
+    "id": "mobile",
+    "title": "连接与网络制式",
+    "group": "移动网络",
+    "fields": [
+      {
+        "key": "simselect",
+        "label": "使用的 SIM 卡",
+        "type": "select",
+        "source": "base.simselect",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "SIM 1"
+          ],
+          [
+            1,
+            "SIM 2"
+          ]
+        ]
+      },
+      {
+        "key": "networkselection",
+        "label": "首选网络",
+        "type": "select",
+        "source": "base.networkselection",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "自动 · 5G / 4G / 3G"
+          ],
+          [
+            1,
+            "4G / 3G"
+          ],
+          [
+            4,
+            "5G SA"
+          ],
+          [
+            3,
+            "5G NSA"
+          ],
+          [
+            5,
+            "仅 4G"
+          ],
+          [
+            2,
+            "仅 3G"
+          ]
+        ]
+      },
+      {
+        "key": "simnwoff",
+        "label": "移动数据",
+        "type": "switch",
+        "source": "base.simnwoff",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "开启"
+          ],
+          [
+            1,
+            "关闭"
+          ]
+        ],
+        "on": 0,
+        "off": 1
+      },
+      {
+        "key": "sim_roaming",
+        "label": "数据漫游",
+        "type": "switch",
+        "source": "base.sim_roaming",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      },
+      {
+        "key": "nsa_switch",
+        "label": "5G NSA",
+        "type": "switch",
+        "source": "base.nsa_switch",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      },
+      {
+        "key": "sa_switch",
+        "label": "5G SA",
+        "type": "switch",
+        "source": "base.sa_switch",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      },
+      {
+        "key": "airplane_state",
+        "label": "飞行模式",
+        "type": "switch",
+        "source": "base.airplane_state",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 121,
+        "keys": [
+          "simselect"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 115,
+        "keys": [
+          "networkselection"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 116,
+        "keys": [
+          "simnwoff"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 128,
+        "keys": [
+          "sim_roaming"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 165,
+        "keys": [
+          "nsa_switch"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 166,
+        "keys": [
+          "sa_switch"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 168,
+        "keys": [
+          "airplane_state"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {},
+    "note": "自动模式按信号选择 5G / 4G / 3G；NSA 与 SA 可分别控制。保存后可能暂时断开网络。",
+    "confirm": "保存 SIM 与网络设置？设备可能暂时断开网络。"
+  },
+  {
+    "id": "apn",
+    "title": "APN 配置",
+    "group": "移动网络",
+    "fields": [
+      {
+        "key": "apnname",
+        "label": "配置名称",
+        "type": "text",
+        "source": "base.apnname",
+        "default": "",
+        "required": true,
+        "rowKey": "apnname",
+        "requestOnly": true
+      },
+      {
+        "key": "apn",
+        "label": "APN 接入点",
+        "type": "text",
+        "source": "base.apn",
+        "default": "",
+        "required": true,
+        "rowKey": "apn",
+        "requestOnly": true
+      },
+      {
+        "key": "apn_user",
+        "label": "用户名",
+        "type": "text",
+        "source": "base.apn_user",
+        "default": "",
+        "rowKey": "user",
+        "requestOnly": true
+      },
+      {
+        "key": "apn_pw",
+        "label": "密码",
+        "type": "password",
+        "source": "base.apn_pw",
+        "default": "",
+        "rowKey": "password",
+        "requestOnly": true
+      },
+      {
+        "key": "apn_agent",
+        "label": "代理服务器",
+        "type": "text",
+        "source": "base.apn_agent",
+        "default": "",
+        "rowKey": "apn_agent",
+        "requestOnly": true
+      },
+      {
+        "key": "apn_port",
+        "label": "代理端口",
+        "type": "text",
+        "source": "base.apn_port",
+        "default": "",
+        "rowKey": "apn_port",
+        "requestOnly": true
+      },
+      {
+        "key": "apn_mnc",
+        "label": "MNC",
+        "type": "text",
+        "source": "base.apn_mnc",
+        "default": "",
+        "rowKey": "apn_mnc",
+        "requestOnly": true
+      },
+      {
+        "key": "apn_authentication",
+        "label": "认证方式",
+        "type": "select",
+        "source": "base.apn_authentication",
+        "default": "0",
+        "options": [
+          [
+            "0",
+            "无"
+          ],
+          [
+            "1",
+            "PAP"
+          ],
+          [
+            "2",
+            "CHAP"
+          ],
+          [
+            "3",
+            "PAP / CHAP"
+          ]
+        ],
+        "rowKey": "authtype",
+        "requestOnly": true
+      },
+      {
+        "key": "apn_protocol",
+        "label": "协议",
+        "type": "select",
+        "source": "base.apn_protocol",
+        "default": "IPV4V6",
+        "options": [
+          [
+            "IP",
+            "IPv4"
+          ],
+          [
+            "IPV6",
+            "IPv6"
+          ],
+          [
+            "IPV4V6",
+            "IPv4 / IPv6"
+          ]
+        ],
+        "rowKey": "protocol",
+        "requestOnly": true
+      },
+      {
+        "key": "apn_type",
+        "label": "APN 类型",
+        "type": "text",
+        "source": "base.apn_type",
+        "default": "default,supl",
+        "rowKey": "type",
+        "requestOnly": true
+      },
+      {
+        "key": "apn_loadbearingos",
+        "label": "承载系统",
+        "type": "text",
+        "source": "base.apn_loadbearingos",
+        "default": "0",
+        "rowKey": "apn_loadbearingos",
+        "requestOnly": true
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 119,
+        "keys": [
+          "apnname",
+          "apn",
+          "apn_user",
+          "apn_pw",
+          "apn_agent",
+          "apn_port",
+          "apn_mnc",
+          "apn_authentication",
+          "apn_protocol",
+          "apn_type",
+          "apn_loadbearingos"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {},
+    "table": {
+      "source": "base.apnlist",
+      "columns": [
+        [
+          "apnname",
+          "名称"
+        ],
+        [
+          "apn",
+          "接入点"
+        ]
+      ],
+      "delete": {
+        "cmd": 118,
+        "keys": [
+          "apn",
+          "apnname"
+        ],
+        "constant": {}
+      },
+      "edit": {
+        "cmd": 167,
+        "keys": [
+          "id",
+          "apnname",
+          "apn",
+          "apn_user",
+          "apn_pw",
+          "apn_agent",
+          "apn_port",
+          "apn_mnc",
+          "apn_authentication",
+          "apn_protocol",
+          "apn_type",
+          "apn_loadbearingos"
+        ],
+        "constant": {}
+      },
+      "activate": {
+        "cmd": 117,
+        "keys": [
+          "apn",
+          "apnname"
+        ],
+        "constant": {}
+      }
+    },
+    "note": "新增、编辑或选择接入点，应用时可能重新连接移动网络。",
+    "display": [
+      [
+        "base.c_apnname",
+        "当前配置"
+      ],
+      [
+        "base.c_apn",
+        "当前接入点"
+      ]
+    ]
+  },
+  {
+    "id": "bands",
+    "title": "频段选择",
+    "group": "移动网络",
+    "fields": [],
+    "ops": [],
+    "query": {
+      "detail": {
+        "cmd": 181
+      }
+    },
+    "custom": "bands",
+    "note": "只显示设备支持的频段。取消必要频段可能导致无法联网。",
+    "confirm": "应用所选频段？移动网络可能暂时断开。"
+  },
+  {
+    "id": "channel",
+    "title": "小区锁定",
+    "group": "移动网络",
+    "fields": [
+      {
+        "key": "lock",
+        "label": "锁定开关",
+        "type": "switch",
+        "source": "detail.lock",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      },
+      {
+        "key": "rat",
+        "label": "网络类型",
+        "type": "select",
+        "source": "detail.rat",
+        "default": 7,
+        "options": [
+          [
+            7,
+            "LTE"
+          ],
+          [
+            11,
+            "NR"
+          ]
+        ]
+      },
+      {
+        "key": "gsm1900",
+        "label": "GSM 1900",
+        "type": "switch",
+        "source": "detail.gsm1900",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      },
+      {
+        "key": "arfcn",
+        "label": "ARFCN",
+        "type": "number",
+        "source": "detail.arfcn",
+        "default": 0,
+        "min": 0
+      },
+      {
+        "key": "cellid",
+        "label": "物理小区标识（PCI）",
+        "type": "number",
+        "source": "detail.cellid",
+        "default": 0,
+        "min": 0
+      },
+      {
+        "key": "lock_mode",
+        "label": "锁定模式",
+        "type": "select",
+        "source": "detail.lock_mode",
+        "default": -1,
+        "options": [
+          [
+            -1,
+            "保持不变"
+          ],
+          [
+            0,
+            "仅空闲状态"
+          ],
+          [
+            3,
+            "空闲与连接状态"
+          ]
+        ]
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 175,
+        "keys": [
+          "lock",
+          "rat",
+          "gsm1900",
+          "arfcn",
+          "cellid",
+          "lock_mode"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {
+      "detail": {
+        "cmd": 176
+      }
+    },
+    "note": "锁定配置保存后需重启设备。请填写对应制式的 ARFCN 和 PCI。",
+    "confirm": "保存小区锁定？设置不匹配可能使移动网络断开。"
+  },
+  {
+    "id": "wifi-radio",
+    "title": "频段、信道与带宽",
+    "group": "无线网络",
+    "fields": [
+      {
+        "key": "band",
+        "label": "频段",
+        "type": "select",
+        "source": "detail.ap_config.band",
+        "default": 1,
+        "options": [
+          [
+            1,
+            "2.4 GHz"
+          ],
+          [
+            2,
+            "5 GHz"
+          ]
+        ]
+      },
+      {
+        "key": "channel",
+        "label": "信道",
+        "type": "number",
+        "source": "detail.ap_config.channel",
+        "default": 0,
+        "min": 0,
+        "max": 196
+      },
+      {
+        "key": "mode",
+        "label": "无线模式",
+        "type": "select",
+        "source": "detail.ap_config.hw_mode",
+        "default": 8,
+        "options": [
+          [
+            8,
+            "802.11 b/g/n（2.4 GHz）"
+          ],
+          [
+            1,
+            "802.11 a（5 GHz）"
+          ],
+          [
+            11,
+            "802.11 a/n（5 GHz）"
+          ],
+          [
+            12,
+            "802.11 a/n/ac（5 GHz）"
+          ],
+          [
+            13,
+            "802.11 a/n/ac/ax（5 GHz）"
+          ]
+        ]
+      },
+      {
+        "key": "channel_width",
+        "label": "信道带宽",
+        "type": "select",
+        "source": "detail.ap_config.channel_width",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "自动"
+          ],
+          [
+            1,
+            "20 MHz"
+          ],
+          [
+            2,
+            "40 MHz"
+          ],
+          [
+            3,
+            "80 MHz"
+          ]
+        ]
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 147,
+        "keys": [
+          "band",
+          "channel",
+          "mode",
+          "channel_width"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {
+      "detail": {
+        "cmd": 162
+      }
+    },
+    "note": "信道 0 为自动；当前固件使用单个热点，可在 2.4 GHz 与 5 GHz 间切换。双频同时广播未由当前驱动和热点服务暴露。",
+    "confirm": "应用无线设置？Wi-Fi 可能短暂断开。",
+    "custom": "ap-control"
+  },
+  {
+    "id": "wifi-security",
+    "title": "广播与隔离",
+    "group": "无线网络",
+    "fields": [
+      {
+        "key": "wifihide",
+        "label": "隐藏 Wi-Fi 名称",
+        "type": "switch",
+        "source": "base.wifihide",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      },
+      {
+        "key": "ap_isolate",
+        "label": "客户端隔离",
+        "type": "switch",
+        "source": "base.ap_config.ap_isolate",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 120,
+        "keys": [
+          "wifihide"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 148,
+        "keys": [
+          "ap_isolate"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {},
+    "note": "Wi-Fi 名称、密码和加密方式在“Wi-Fi 设置”内修改。"
+  },
+  {
+    "id": "wifi-power",
+    "title": "信号与休眠",
+    "group": "无线网络",
+    "fields": [
+      {
+        "key": "wlan_signal_mode",
+        "label": "无线信号模式",
+        "type": "select",
+        "source": "base.wlan_signal_mode",
+        "default": 2,
+        "options": [
+          [
+            1,
+            "节能"
+          ],
+          [
+            2,
+            "一般"
+          ],
+          [
+            3,
+            "穿墙"
+          ]
+        ]
+      },
+      {
+        "key": "no_conn_dormancy",
+        "label": "无设备连接时休眠（分钟，0 为不休眠）",
+        "type": "number",
+        "source": "base.no_conn_dormancy",
+        "default": 10,
+        "min": 0,
+        "max": 1440
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 310,
+        "keys": [
+          "wlan_signal_mode"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 107,
+        "keys": [
+          "no_conn_dormancy"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {},
+    "note": "模式按设备实际保存值显示；未设置时默认“一般”。修改信号模式可能短暂重启 Wi-Fi。",
+    "confirm": "保存信号或休眠设置？Wi-Fi 可能短暂断开。"
+  },
+  {
+    "id": "lan",
+    "title": "局域网与 DHCP",
+    "group": "局域网",
+    "fields": [
+      {
+        "key": "gateway",
+        "label": "管理 IP",
+        "type": "ipv4",
+        "source": "base.gateway",
+        "default": "",
+        "required": true
+      },
+      {
+        "key": "dhcp_lease",
+        "label": "租约时间（秒）",
+        "type": "number",
+        "source": "base.dhcp_lease",
+        "default": "3600",
+        "min": 3600,
+        "max": 604800
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 219,
+        "keys": [
+          "dhcp_lease"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 127,
+        "keys": [
+          "gateway"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {},
+    "display": [
+      [
+        "base.mask",
+        "子网掩码"
+      ],
+      [
+        "base.dhcp_start",
+        "地址池起始"
+      ],
+      [
+        "base.dhcp_end",
+        "地址池结束"
+      ]
+    ],
+    "note": "本固件按管理 IP 自动分配地址池。更改 IP 后，请使用新的管理地址连接。",
+    "confirm": "修改局域网地址或租约？更改管理 IP 会中断当前连接。"
+  },
+  {
+    "id": "firewall",
+    "title": "防火墙",
+    "group": "网络安全",
+    "fields": [
+      {
+        "key": "firewall_switch",
+        "label": "防火墙总开关",
+        "type": "switch",
+        "source": "base.firewall_switch",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      },
+      {
+        "key": "ip_firewall_switch",
+        "label": "IP 地址过滤",
+        "type": "switch",
+        "source": "base.ip_firewall_switch",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      },
+      {
+        "key": "domain_firewall_switch",
+        "label": "域名过滤",
+        "type": "switch",
+        "source": "base.domain_firewall_switch",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 301,
+        "keys": [
+          "firewall_switch"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 302,
+        "keys": [
+          "ip_firewall_switch"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 306,
+        "keys": [
+          "domain_firewall_switch"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {},
+    "note": "过滤规则与总开关分开保存。"
+  },
+  {
+    "id": "filter-ip",
+    "title": "IP 地址过滤",
+    "group": "网络安全",
+    "fields": [
+      {
+        "key": "ip_firewall_mode",
+        "label": "过滤模式",
+        "type": "select",
+        "source": "base.ip_firewall_mode",
+        "default": "black",
+        "options": [
+          [
+            "black",
+            "黑名单"
+          ],
+          [
+            "white",
+            "白名单"
+          ]
+        ]
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 303,
+        "keys": [
+          "ip_firewall_mode"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {
+      "detail": {
+        "cmd": 200
+      }
+    },
+    "custom": "filter",
+    "filter_type": "ip",
+    "note": "黑名单阻止匹配项，白名单仅允许匹配项。规则添加或删除后立即生效。"
+  },
+  {
+    "id": "filter-domain",
+    "title": "域名过滤",
+    "group": "网络安全",
+    "fields": [
+      {
+        "key": "domain_firewall_mode",
+        "label": "过滤模式",
+        "type": "select",
+        "source": "base.domain_firewall_mode",
+        "default": "black",
+        "options": [
+          [
+            "black",
+            "黑名单"
+          ],
+          [
+            "white",
+            "白名单"
+          ]
+        ]
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 307,
+        "keys": [
+          "domain_firewall_mode"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {
+      "detail": {
+        "cmd": 200
+      }
+    },
+    "custom": "filter",
+    "filter_type": "domain",
+    "note": "黑名单阻止匹配项，白名单仅允许匹配项。规则添加或删除后立即生效。"
+  },
+  {
+    "id": "mac",
+    "title": "设备访问控制",
+    "group": "无线网络",
+    "fields": [],
+    "ops": [],
+    "query": {
+      "detail": {
+        "cmd": 150
+      }
+    },
+    "custom": "mac",
+    "note": "黑白名单与 Wi-Fi 设置集中管理。请保留当前管理设备的访问权限。"
+  },
+  {
+    "id": "dmz",
+    "title": "DMZ 主机",
+    "group": "网络安全",
+    "fields": [
+      {
+        "key": "enabled",
+        "label": "DMZ",
+        "type": "switch",
+        "source": "detail.dmz.enabled",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      },
+      {
+        "key": "device_ip",
+        "label": "主机 IPv4",
+        "type": "ipv4",
+        "source": "detail.dmz.device_ip",
+        "default": "",
+        "optional": true
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 155,
+        "keys": [
+          "enabled",
+          "device_ip"
+        ],
+        "constant": {
+          "device_name": ""
+        }
+      }
+    ],
+    "query": {
+      "detail": {
+        "cmd": 154
+      }
+    },
+    "note": "开启后将外部连接转发到指定局域网设备。"
+  },
+  {
+    "id": "ports",
+    "title": "端口转发",
+    "group": "网络安全",
+    "fields": [
+      {
+        "key": "name",
+        "label": "规则名称",
+        "type": "text",
+        "source": "base.name",
+        "default": "",
+        "required": true,
+        "requestOnly": true
+      },
+      {
+        "key": "protocol",
+        "label": "协议",
+        "type": "select",
+        "source": "base.protocol",
+        "default": "TCP",
+        "options": [
+          [
+            "TCP",
+            "TCP"
+          ],
+          [
+            "UDP",
+            "UDP"
+          ],
+          [
+            "TCP/UDP",
+            "TCP / UDP"
+          ]
+        ],
+        "requestOnly": true
+      },
+      {
+        "key": "remoteHost",
+        "label": "远程主机（可留空）",
+        "type": "text",
+        "source": "base.remoteHost",
+        "default": "",
+        "requestOnly": true
+      },
+      {
+        "key": "wanPortStart",
+        "label": "外部起始端口",
+        "type": "number",
+        "source": "base.wanPortStart",
+        "default": 1,
+        "min": 1,
+        "max": 65535,
+        "requestOnly": true
+      },
+      {
+        "key": "wanPortEnd",
+        "label": "外部结束端口",
+        "type": "number",
+        "source": "base.wanPortEnd",
+        "default": 1,
+        "min": 1,
+        "max": 65535,
+        "requestOnly": true
+      },
+      {
+        "key": "lanPortStart",
+        "label": "内部起始端口",
+        "type": "number",
+        "source": "base.lanPortStart",
+        "default": 1,
+        "min": 1,
+        "max": 65535,
+        "requestOnly": true
+      },
+      {
+        "key": "lanPortEnd",
+        "label": "内部结束端口",
+        "type": "number",
+        "source": "base.lanPortEnd",
+        "default": 1,
+        "min": 1,
+        "max": 65535,
+        "requestOnly": true
+      },
+      {
+        "key": "deviceName",
+        "label": "设备名称",
+        "type": "text",
+        "source": "base.deviceName",
+        "default": "",
+        "requestOnly": true
+      },
+      {
+        "key": "deviceIp",
+        "label": "内部主机",
+        "type": "ipv4",
+        "source": "base.deviceIp",
+        "default": "",
+        "required": true,
+        "requestOnly": true
+      },
+      {
+        "key": "enabled",
+        "label": "启用规则",
+        "type": "switch",
+        "source": "base.enabled",
+        "default": 1,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "requestOnly": true,
+        "on": 1,
+        "off": 0
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 135,
+        "keys": [
+          "name",
+          "protocol",
+          "remoteHost",
+          "wanPortStart",
+          "wanPortEnd",
+          "lanPortStart",
+          "lanPortEnd",
+          "deviceName",
+          "deviceIp",
+          "enabled"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {
+      "detail": {
+        "cmd": 134
+      }
+    },
+    "table": {
+      "source": "detail.virtual_server.list",
+      "columns": [
+        [
+          "name",
+          "名称"
+        ],
+        [
+          "deviceIp",
+          "主机"
+        ],
+        [
+          "wanPortStart",
+          "外部端口"
+        ],
+        [
+          "protocol",
+          "协议"
+        ]
+      ],
+      "delete": {
+        "cmd": 136,
+        "keys": [
+          "id"
+        ],
+        "constant": {}
+      },
+      "edit": {
+        "cmd": 137,
+        "keys": [
+          "id",
+          "name",
+          "protocol",
+          "remoteHost",
+          "wanPortStart",
+          "wanPortEnd",
+          "lanPortStart",
+          "lanPortEnd",
+          "deviceName",
+          "deviceIp",
+          "enabled"
+        ],
+        "constant": {}
+      }
+    }
+  },
+  {
+    "id": "sms-settings",
+    "title": "短信设置",
+    "group": "短信",
+    "fields": [
+      {
+        "key": "smscaddress",
+        "label": "短信中心号码",
+        "type": "text",
+        "source": "base.smscaddress",
+        "default": ""
+      },
+      {
+        "key": "smsrecreport",
+        "label": "发送报告",
+        "type": "switch",
+        "source": "base.smsrecreport",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 124,
+        "keys": [
+          "smscaddress"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 125,
+        "keys": [
+          "smsrecreport"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {}
+  },
+  {
+    "id": "pin",
+    "title": "SIM PIN",
+    "group": "移动网络",
+    "fields": [],
+    "ops": [],
+    "query": {
+      "detail": {
+        "cmd": 146,
+        "ver": "1"
+      }
+    },
+    "custom": "pin",
+    "note": "PIN 或 PUK 输入错误会消耗 SIM 卡剩余尝试次数。不会自动重试。"
+  },
+  {
+    "id": "system",
+    "title": "屏幕与设备",
+    "group": "系统工具",
+    "fields": [
+      {
+        "key": "device_name",
+        "label": "设备名称",
+        "type": "text",
+        "source": "base.device_name",
+        "default": "",
+        "required": true
+      },
+      {
+        "key": "off_screen",
+        "label": "息屏时间（秒）",
+        "type": "number",
+        "source": "base.off_screen",
+        "default": 20,
+        "min": 0,
+        "max": 3600
+      },
+      {
+        "key": "no_conn_dormancy",
+        "label": "无设备连接时休眠（分钟）",
+        "type": "number",
+        "source": "base.no_conn_dormancy",
+        "default": 10,
+        "min": 0,
+        "max": 1440
+      },
+      {
+        "key": "usb_mode",
+        "label": "USB 模式",
+        "type": "select",
+        "source": "base.usb_mode",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "模式 0"
+          ],
+          [
+            1,
+            "模式 1"
+          ]
+        ],
+        "unavailableValues": [
+          -1
+        ],
+        "optionalRead": true,
+        "unavailableNote": "当前固件未提供 USB 模式切换"
+      },
+      {
+        "key": "atci_switch",
+        "label": "ATCI 服务",
+        "type": "switch",
+        "source": "base.atci_switch",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 174,
+        "keys": [
+          "device_name"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 108,
+        "keys": [
+          "off_screen"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 107,
+        "keys": [
+          "no_conn_dormancy"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 600,
+        "keys": [
+          "usb_mode"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 171,
+        "keys": [
+          "atci_switch"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {},
+    "confirm": "保存设备设置？修改 USB 模式可能中断 USB 管理连接。"
+  },
+  {
+    "id": "password",
+    "title": "管理密码",
+    "group": "系统工具",
+    "fields": [
+      {
+        "key": "changelogon_pwd",
+        "label": "新管理员密码",
+        "type": "password",
+        "source": "base.changelogon_pwd",
+        "default": "",
+        "required": true,
+        "minlength": 8,
+        "requestOnly": true
+      },
+      {
+        "key": "password_confirm",
+        "label": "确认新密码",
+        "type": "password",
+        "source": "base.password_confirm",
+        "default": "",
+        "required": true,
+        "minlength": 8,
+        "requestOnly": true
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 123,
+        "keys": [
+          "changelogon_pwd"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {},
+    "note": "保存后使用新密码重新登录。",
+    "confirm": "更新管理员密码并重新登录？"
+  },
+  {
+    "id": "information",
+    "title": "设备信息",
+    "group": "系统工具",
+    "fields": [],
+    "ops": [],
+    "query": {},
+    "display": [
+      [
+        "base.device_name",
+        "设备名称"
+      ],
+      [
+        "base.sys_v",
+        "系统版本"
+      ],
+      [
+        "base.sn_num",
+        "序列号"
+      ],
+      [
+        "base.imei",
+        "IMEI"
+      ],
+      [
+        "base.iccid",
+        "ICCID"
+      ],
+      [
+        "base.imsi",
+        "IMSI"
+      ],
+      [
+        "base.wan_ipv4",
+        "移动 IPv4"
+      ],
+      [
+        "base.wan_ipv6",
+        "移动 IPv6"
+      ],
+      [
+        "base.gateway",
+        "管理地址"
+      ]
+    ]
+  },
+  {
+    "id": "reboot",
+    "title": "重启与恢复",
+    "group": "系统工具",
+    "fields": [],
+    "ops": [],
+    "query": {},
+    "custom": "power",
+    "note": "重启会短暂断开连接。恢复出厂设置会清除设备配置，请先确认备份。"
+  },
+  {
+    "id": "diagnosis",
+    "title": "网络诊断",
+    "group": "系统工具",
+    "fields": [],
+    "ops": [],
+    "query": {},
+    "custom": "diagnosis",
+    "note": "手动运行网络诊断，结果在当前页面显示。"
+  },
+  {
+    "id": "ussd",
+    "title": "USSD",
+    "group": "短信",
+    "fields": [
+      {
+        "key": "ussd_cmd",
+        "label": "USSD 指令",
+        "type": "text",
+        "source": "base.ussd_cmd",
+        "default": "",
+        "required": true,
+        "requestOnly": true
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 173,
+        "keys": [
+          "ussd_cmd"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {
+      "detail": {
+        "cmd": 100,
+        "endpoint": "set"
+      }
+    },
+    "confirm": "向运营商发送此 USSD 指令？",
+    "display": [
+      [
+        "detail.ussd_res",
+        "运营商回复"
+      ]
+    ],
+    "optionalDisplays": [
+      "detail.ussd_res"
+    ]
+  },
+  {
+    "id": "operator",
+    "title": "运营商选择",
+    "group": "移动网络",
+    "fields": [],
+    "ops": [],
+    "query": {
+      "detail": {
+        "cmd": 156
+      }
+    },
+    "custom": "operator",
+    "note": "可自动选网，也可扫描可用运营商后手动注册。"
+  },
+  {
+    "id": "traffic",
+    "title": "流量统计与限额",
+    "group": "移动网络",
+    "fields": [
+      {
+        "key": "daily_package_enable",
+        "label": "每日限额",
+        "type": "switch",
+        "source": "base.daily_package_enable",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      },
+      {
+        "key": "daily_package",
+        "label": "每日额度（MB）",
+        "type": "number",
+        "source": "base.daily_package",
+        "default": 1024,
+        "min": 1
+      },
+      {
+        "key": "monthly_package_enable",
+        "label": "每月限额",
+        "type": "switch",
+        "source": "base.monthly_package_enable",
+        "default": 0,
+        "options": [
+          [
+            0,
+            "关闭"
+          ],
+          [
+            1,
+            "开启"
+          ]
+        ],
+        "on": 1,
+        "off": 0
+      },
+      {
+        "key": "monthly_package",
+        "label": "每月额度（MB）",
+        "type": "number",
+        "source": "base.monthly_package",
+        "default": 30720,
+        "min": 1
+      }
+    ],
+    "ops": [
+      {
+        "cmd": 216,
+        "keys": [
+          "daily_package_enable",
+          "daily_package"
+        ],
+        "constant": {}
+      },
+      {
+        "cmd": 217,
+        "keys": [
+          "monthly_package_enable",
+          "monthly_package"
+        ],
+        "constant": {}
+      }
+    ],
+    "query": {},
+    "display": [
+      [
+        "base.used_flow_all",
+        "总流量（MB）"
+      ],
+      [
+        "base.used_flow_today",
+        "当日流量（MB）"
+      ],
+      [
+        "base.used_flow",
+        "当月流量（MB）"
+      ],
+      [
+        "base.traffic_cal_start",
+        "统计起始时间"
+      ]
+    ],
+    "custom": "traffic"
+  },
+  {
+    "id": "maintenance",
+    "title": "备份、还原与升级",
+    "group": "系统工具",
+    "fields": [],
+    "ops": [],
+    "query": {
+      "status": {
+        "cmd": 100,
+        "endpoint": "log"
+      }
+    },
+    "custom": "maintenance",
+    "display": [
+      [
+        "base.sys_v",
+        "当前系统版本"
+      ],
+      [
+        "status.os_update_state",
+        "升级状态"
+      ],
+      [
+        "status.os_update_progress",
+        "升级进度"
+      ]
+    ],
+    "note": "备份、恢复和本地固件上传均在模块页面内完成。恢复配置或升级会中断连接。",
+    "optionalDisplays": [
+      "status.os_update_state",
+      "status.os_update_progress"
+    ]
+  },
+  {
+    "id": "firmware-capabilities",
+    "title": "固件功能",
+    "group": "无线网络",
+    "fields": [],
+    "ops": [],
+    "query": {},
+    "custom": "capabilities",
+    "note": "原版中的访客网络、Wi-Fi 中继及 WPS 页面只有静态占位内容，没有可执行的固件接口；本模块保留功能说明，不显示无法执行的保存按钮。 双频同时广播未由当前固件提供。"
+  },
+  {
+    "id": "radio-info",
+    "title": "移动信号详情",
+    "group": "移动网络",
+    "fields": [],
+    "ops": [],
+    "query": {},
+    "display": [
+      [
+        "base.sim_mdntd",
+        "网络模式"
+      ],
+      [
+        "base.earfcn",
+        "频点"
+      ],
+      [
+        "base.band",
+        "频段"
+      ],
+      [
+        "base.pci",
+        "PCI"
+      ],
+      [
+        "base.cellid",
+        "小区 ID"
+      ],
+      [
+        "base.rsrp",
+        "LTE RSRP"
+      ],
+      [
+        "base.rsrq",
+        "LTE RSRQ"
+      ],
+      [
+        "base.sinr",
+        "LTE SINR"
+      ],
+      [
+        "base.ss_rsrp",
+        "NR RSRP"
+      ],
+      [
+        "base.ss_rsrq",
+        "NR RSRQ"
+      ],
+      [
+        "base.ss_sinr",
+        "NR SINR"
+      ]
+    ]
+  },
+  {
+    "id": "logs",
+    "title": "设备日志",
+    "group": "系统工具",
+    "fields": [],
+    "ops": [],
+    "query": {
+      "detail": {
+        "cmd": 403
+      }
+    },
+    "custom": "logs",
+    "note": "手动管理原固件的日志采集并下载，可能包含设备网络信息。",
+    "display": [
+      [
+        "detail.mtklogswitch",
+        "采集状态"
+      ]
+    ]
+  }
+]

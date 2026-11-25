@@ -1,0 +1,218 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"local/zte-u30air-tool/internal/sms"
+	"local/zte-u30air-tool/internal/statefile"
+)
+
+type deliveryState struct {
+	Cursor      sms.Position `json:"cursor"`
+	Initialized bool         `json:"initialized"`
+	Sent        uint64       `json:"sent"`
+	LastSuccess int64        `json:"lastSuccess,omitempty"`
+}
+
+type app struct {
+	mu                sync.Mutex
+	dir               string
+	db                sms.DB
+	client            *http.Client
+	config            settings
+	delivery          deliveryState
+	deliveryDirty     bool
+	status            string
+	wake              chan struct{}
+	batteryWake       chan struct{}
+	batteryMu         sync.Mutex
+	batteryCheckpoint batteryCheckpoint
+	batteryError      string
+	charge            chargeControl
+	calls             callAlertControl
+}
+
+func (a *app) configPath() string   { return filepath.Join(a.dir, "config.json") }
+func (a *app) deliveryPath() string { return filepath.Join(a.dir, "delivery.json") }
+
+func (a *app) save(config settings, clearKey bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.saveLocked(config, clearKey)
+}
+
+func (a *app) saveLocked(config settings, clearKey bool) error {
+	if _, err := barkEndpoint(config.Server); err != nil {
+		return err
+	}
+	if config.Key == "" && !clearKey {
+		config.Key = a.config.Key
+	}
+	config.Battery = a.config.Battery
+	config.Charging = a.config.Charging
+	config.Calls = a.config.Calls
+	if a.config.Key == "" && config.callPolicy().Enabled {
+		config.Calls = &callAlertPolicy{Enabled: true, Epoch: time.Now().UnixNano()}
+	}
+	return a.commitSettingsLocked(config)
+}
+
+func (a *app) commitSettingsLocked(config settings) error {
+	if config.Enabled && config.Key == "" {
+		return fmt.Errorf("启用转发前请填写 Bark 设备密钥")
+	}
+	if config.Battery.Enabled && config.Key == "" {
+		return fmt.Errorf("请先关闭电量通知再清空 Bark 地址")
+	}
+	if config.Interval < 10 || config.Interval > 3600 {
+		config.Interval = 15
+	}
+	if config.Enabled && !a.delivery.Initialized {
+		cursor, err := a.db.Latest()
+		if err != nil {
+			return err
+		}
+		delivery := deliveryState{Cursor: cursor, Initialized: true}
+		if err := statefile.SaveJSON(a.deliveryPath(), delivery); err != nil {
+			return fmt.Errorf("无法保存短信起点")
+		}
+		a.delivery = delivery
+	}
+	if err := statefile.SaveJSON(a.configPath(), config); err != nil {
+		return fmt.Errorf("无法保存 Bark 设置")
+	}
+	a.config = config
+	if config.Enabled {
+		a.status = "正在等待新短信"
+	} else {
+		a.status = "已停止转发"
+	}
+	select {
+	case a.wake <- struct{}{}:
+	default:
+	}
+	a.wakeBattery()
+	a.calls.signal()
+	return nil
+}
+
+// One cycle preserves order and only advances the cursor after Bark confirms delivery.
+func (a *app) process() (bool, bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.config.Enabled {
+		return false, false, nil
+	}
+	if a.config.Key == "" || !a.delivery.Initialized {
+		a.status = "请重新保存 Bark 转发设置"
+		return true, false, fmt.Errorf("%s", a.status)
+	}
+	if a.deliveryDirty {
+		if err := statefile.SaveJSON(a.deliveryPath(), a.delivery); err != nil {
+			a.status = "无法写入转发进度"
+			return true, false, err
+		}
+		a.deliveryDirty = false
+	}
+	messages, err := a.db.After(a.delivery.Cursor)
+	if err != nil {
+		a.status = err.Error()
+		return true, false, err
+	}
+	for _, msg := range messages {
+		title := strings.TrimSpace(a.config.Device + " " + a.config.Prefix)
+		if title == "" {
+			title = "U30 Air 新短信"
+		}
+		if msg.Address != "" {
+			title += " · " + msg.Address
+		}
+		body := msg.Body
+		if body == "" {
+			body = "（空短信）"
+		}
+		if err := sendBark(a.client, a.config, title, body); err != nil {
+			a.status = err.Error()
+			return true, false, err
+		}
+		next := a.delivery
+		next.Cursor = msg.Position
+		next.Sent++
+		next.LastSuccess = time.Now().UnixMilli()
+		if err := statefile.SaveJSON(a.deliveryPath(), next); err != nil {
+			// Avoid a second push in the current process if storage becomes unavailable.
+			a.delivery = next
+			a.deliveryDirty = true
+			err := fmt.Errorf("Bark 已确认，但写入转发进度失败")
+			a.status = err.Error()
+			return true, false, err
+		}
+		a.delivery = next
+		a.status = "最近一次短信推送成功"
+	}
+	if len(messages) == 0 && a.status != "最近一次短信推送成功" {
+		a.status = "正在等待新短信"
+	}
+	return true, len(messages) != 0, nil
+}
+
+func (a *app) worker(ctx context.Context, changes <-chan struct{}) {
+	var retryDelay time.Duration
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		active, more, err := a.process()
+		if !active {
+			select {
+			case <-ctx.Done():
+				return
+			case <-a.wake:
+				retryDelay = 0
+			}
+			continue
+		}
+		var delay time.Duration
+		events := changes
+		switch {
+		case err != nil:
+			retryDelay = min(max(2*retryDelay, 15*time.Second), 5*time.Minute)
+			delay = retryDelay
+			events = nil
+		case more:
+			retryDelay = 0
+			delay = time.Second
+		default:
+			retryDelay = 0
+			a.mu.Lock()
+			delay = time.Duration(max(a.config.Interval, 10)) * time.Second
+			a.mu.Unlock()
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		case <-a.wake:
+			retryDelay = 0
+		case <-events:
+			// SQLite can emit write events before the transaction commits.
+			timer.Reset(180 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			case <-a.wake:
+			}
+		}
+		timer.Stop()
+	}
+}

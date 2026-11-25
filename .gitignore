@@ -1,0 +1,5 @@
+.DS_Store
+/dist/
+/module/bin/
+!/go.mod
+!/internal/sshserver/server_test.go

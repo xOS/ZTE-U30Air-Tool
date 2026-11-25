@@ -1,0 +1,3 @@
+<resources>
+  <bool name="config_tether_enable_legacy_dhcp_server">true</bool>
+</resources>

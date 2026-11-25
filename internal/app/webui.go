@@ -1,0 +1,870 @@
+package app
+
+import (
+	"context"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"local/zte-u30air-tool/internal/jsonvalue"
+	"local/zte-u30air-tool/internal/nettuning"
+	"local/zte-u30air-tool/internal/services"
+	"local/zte-u30air-tool/internal/sms"
+	"local/zte-u30air-tool/internal/sshserver"
+	"local/zte-u30air-tool/internal/statefile"
+	"local/zte-u30air-tool/internal/wifi"
+)
+
+//go:embed assets/factory/advanced.json
+var advancedJSON []byte
+
+//go:embed assets/web/labels.js
+var labelsJS []byte
+
+//go:embed assets/web/monitor.js
+var monitorJS []byte
+
+//go:embed assets/web/zte-firmware-block.js
+var zteFirmwareBlockJS []byte
+
+type webUI struct {
+	app             *app
+	assets          string
+	release         string
+	stock           stockAPI
+	mu              sync.Mutex
+	passwordHash    [32]byte
+	authUntil       time.Time
+	factoryPassword string
+	sessionAuthMu   sync.Mutex
+	sessionRetryAt  time.Time
+	sessions        webSessions
+	deletePreview   deletePreview
+	command         commandFunc
+	maintenance     maintenanceState
+	zteLogMu        sync.Mutex
+	zteLogStarted   time.Time
+	tailscale       services.Tailscale
+	adbMutex        sync.Mutex
+	atMutex         sync.Mutex
+	smsReadMu       sync.Mutex
+	callTaskMu      sync.Mutex
+	callTaskLoaded  bool
+	callTaskSample  callTask
+	callTaskChecked int64
+	clients         clientSettings
+	hosts           hostMappings
+	firewall        firewallSettings
+	dns             dnsSettings
+	batteryLED      batteryIndicator
+	networkLED      networkIndicator
+	ledScheme       indicatorScheme
+	monitor         deviceMonitor
+	live            liveMonitor
+	registry        radioRegistry
+	traffic         trafficMonitor
+	wifiUplink      wifi.Uplink
+	stationMode     bool
+	volte           volteControl
+	ssh             sshserver.Server
+	openList        services.OpenList
+	networkTuning   nettuning.Tuning
+	controlMu       sync.Mutex
+}
+
+func (u *webUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "DENY")
+	if !u.allowHost(r) {
+		writeError(w, http.StatusForbidden, "请使用 U30 Air 的 IP 地址或已映射到本机的域名访问")
+		return
+	}
+	if !strings.HasPrefix(r.URL.Path, "/v1/") {
+		u.static(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "请使用 POST JSON")
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+		writeError(w, http.StatusForbidden, "无效的请求来源")
+		return
+	}
+	if r.URL.Path == "/v1/maintenance/upload" {
+		if u.stock.zte != nil {
+			writeError(w, http.StatusGone, "设备配置还原与固件升级已移除")
+			return
+		}
+		u.upload(w, r)
+		return
+	}
+	if r.URL.Path == "/v1/speed/upload" && r.Header.Get("Content-Type") == "application/octet-stream" {
+		u.speedUploadStream(w, r)
+		return
+	}
+	if r.URL.Path == "/v1/logout" {
+		if err := u.sessions.revoke(requestSession(r)); err != nil {
+			writeError(w, http.StatusServiceUnavailable, "暂时无法退出，请重试")
+			return
+		}
+		setSessionCookie(w, r, "")
+		writeJSON(w, http.StatusOK, object{"ok": true})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var input object
+	decoder := json.NewDecoder(r.Body)
+	decoder.UseNumber()
+	if decoder.Decode(&input) != nil || input == nil {
+		writeError(w, http.StatusBadRequest, "请求格式有误")
+		return
+	}
+	password := jsonvalue.Text(input["password"])
+	if r.URL.Path == "/v1/login" {
+		u.login(w, r, password)
+		return
+	}
+	password, ok := u.authorize(w, r, password)
+	if !ok {
+		return
+	}
+	u.route(w, r, password, input)
+}
+
+func (u *webUI) login(w http.ResponseWriter, r *http.Request, password string) {
+	result := object{"ok": true, "code": 200, "authenticated": true}
+	if password == sessionMarker {
+		if _, ok := u.authorize(w, r, password); ok {
+			result["session"] = true
+			writeJSON(w, http.StatusOK, result)
+		}
+		return
+	}
+	if code, message := u.authenticate(r.Context(), password, true); code != 0 {
+		writeError(w, code, message)
+		return
+	}
+	if u.sessions.path != "" {
+		token, err := u.sessions.create(password, requestSession(r))
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "无法保存登录会话")
+			return
+		}
+		setSessionCookie(w, r, token)
+		result["session"] = true
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (u *webUI) authenticate(ctx context.Context, password string, force bool) (int, string) {
+	if password == "" || len(password) > 256 {
+		return http.StatusUnauthorized, "请输入管理员密码"
+	}
+	hash := sha256.Sum256([]byte(password))
+	u.mu.Lock()
+	valid := hash == u.passwordHash && time.Now().Before(u.authUntil)
+	u.mu.Unlock()
+	if valid && !force {
+		return 0, ""
+	}
+	if u.stock.zte != nil {
+		err := u.stock.zte.browserLogin(ctx, password, force)
+		switch {
+		case err == nil:
+			u.cacheFactoryPassword(password)
+			return 0, ""
+		case errors.Is(err, errZTEPassword):
+			return http.StatusUnauthorized, err.Error()
+		case errors.Is(err, errZTELocked):
+			return http.StatusTooManyRequests, err.Error()
+		case errors.Is(err, errZTEDuplicate):
+			return http.StatusConflict, err.Error()
+		default:
+			return http.StatusBadGateway, err.Error()
+		}
+	}
+	result, err := u.stock.call(ctx, "query", password, object{"cmd": 100})
+	if err != nil {
+		return http.StatusBadGateway, err.Error()
+	}
+	if stockInt(result, "code") == 400 {
+		return http.StatusUnauthorized, "管理员密码错误"
+	}
+	if !stockOK(result) {
+		return http.StatusBadGateway, "原厂接口暂时无法验证管理员密码"
+	}
+	u.cacheFactoryPassword(password)
+	return 0, ""
+}
+
+func (u *webUI) cacheFactoryPassword(password string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.factoryPassword = password
+	u.passwordHash = sha256.Sum256([]byte(password))
+	u.authUntil = time.Now().Add(2 * time.Minute)
+}
+
+func (u *webUI) static(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.NotFound(w, r)
+		return
+	}
+	switch r.URL.Path {
+	case "/", "/index.html":
+		http.ServeFile(w, r, filepath.Join(u.assets, "index.html"))
+	case "/boot.js":
+		original, err := os.ReadFile(filepath.Join(u.assets, "boot.js"))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		token := requestSession(r)
+		proof, err := u.sessions.lookup(token)
+		if err != nil {
+			http.Error(w, "暂时无法恢复登录会话", http.StatusServiceUnavailable)
+			return
+		}
+		if token != "" {
+			if proof == "" {
+				setSessionCookie(w, r, "")
+			} else {
+				setSessionCookie(w, r, token)
+			}
+		}
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = io.WriteString(w, "import '/bark-labels.js';\n")
+		_, _ = fmt.Fprintf(w, "import { resumeSession } from '/m3a-monitor.js';\nawait resumeSession(%t);\n", proof != "")
+		_, _ = w.Write(original)
+	case "/bark-labels.js":
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = fmt.Fprintf(w, "const m3aRelease = %s;\n", strconv.Quote(u.release))
+		if u.stock.zte != nil {
+			_, _ = w.Write(zteFirmwareBlockJS)
+		}
+		_, _ = w.Write(labelsJS)
+	case "/m3a-monitor.js":
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(monitorJS)
+	case "/favicon.ico", "/favicon.svg", "/style.css", "/pkg/m2a_ui.js", "/pkg/m2a_ui_bg.wasm":
+		http.ServeFile(w, r, filepath.Join(u.assets, strings.TrimPrefix(r.URL.Path, "/")))
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, input object) {
+	var data object
+	var err error
+	switch r.URL.Path {
+	case "/v1/live":
+		data = u.liveStatus(r.Context(), password)
+	case "/v1/wifi/uplink":
+		if u.stationMode {
+			data, err = u.zteStation(r.Context(), input)
+		} else if u.stock.zte != nil {
+			data, err = u.stock.zte.uplink(r.Context(), password, input)
+		} else {
+			data, err = u.wifiUplink.Route(r.Context(), input)
+		}
+	case "/v1/wifi/qr":
+		data, err = u.hotspotQR(r.Context(), password)
+	case "/v1/wifi/details":
+		if u.stock.zte == nil {
+			err = fmt.Errorf("当前设备未提供中兴热点接口")
+		} else {
+			w.Header().Set("Cache-Control", "no-store")
+			data, err = u.stock.zte.wifiDetails(r.Context(), password)
+		}
+	case "/v1/wifi/access":
+		if u.stock.zte != nil {
+			data, err = u.stock.zte.accessControl(r.Context(), password, input)
+		} else {
+			err = fmt.Errorf("当前固件无法读取中兴无线访问名单")
+		}
+	case "/v1/wifi/nfc":
+		if u.stock.zte != nil {
+			data, err = u.stock.zte.wifiNFC(r.Context(), password, input)
+		} else {
+			err = fmt.Errorf("当前设备未提供 NFC 热点配置")
+		}
+	case "/v1/ssh":
+		data, err = u.ssh.Route(input)
+	case "/v1/openlist":
+		data, err = u.openList.Route(r.Context(), input)
+	case "/v1/network/tuning":
+		data, err = u.networkTuning.Route(r.Context(), input)
+	case "/v1/network/dns":
+		data, err = u.dns.route(r.Context(), u.runner(), input)
+	case "/v1/network/firewall":
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
+		data, err = u.firewall.route(r.Context(), u.runner(), input)
+	case "/v1/network/indicators":
+		data, err = u.networkLED.route(input)
+	case "/v1/indicators/scheme":
+		data, err = u.indicatorScheme(input)
+	case "/v1/telemetry":
+		data = u.telemetry(r.Context(), password)
+	case "/v1/traffic":
+		data = u.trafficPage(r.Context(), password)
+	case "/v1/runtime":
+		u.batteryLED.mu.Lock()
+		data = runtimeControls()
+		u.batteryLED.mu.Unlock()
+	case "/v1/runtime/set":
+		data, err = u.setRuntime(input)
+	case "/v1/speed/ping":
+		data = object{}
+	case "/v1/speed/download":
+		speedDownload(w, input)
+		return
+	case "/v1/speed/upload":
+		data, err = speedUpload(input)
+	case "/v1/status":
+		data = u.app.forwardStatus()
+	case "/v1/header-status":
+		battery := batteryStatus()
+		data = object{"percent": battery["percent"], "batteryState": battery["state"], "present": battery["present"]}
+		if unread, countErr := u.app.db.UnreadCount(); countErr == nil {
+			data["unread"] = unread
+		}
+	case "/v1/devices/config":
+		data, err = u.setClient(r.Context(), password, input)
+	case "/v1/device/settings":
+		if u.stock.zte == nil {
+			err = fmt.Errorf("当前固件未提供中兴设备设置")
+		} else {
+			data, err = u.stock.zte.deviceSettings(r.Context(), password, input)
+		}
+	case "/v1/hosts":
+		data, err = u.hosts.route(r.Context(), input)
+	case "/v1/sms/forwarding":
+		u.app.mu.Lock()
+		if enabled, ok := input["enabled"].(bool); ok && enabled != u.app.config.Enabled {
+			config := u.app.config
+			config.Enabled = enabled
+			err = u.app.saveLocked(config, false)
+		}
+		data = object{"enabled": u.app.config.Enabled}
+		u.app.mu.Unlock()
+	case "/v1/battery/alerts":
+		if _, ok := input["enabled"]; ok {
+			err = u.app.saveBatteryPolicy(input)
+		}
+		data = u.app.batteryAlertStatus()
+	case "/v1/calls/alerts":
+		if _, changed := input["enabled"]; changed {
+			err = u.app.setCallAlertPolicy(input)
+		}
+		data = u.app.callAlertStatus()
+	case "/v1/calls/history":
+		calls := u.browserCallLog()
+		data, err = calls.history(r.Context(), input)
+	case "/v1/calls/callback":
+		calls := u.browserCallLog()
+		if u.stock.zte == nil {
+			err = calls.callBack(r.Context(), input)
+		} else {
+			var number string
+			if number, err = calls.callbackNumber(r.Context(), input); err == nil {
+				data, err = u.startCallTask(r.Context(), number)
+			}
+		}
+	case "/v1/calls/regions":
+		data = phoneRegions(r.Context(), u.runner())
+	case "/v1/calls/dial":
+		var number string
+		number, err = dialNumber(input)
+		if err == nil {
+			if u.stock.zte != nil {
+				data, err = u.startCallTask(r.Context(), number)
+			} else {
+				err = dialPhone(r.Context(), u.runner(), number)
+				data = object{"number": number}
+			}
+		}
+	case "/v1/calls/tasks":
+		if u.stock.zte != nil {
+			data, err = u.callTasks(r.Context())
+		} else {
+			data = object{"tasks": []callTask{}}
+		}
+	case "/v1/calls/status":
+		if u.stock.zte != nil {
+			data, err = u.phoneTaskStatus(r.Context())
+		} else {
+			data, err = phoneStatus(r.Context(), u.runner())
+		}
+	case "/v1/calls/hangup":
+		if u.stock.zte != nil {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(20 * time.Second))
+			data, err = u.finishCallTask(r.Context(), input["force"] == true)
+		} else {
+			data, err = hangUpPhone(r.Context(), u.runner())
+		}
+	case "/v1/battery/charging":
+		if _, changed := input["enabled"]; changed {
+			err = u.app.saveChargePolicy(input)
+		}
+		data = u.app.chargingStatus(batteryStatus())
+	case "/v1/battery/indicator":
+		data, err = u.batteryLED.route(input)
+	case "/v1/settings":
+		if _, changed := input["enabled"]; changed {
+			err = u.app.applySettings(input)
+		}
+		data = u.app.forwardStatus()
+	case "/v1/test":
+		u.app.mu.Lock()
+		config := u.app.config
+		u.app.mu.Unlock()
+		if config.Key == "" {
+			err = fmt.Errorf("请先保存 Bark 设备密钥")
+		} else {
+			err = sendBarkGroup(u.app.client, config, "ZTE U30 Air 测试通知", "这是一条来自 ZTE U30 Air 的 Bark 测试通知。", "ZTE U30 Air 测试")
+		}
+		data = u.app.forwardStatus()
+	case "/v1/clear-queue":
+		err = u.app.clearQueue()
+		data = u.app.forwardStatus()
+	case "/v1/dashboard", "/v1/wifi", "/v1/devices":
+		var base object
+		base, err = u.stock.call(r.Context(), "query", password, object{"cmd": 100})
+		if err == nil && stockInt(base, "code") == 400 {
+			if requestSession(r) != "" {
+				writeError(w, http.StatusBadGateway, "原厂管理接口暂时未接受状态查询")
+			} else {
+				writeError(w, http.StatusUnauthorized, "管理员密码无效，请重新登录")
+			}
+			return
+		}
+		if err == nil && !stockOK(base) {
+			err = fmt.Errorf("原厂状态查询未成功")
+		}
+		if err == nil {
+			data = dashboard(base, batteryStatus())
+			if u.stock.zte != nil {
+				for _, key := range []string{"device", "deviceName", "model", "name"} {
+					data[key] = "U30 Air"
+				}
+			}
+		}
+		if err == nil && r.URL.Path == "/v1/devices" {
+			err = u.readDevices(r.Context(), password, data)
+		}
+		if err == nil && r.URL.Path == "/v1/dashboard" {
+			// Reuse the device-list count so the two pages agree with hostapd.
+			clients := object{}
+			if u.readDeviceLists(r.Context(), password, clients, false) == nil && clients["conn_sum"] != nil {
+				count := clients["conn_sum"]
+				for _, view := range []object{data, base, asObject(data["wifi"])} {
+					view["conn_sum"] = count
+				}
+			}
+		}
+	case "/v1/advanced/read":
+		data, err = u.advanced(r.Context(), password, jsonvalue.Text(input["group"]))
+	case "/v1/mobile/volte":
+		var requested *bool
+		if value, present := input["enabled"]; present {
+			enabled, ok := value.(bool)
+			if !ok {
+				err = fmt.Errorf("VoLTE 开关值无效")
+				break
+			}
+			requested = &enabled
+		}
+		data, err = u.volte.apply(r.Context(), u.runner(), requested, false)
+	case "/v1/mobile/settings":
+		if u.stock.zte == nil {
+			err = fmt.Errorf("当前固件未提供中兴移动网络设置")
+		} else if stockText(input, "action") == "apply-bands" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute))
+			data, err = u.applyZTEBands(r.Context(), password)
+		} else {
+			if stockText(input, "action") == "auto-operator" {
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(50 * time.Second))
+			}
+			data, err = u.stock.zte.mobileSettings(r.Context(), password, u.runner(), u.zteOperatorAT, input)
+		}
+	case "/v1/stock/query", "/v1/stock/set":
+		if u.stock.zte != nil {
+			code := stockInt(input, "cmd")
+			if code == 0 {
+				code = stockInt(asObject(input["payload"]), "cmd")
+			}
+			switch code {
+			case 147:
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(80 * time.Second))
+			case 212, 173:
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(35 * time.Second))
+			}
+		}
+		data, err = u.stockCommand(r, password, input)
+	case "/v1/sms/list":
+		data, err = u.app.db.List(input)
+	case "/v1/sms/send":
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(35 * time.Second))
+		if u.stock.zte != nil {
+			data, err = u.stock.zte.sendSMS(r.Context(), password, jsonvalue.Text(input["number"]), jsonvalue.Text(input["message"]))
+		} else {
+			err = fmt.Errorf("当前设备未提供中兴短信发送接口")
+		}
+	case "/v1/sms/parameters":
+		if u.stock.zte != nil {
+			data, err = u.smsParameterView(r.Context(), password, input)
+		} else {
+			err = fmt.Errorf("当前设备未提供中兴短信配置接口")
+		}
+	case "/v1/sms/ussd":
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(35 * time.Second))
+		if u.stock.zte != nil {
+			data, err = u.stock.zte.sendUSSD(r.Context(), password, input)
+		} else {
+			err = fmt.Errorf("当前设备未提供中兴 USSD 接口")
+		}
+	case "/v1/sms/preview-read":
+		data, err = u.previewDelete(jsonvalue.Text(input["search"]))
+	case "/v1/sms/delete-read":
+		data, err = u.deleteRead(r.Context(), jsonvalue.Text(input["token"]), password)
+	case "/v1/sms/read-all":
+		data, err = u.markMatchingInboxRead(r.Context(), jsonvalue.Text(input["search"]))
+	case "/v1/sms/mark-read", "/v1/sms/mark-unread":
+		pos, parseErr := sms.ParsePosition(jsonvalue.Text(input["date"]), jsonvalue.Text(input["id"]))
+		if parseErr != nil {
+			err = parseErr
+		} else if r.URL.Path == "/v1/sms/mark-unread" {
+			data, err = u.markMessageUnread(r.Context(), pos)
+		} else {
+			data, err = u.markMessageRead(r.Context(), pos)
+		}
+	case "/v1/sms/delete":
+		pos, parseErr := sms.ParsePosition(jsonvalue.Text(input["date"]), jsonvalue.Text(input["id"]))
+		if parseErr != nil || input["confirmed"] != true {
+			err = fmt.Errorf("请确认需要删除的短信")
+		} else {
+			data, err = u.deleteMessage(r.Context(), pos, password)
+		}
+	case "/v1/tailscale":
+		data, err = u.tailscale.Route(r.Context(), jsonvalue.Text(input["action"]), input)
+	case "/v1/adbd", "/v1/adbd/settings":
+		data, err = u.adbSettings(r.Context(), input, r.URL.Path == "/v1/adbd/settings")
+	case "/v1/at":
+		data, err = u.atQuery(r.Context(), jsonvalue.Text(input["command"]), stockInt(input, "timeoutMs"), input["confirmed"] == true)
+	case "/v1/maintenance/prepare":
+		if u.stock.zte != nil {
+			writeError(w, http.StatusGone, "设备配置还原与固件升级已移除")
+			return
+		}
+		data, err = u.prepareUpload(jsonvalue.Text(input["kind"]), password)
+	case "/v1/maintenance/backup":
+		if u.stock.zte != nil {
+			writeError(w, http.StatusGone, "设备备份已移除")
+			return
+		}
+		data, err = u.backup(r.Context(), password)
+	case "/v1/maintenance/download":
+		switch download := stockText(input, "kind", "type", "endpoint"); {
+		case download == "backup" || download == "setuploaddataback":
+			if u.stock.zte != nil {
+				writeError(w, http.StatusGone, "设备备份已移除")
+				return
+			}
+			data, err = u.backup(r.Context(), password)
+		case download == "log" || download == "logs" || download == "mtkloggerpath" || stockInt(input, "cmd") == 402:
+			if u.stock.zte != nil {
+				data, err = u.diagnosticDownload()
+			} else {
+				data, err = u.stock.download(r.Context(), password, "mtkloggerpath", object{"cmd": 402}, "M3A-logs.zip")
+			}
+		default:
+			err = fmt.Errorf("未知的维护文件类型")
+		}
+	case "/v1/ui-diagnostics":
+		data = object{"ok": true}
+	default:
+		writeError(w, http.StatusNotImplemented, "此操作未接入当前固件")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if data == nil {
+		data = object{}
+	}
+	if _, has := data["code"]; !has {
+		data["code"] = 200
+	}
+	if _, has := data["ok"]; !has {
+		data["ok"] = true
+	}
+	writeJSON(w, http.StatusOK, data)
+}
+
+func (u *webUI) stockCommand(r *http.Request, password string, input object) (object, error) {
+	payload := asObject(input["payload"])
+	cmd := stockInt(payload, "cmd")
+	if cmd <= 0 {
+		payload = object{}
+		for key, value := range input {
+			if key != "password" && key != "payload" {
+				payload[key] = value
+			}
+		}
+		cmd = stockInt(payload, "cmd")
+	}
+	if cmd <= 0 || cmd == 1 {
+		return nil, fmt.Errorf("原厂命令参数有误")
+	}
+	method := factoryReadEndpoint(cmd)
+	if r.URL.Path == "/v1/stock/set" {
+		method = "set"
+	}
+	if r.URL.Path == "/v1/stock/query" && jsonvalue.Text(input["endpoint"]) == "set" {
+		method = "set"
+	}
+	if method == "set" && cmd == 147 && u.stock.zte == nil && !validWiFiChannel(payload) {
+		return nil, fmt.Errorf("请选择当前频段支持的 Wi-Fi 信道")
+	}
+	if u.stock.zte != nil {
+		switch {
+		case cmd == 138 || cmd == 139 || cmd == 140 || cmd == 411:
+			return nil, fmt.Errorf("此功能已从 U30 Air 控制台移除")
+		case method == "set" && cmd == 153:
+			value := stockText(payload, "enabled", "upnp_setting_option")
+			if value != "0" && value != "1" && value != "true" && value != "false" {
+				return nil, fmt.Errorf("无效的 UPnP 开关")
+			}
+			return u.firewall.route(r.Context(), u.runner(), object{"action": "set-upnp", "enabled": value == "1" || value == "true"})
+		case method != "set" && cmd == 152:
+			view, err := u.firewall.route(r.Context(), u.runner(), object{})
+			if err != nil {
+				return nil, err
+			}
+			config := view["config"].(firewallConfig)
+			enabled := "0"
+			if config.Enabled && config.UPnP {
+				enabled = "1"
+			}
+			return object{"enabled": enabled, "upnpEnabled": enabled, "upnp": view["upnp"]}, nil
+		case method == "query" && cmd == 201:
+			return u.zteContacts(r.Context())
+		case method == "set" && cmd == 130:
+			return u.ztePing(r.Context(), payload)
+		case method == "set" && cmd == 131:
+			return u.zteHealthCheck(r.Context(), password)
+		case method != "set" && cmd == 403:
+			return u.zteLogCapture(r.Context(), "")
+		case method == "set" && cmd == 401:
+			return u.zteLogCapture(r.Context(), stockText(payload, "mtk_logger_status"))
+		}
+	}
+	res, err := u.stock.call(r.Context(), method, password, payload)
+	if err != nil {
+		return nil, err
+	}
+	if u.stock.zte != nil && stockInt(res, "code") == 400 {
+		return nil, fmt.Errorf("中兴原厂会话暂时不可用，请重试")
+	}
+	if method == "set" && cmd == 123 && stockOK(res) && stockText(payload, "changelogon_pwd") != password {
+		u.sessionAuthMu.Lock()
+		u.mu.Lock()
+		u.factoryPassword = ""
+		u.authUntil = time.Time{}
+		u.mu.Unlock()
+		u.sessionRetryAt = time.Time{}
+		u.sessionAuthMu.Unlock()
+		if u.stock.zte != nil {
+			if err := u.sessions.revokeAll(); err != nil {
+				return nil, fmt.Errorf("管理员密码已更新，暂时无法清理旧会话")
+			}
+		}
+	}
+	if method == "set" && (cmd == 104 || cmd == 216 || cmd == 217) && stockOK(res) {
+		u.traffic.invalidate()
+		u.live.mu.Lock()
+		u.live.at = time.Time{}
+		u.live.mu.Unlock()
+		u.monitor.mu.Lock()
+		u.monitor.at = time.Time{}
+		u.monitor.mu.Unlock()
+	}
+	return sanitizeStock(res), nil
+}
+
+func validWiFiChannel(payload object) bool {
+	channel, err := strconv.Atoi(jsonvalue.Text(payload["channel"]))
+	if err != nil {
+		return false
+	}
+	switch stockInt(payload, "band") {
+	case 1:
+		return channel >= 0 && channel <= 13
+	case 2:
+		return slices.Contains([]int{0, 36, 40, 44, 48, 149, 153, 157, 161}, channel)
+	default:
+		return false
+	}
+}
+
+func (a *app) forwardStatus() object {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	config := object{"enabled": a.config.Enabled, "interval": max(a.config.Interval, 10), "device": a.config.Device, "keyword": a.config.Prefix,
+		"hasWebhook": a.config.Key != "", "hasSecret": a.config.Key != "", "barkURL": a.config.address()}
+	pending := 0
+	if a.config.Enabled && a.delivery.Initialized {
+		pending = a.db.Pending(a.delivery.Cursor)
+	}
+	stats := object{"sent": a.delivery.Sent, "pending": pending, "queued": pending, "sourceReady": a.delivery.Initialized,
+		"error": "", "lastSuccess": a.delivery.LastSuccess, "sourceDatabase": "收件箱"}
+	if a.config.Enabled && !strings.HasPrefix(a.status, "正在") && !strings.HasPrefix(a.status, "最近") {
+		stats["error"] = a.status
+	}
+	result := object{"config": config, "settings": config, "status": stats}
+	for k, v := range stats {
+		result[k] = v
+	}
+	for k, v := range config {
+		result[k] = v
+	}
+	result["forward"] = object{"config": config, "status": stats, "sent": a.delivery.Sent}
+	return result
+}
+
+func (a *app) applySettings(input object) error {
+	a.mu.Lock()
+	old := a.config
+	a.mu.Unlock()
+	server := strings.TrimSpace(jsonvalue.Text(input["webhook"]))
+	if server == "" {
+		server = old.Server
+	}
+	clear, _ := input["clearSecret"].(bool)
+	key := strings.TrimSpace(jsonvalue.Text(input["secret"]))
+	if address, ok := input["barkURL"].(string); ok {
+		var err error
+		server, key, err = splitBarkURL(address)
+		if err != nil {
+			return err
+		}
+		clear = key == ""
+	}
+	enabled, _ := input["enabled"].(bool)
+	config := settings{Server: server, Key: key, Enabled: enabled,
+		Device: strings.TrimSpace(jsonvalue.Text(input["device"])), Prefix: strings.TrimSpace(jsonvalue.Text(input["keyword"])), Interval: stockInt(input, "interval")}
+	if config.Device == "" {
+		config.Device = "U30 Air"
+	}
+	if config.Prefix == "" {
+		config.Prefix = "新短信"
+	}
+	if config.Interval < 10 || config.Interval > 300 {
+		return fmt.Errorf("检查间隔应为 10–300 秒")
+	}
+	return a.save(config, clear)
+}
+
+func (a *app) clearQueue() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cursor, err := a.db.Latest()
+	if err != nil {
+		return err
+	}
+	if cursor.Date > a.delivery.Cursor.Date || (cursor.Date == a.delivery.Cursor.Date && cursor.ID > a.delivery.Cursor.ID) {
+		next := a.delivery
+		next.Cursor = cursor
+		next.Initialized = true
+		if err := statefile.SaveJSON(a.deliveryPath(), next); err != nil {
+			return fmt.Errorf("无法写入转发进度")
+		}
+		a.delivery = next
+	}
+	return nil
+}
+
+func dashboard(raw, battery object) object {
+	base := sanitizeStock(raw)
+	percent := battery["percent"]
+	if percent == nil && battery["present"] != false {
+		if level, err := strconv.ParseFloat(stockText(base, "e_q", "battery_percent", "bat", "bat_capacity"), 64); err == nil && level >= 0 && level <= 100 {
+			percent = level
+		}
+	}
+	state := jsonvalue.Text(battery["state"])
+	charging := state == "Charging" && externalPower(battery) && battery["present"] != false
+	base["e_q"] = percent
+	base["charge_state"] = "0"
+	if charging {
+		base["charge_state"] = "1"
+	}
+	view := object{}
+	for key, val := range base {
+		view[key] = val
+	}
+	model := stockText(base, "model")
+	if model == "" {
+		model = "U30 Air"
+	}
+	view["device"] = model
+	view["deviceName"] = model
+	view["model"] = model
+	view["name"] = model
+	view["base"] = base
+	view["data"] = base
+	view["network"] = base
+	view["status"] = base
+	wifi := object{"name": stockText(base, "wifi_name", "ssid"), "ssid": stockText(base, "wifi_name", "ssid"), "band": stockInt(base, "wifi_hz")}
+	for key, val := range base {
+		wifi[key] = val
+	}
+	view["wifi"] = wifi
+	view["battery"] = object{"percent": percent, "charging": charging, "state": state, "power": battery["power"],
+		"powerConnected": battery["powerConnected"], "present": battery["present"]}
+	return view
+}
+
+func sanitizeStock(value object) object {
+	delete(value, "logon_pwd")
+	delete(value, "normal_logon_pwd")
+	delete(value, "logon_pwd_ignore")
+	delete(value, "admin_password")
+	return value
+}
+
+func asObject(value any) object { result, _ := value.(object); return result }
+func asList(value any) []any    { result, _ := value.([]any); return result }
+func nested(value object, path string) any {
+	var current any = value
+	for _, part := range strings.Split(path, ".") {
+		current = asObject(current)[part]
+	}
+	return current
+}
+func writeError(w http.ResponseWriter, code int, message string) {
+	writeJSON(w, code, object{"error": message})
+}
+func writeJSON(w http.ResponseWriter, code int, value object) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(value)
+}

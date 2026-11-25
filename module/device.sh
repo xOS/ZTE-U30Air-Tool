@@ -1,0 +1,45 @@
+#!/system/bin/sh
+U30AIR_STATE=/data/adb/ZTE-U30Air-Tool
+U30AIR_HOTSPOT=/data/misc/zte-u30air-tool
+U30AIR_PREVIOUS_ID=KT-U30Air-Tool
+
+u30air_matches() {
+  [ "$(getprop ro.product.manufacturer)" = ZTE ] &&
+    [ "$(getprop ro.product.device)" = U30Air ] &&
+    [ "$(getprop ro.board.platform)" = ums9620 ] &&
+    [ "$(getprop ro.build.version.sdk)" = 33 ] &&
+    case ",$(getprop ro.product.cpu.abilist)," in *,arm64-v8a,*) true ;; *) false ;; esac
+}
+
+u30air_check_migration() {
+  [ ! -L "$1" ] && [ ! -L "$2" ] || return 1
+  if [ -e "$1" ]; then
+    [ -d "$1" ] && [ ! -e "$2" ]
+  else
+    [ ! -e "$2" ] || [ -d "$2" ]
+  fi
+}
+
+u30air_migrate() {
+  old_state=/data/adb/$U30AIR_PREVIOUS_ID
+  old_hotspot=/data/misc/kt-u30air-tool
+  u30air_check_migration "$old_state" "$U30AIR_STATE" &&
+    u30air_check_migration "$old_hotspot" "$U30AIR_HOTSPOT" || return 1
+  moved_state=0
+  if [ -d "$old_state" ]; then
+    mv "$old_state" "$U30AIR_STATE" || return 1
+    moved_state=1
+  fi
+  if [ -d "$old_hotspot" ] && ! mv "$old_hotspot" "$U30AIR_HOTSPOT"; then
+    [ "$moved_state" = 0 ] || mv "$U30AIR_STATE" "$old_state"
+    return 1
+  fi
+}
+
+u30air_retire_previous_module() {
+  for old_module in "/data/adb/modules/$U30AIR_PREVIOUS_ID" "/data/adb/modules_update/$U30AIR_PREVIOUS_ID"; do
+    if [ -f "$old_module/module.prop" ] && grep -qx "id=$U30AIR_PREVIOUS_ID" "$old_module/module.prop"; then
+      touch "$old_module/disable" "$old_module/remove" || return 1
+    fi
+  done
+}

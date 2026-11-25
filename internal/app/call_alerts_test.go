@@ -1,0 +1,223 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestZTEMissedWithoutAndroidRecordAndLateDeduplication(t *testing.T) {
+	const started = int64(1795598469626)
+	const recipient = "+12025550123"
+	var state callDelivery
+	state.observeVoice(modemVoiceCall{state: "incoming", incoming: true, number: recipient}, started)
+	state.observeVoice(modemVoiceCall{state: "idle"}, started+8000)
+	state.observeVoice(modemVoiceCall{state: "idle"}, started+12000)
+	if len(state.Pending) != 2 || !state.Pending[1].Missed || len(state.ObservedMissed) != 1 {
+		t.Fatalf("ringing without a call log should produce one missed notice: %+v", state)
+	}
+	state.addIncomingRecord(incomingRecord{at: started, number: recipient, kind: 3})
+	if len(state.Pending) != 2 || len(state.ObservedMissed) != 0 {
+		t.Fatalf("late Android record duplicated a missed notice: %+v", state)
+	}
+}
+
+func TestZTEIncomingAnsweredQueuesTwoNotices(t *testing.T) {
+	const started = int64(1795522975856)
+	var state callDelivery
+	for _, step := range []struct {
+		reply string
+		at    int64
+	}{
+		{"+CLCC: 1,1,4,0,0,\"+12025550123\",145\r\nOK", started},
+		{"+CLCC: 1,1,0,0,0,\"+12025550123\",145\r\nOK", started + 1000},
+		{"OK", started + 5200},
+	} {
+		call, ok := parseZTEVoiceCall(step.reply)
+		if !ok || !state.observeVoice(call, step.at) {
+			t.Fatalf("call not applied: %+v", call)
+		}
+	}
+	state.addIncomingRecord(incomingRecord{id: 57, kind: 1, at: started, duration: 4, number: "+12025550123"})
+	if len(state.Pending) != 2 || state.Pending[0].Complete || state.Pending[0].Missed || !state.Pending[1].Complete || state.Pending[1].Duration != 4 {
+		t.Fatalf("expected one ring and one completion: %+v", state.Pending)
+	}
+	titles := make(chan string, 2)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			return
+		}
+		titles <- payload["title"]
+		_, _ = w.Write([]byte(`{"code":200}`))
+	}))
+	defer server.Close()
+	service := &app{client: server.Client()}
+	for _, notice := range state.Pending {
+		if err := service.sendCallNotice(t.Context(), settings{Server: server.URL, Key: "fixture", Device: "ZTE U30 Air"}, notice, time.UTC); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, expected := range []string{"ZTE U30 Air · 来电", "ZTE U30 Air · 通话结束"} {
+		select {
+		case title := <-titles:
+			if title != expected {
+				t.Errorf("notification title %q, want %q", title, expected)
+			}
+		default:
+			t.Fatalf("missing notification %s", expected)
+		}
+	}
+	record := "last known state:\nPhone Id=0\nmCallState=0\nmPreciseCallState=Ringing call state: 0, Foreground call state: 8, Background call state: 0\nlocal logs:\n"
+	if got, ok := parsePhoneState(record); !ok || got != "idle" {
+		t.Fatalf("retained disconnected state reported as %q", got)
+	}
+}
+
+func TestReadRingingCall(t *testing.T) {
+	dump := "last known state:\n  Phone Id=0\n    mCallState=1\n    mCallIncomingNumber=+86 138-0000-1234\n" +
+		"  Phone Id=1\n    mCallState=0\n    mCallIncomingNumber=\nlocal logs:"
+	var dumpCalls int
+	state := byte('0')
+	run := func(_ context.Context, command string, _ ...string) ([]byte, error) {
+		if command == "/system/bin/service" {
+			return fmt.Appendf(nil, "Result: Parcel(00000000 0000000%c   '........')", state), nil
+		}
+		dumpCalls++
+		return []byte(dump), nil
+	}
+	if ring, err := readRingingCall(t.Context(), run); err != nil || ring.active || dumpCalls != 0 {
+		t.Fatalf("idle probe unexpectedly needed registry: %+v %v", ring, err)
+	}
+	state = '1'
+	if ring, err := readRingingCall(t.Context(), run); err != nil || ring != (ringingCall{active: true, number: "+8613800001234"}) {
+		t.Fatalf("ringing probe %+v %v", ring, err)
+	}
+	dump = strings.ReplaceAll(dump, "+86 138-0000-1234", "<restricted>")
+	if ring, err := readRingingCall(t.Context(), run); err != nil || ring != (ringingCall{active: true}) {
+		t.Fatalf("restricted ring %+v %v", ring, err)
+	}
+}
+
+func TestParseCallSignal(t *testing.T) {
+	fixtures := []struct {
+		log     string
+		ringing bool
+		valid   bool
+	}{
+		{"1795522975.856  1926  1926 D ImsPhoneCallTracker: [0] updatePhoneState oldState=IDLE, newState=RINGING", true, true},
+		{"1795522975.871  1243  1819 I Telecom-Common  : Adding new incoming call with phoneAccountHandle ComponentInfo{com.android.phone/com.android.services.telephony.TelephonyConnectionService}, ***", true, true},
+		{"1795523002.530  1926  1926 D ImsPhoneCallTracker: [0] updatePhoneState oldState=RINGING, newState=IDLE", false, true},
+		{"1795523002.530  1926  1926 D ImsPhoneCallTracker: [0] updatePhoneState oldState=RINGING, newState=RINGING", false, false},
+		{"1795523002.530  1926  1926 D ImsPhoneCallTracker: [0] processCallStateChange state=DISCONNECTED", false, false},
+		{"1795523002.530  1926  1926 D OtherTag: Adding new incoming call with phoneAccountHandle arbitrary", false, false},
+	}
+	for _, item := range fixtures {
+		got, ok := parseCallSignal(item.log)
+		if ok != item.valid || got.ringing != item.ringing || (ok && got.at < 1795522975000) {
+			t.Errorf("parseCallSignal(%q) = %+v, %v", item.log, got, ok)
+		}
+	}
+}
+
+func TestCallWorkerDeliversNewEvents(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var attempts atomic.Int32
+	pushes := make(chan map[string]string, 4)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]string
+		if r.URL.Path != "/push" || json.NewDecoder(r.Body).Decode(&payload) != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if attempts.Add(1) == 1 {
+			http.Error(w, "temporary error", http.StatusServiceUnavailable)
+			return
+		}
+		pushes <- payload
+		_, _ = w.Write([]byte(`{"code":200}`))
+	}))
+	defer server.Close()
+
+	var newMissed atomic.Bool
+	initial := make(chan struct{}, 1)
+	run := func(_ context.Context, command string, args ...string) ([]byte, error) {
+		switch command {
+		case getpropPath:
+			return []byte("Asia/Shanghai"), nil
+		case "/system/bin/service":
+			return []byte("Result: Parcel(00000000 00000000   '........')"), nil
+		case "/system/bin/dumpsys":
+			return []byte("last known state:\nPhone Id=0\nmCallState=1\nmCallIncomingNumber=12345\nlocal logs:"), nil
+		case "/sqlite":
+			sql := args[len(args)-1]
+			if strings.Contains(sql, "MAX(_id)") {
+				select {
+				case initial <- struct{}{}:
+				default:
+				}
+				return []byte("56"), nil
+			}
+			if newMissed.Load() && strings.Contains(sql, "_id>56") {
+				return []byte("57|1763965200000|"), nil
+			}
+			return nil, nil
+		default:
+			return nil, fmt.Errorf("unexpected command: %s", command)
+		}
+	}
+	a := &app{dir: t.TempDir(), client: server.Client(), config: settings{Key: "fake", Server: server.URL, Device: "M3A"}}
+	a.calls.wake = make(chan struct{}, 1)
+	changes := make(chan struct{}, 1)
+	signals := make(chan callSignal, 4)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.callWorker(ctx, deviceCallLog{sqlite: "/sqlite", path: "calllog.db", run: run}, changes, func(context.Context) <-chan callSignal { return signals })
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case <-initial:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not read initial call history position")
+	}
+	expect := func(title, number string) {
+		t.Helper()
+		select {
+		case notice := <-pushes:
+			if notice["title"] != title || notice["group"] != callAlertGroup ||
+				!strings.Contains(notice["body"], number) || !strings.Contains(notice["body"], "来电时间：") {
+				t.Fatalf("unexpected notice: %+v", notice)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no notice for %s", title)
+		}
+	}
+	// The tested firmware reported an incoming event for the call. The push
+	// must work while the polled state remains idle and before any log row.
+	start := time.Now().UnixMilli()
+	signals <- callSignal{ringing: true, at: start}
+	signals <- callSignal{ringing: true, at: start + 15}
+	expect("M3A · 来电", "12345")
+	signals <- callSignal{ringing: false, at: start + 2500}
+	newMissed.Store(true)
+	changes <- struct{}{}
+	expect("M3A · 未接来电", "未知或隐藏号码")
+	if err := a.setCallAlertPolicy(object{"enabled": false}); err != nil || a.callAlertStatus()["enabled"] != false {
+		t.Fatalf("call switch did not disable worker: %v", err)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("unexpected Bark attempts: %d", attempts.Load())
+	}
+}

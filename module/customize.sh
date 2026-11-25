@@ -1,0 +1,14 @@
+#!/system/bin/sh
+ui_print "- ZTE-U30Air-Tool"
+[ "$BOOTMODE" = true ] || abort "请从已启动的 Magisk 安装"
+[ "$ARCH" = arm64 ] || abort "仅支持 arm64"
+. "$MODPATH/device.sh"
+u30air_matches || abort "设备需为 ZTE U30 Air / U30Air / ums9620 / Android 13"
+set_perm_recursive "$MODPATH" 0 0 0755 0644
+for name in zte-u30air-tool tailscale tailscaled openlist; do
+  set_perm "$MODPATH/bin/$name" 0 0 0755
+done
+set_perm "$MODPATH/service.sh" 0 0 0755
+set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
+set_perm "$MODPATH/uninstall.sh" 0 0 0755
+ui_print "- 控制台端口 8899"

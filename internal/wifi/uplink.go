@@ -1,0 +1,413 @@
+// Package wifi manages the Android station uplink independently of the hotspot.
+package wifi
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"os/exec"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"local/zte-u30air-tool/internal/jsonvalue"
+	"local/zte-u30air-tool/internal/statefile"
+)
+
+// Uplink manages the station connection and caches its reported status.
+type Uplink struct {
+	actions sync.Mutex
+	mu      sync.Mutex
+	at      time.Time
+	status  map[string]any
+	enabled bool
+	path    string
+	station bool
+}
+
+var (
+	wifiScanColumns = regexp.MustCompile(`^\s*([0-9a-fA-F:]{17})\s+(\d+)\s+(-?\d+)\s+\S+\s+(.*?)\s*((?:\[[^\]\r\n]+\])+)\s*$`)
+	wifiFrequency   = regexp.MustCompile(`\bFrequency:\s*(\d+)`)
+	wifiRSSI        = regexp.MustCompile(`\bRSSI:\s*(-?\d+)`)
+	wifiLinkSpeed   = regexp.MustCompile(`\bLink speed:\s*(\d+)`)
+	wifiAddress     = regexp.MustCompile(`\bIP:\s*/?([^,\s]+)`)
+)
+
+// New constructs the Wi-Fi uplink controller with its persistent policy path.
+func New(path string) Uplink {
+	return Uplink{path: path}
+}
+
+// NewAndroidStation uses the platform's station switch on a non-concurrent radio.
+func NewAndroidStation() Uplink {
+	return Uplink{station: true}
+}
+
+func androidWifi(ctx context.Context, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "/system/bin/cmd", append([]string{"wifi"}, args...)...).Output()
+	return string(output), err
+}
+
+func supplicantUplink(ctx context.Context, command string) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "/vendor/bin/wpa_cli", "-p", "/dev/socket", "-i", "wpa_wlan0",
+		"raw", "IFNAME=wlan0", command).Output()
+	if err != nil || strings.TrimSpace(string(output)) != "OK" {
+		return fmt.Errorf("原厂 Wi-Fi 上联接口暂不可用")
+	}
+	return nil
+}
+
+func setFirmwareWifiAutoJoin(ctx context.Context, enabled bool) error {
+	// The M3A Android 11 shell has no auto-join command. Check the exact Binder
+	// interface JAR before using the transaction for IWifiManager.allowAutojoinGlobal.
+	const framework = "/apex/com.android.wifi/javalib/framework-wifi.jar"
+	const verified = "12dc9b1d85071d1c5084a9f2b8484b8e4dcd803c1113b9e6d9c09308557ed0b2"
+	data, err := os.ReadFile(framework)
+	if err != nil {
+		return err
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(data)) != verified {
+		return fmt.Errorf("此固件的 Wi-Fi 接口版本尚未核对")
+	}
+	value := "0"
+	if enabled {
+		value = "1"
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/system/bin/service", "call", "wifi", "19", "i32", value).Output()
+	if err != nil || !strings.HasPrefix(string(out), "Result: Parcel(00000000 ") {
+		return fmt.Errorf("系统未接受自动连接设置")
+	}
+	return nil
+}
+
+func wifiInfo(output string) map[string]any {
+	state := map[string]any{}
+	for line := range strings.SplitSeq(output, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "Wifi is enabled":
+			state["enabled"] = true
+		case line == "Wifi is disabled":
+			state["enabled"] = false
+		case strings.HasPrefix(line, "Wifi is connected to "):
+			ssid := strings.TrimPrefix(line, "Wifi is connected to ")
+			if len(ssid) >= 2 && ssid[0] == '"' && ssid[len(ssid)-1] == '"' {
+				ssid = ssid[1 : len(ssid)-1]
+			}
+			state["connected"] = true
+			if ssid != "<unknown ssid>" {
+				state["ssid"] = ssid
+			}
+		case line == "Wifi is not connected":
+			state["connected"] = false
+		case strings.HasPrefix(line, "WifiInfo: "):
+			for key, pattern := range map[string]*regexp.Regexp{"frequency": wifiFrequency, "rssi": wifiRSSI, "linkSpeed": wifiLinkSpeed} {
+				if match := pattern.FindStringSubmatch(line); match != nil {
+					if value, err := strconv.Atoi(match[1]); err == nil && (value > 0 || key == "rssi" && value >= -120 && value < 0) {
+						state[key] = value
+					}
+				}
+			}
+			if match := wifiAddress.FindStringSubmatch(line); match != nil {
+				if ip := net.ParseIP(match[1]); ip != nil && !ip.IsUnspecified() {
+					state["ip"] = ip.String()
+				}
+			}
+		}
+	}
+	if state["enabled"] == false {
+		state["connected"] = false
+	}
+	if state["connected"] != true {
+		for _, key := range []string{"ssid", "frequency", "rssi", "linkSpeed", "ip"} {
+			delete(state, key)
+		}
+	}
+	return state
+}
+
+// Status reports the station state, refreshing it when requested.
+func (w *Uplink) Status(ctx context.Context, refresh bool) map[string]any {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	interval := 5 * time.Second
+	if !w.enabled {
+		interval = 15 * time.Second
+	}
+	if !refresh && w.status != nil && time.Since(w.at) < interval {
+		return w.status
+	}
+	output, err := androidWifi(ctx, "status")
+	state := map[string]any{}
+	if err == nil {
+		state = wifiInfo(output)
+		if !w.station && !w.enabled && state["connected"] == true {
+			// The firmware can recreate the supplicant independently of this module.
+			if supplicantUplink(ctx, "DISCONNECT") == nil {
+				// The command acknowledges the request before Android updates the link.
+				if output, err = androidWifi(ctx, "status"); err == nil {
+					state = wifiInfo(output)
+				} else {
+					state = map[string]any{}
+				}
+				if state["connected"] != false {
+					state["error"] = "正在确认 Wi-Fi 上联是否已断开"
+				}
+			} else {
+				state["error"] = "检测到上联仍在使用，请重新关闭上联"
+			}
+		}
+	}
+	if w.station {
+		w.enabled, _ = state["enabled"].(bool)
+	} else {
+		state["enabled"] = w.enabled
+	}
+	w.at = time.Now()
+	w.status = state
+	return state
+}
+
+type availableWifi struct {
+	SSID      string `json:"ssid"`
+	Security  string `json:"security"`
+	Frequency int    `json:"frequency"`
+	RSSI      int    `json:"rssi"`
+}
+
+func wifiSecurity(flags string) string {
+	switch {
+	case strings.Contains(flags, "EAP"), strings.Contains(flags, "WEP"):
+		return "unsupported"
+	case strings.Contains(flags, "PSK"):
+		return "wpa2"
+	case strings.Contains(flags, "SAE"):
+		return "wpa3"
+	case strings.Contains(flags, "OWE"):
+		return "owe"
+	case strings.Count(flags, "WPA") == 0 && strings.Count(flags, "RSN") == 0 && strings.Contains(flags, "[ESS]"):
+		return "open"
+	default:
+		return "unsupported"
+	}
+}
+
+func wifiNetworks(output string) []availableWifi {
+	type identity struct{ ssid, security string }
+	best := map[identity]availableWifi{}
+	for line := range strings.SplitSeq(output, "\n") {
+		fields := wifiScanColumns.FindStringSubmatch(line)
+		if fields == nil || fields[4] == "" {
+			continue
+		}
+		frequency, freqErr := strconv.Atoi(fields[2])
+		rssi, rssiErr := strconv.Atoi(fields[3])
+		if freqErr != nil || rssiErr != nil || frequency < 2000 || rssi < -127 || rssi >= 0 {
+			continue
+		}
+		network := availableWifi{fields[4], wifiSecurity(fields[5]), frequency, rssi}
+		key := identity{network.SSID, network.Security}
+		if old, ok := best[key]; !ok || network.RSSI > old.RSSI {
+			best[key] = network
+		}
+	}
+	networks := make([]availableWifi, 0, len(best))
+	for _, network := range best {
+		networks = append(networks, network)
+	}
+	slices.SortFunc(networks, func(a, b availableWifi) int {
+		if a.RSSI != b.RSSI {
+			return b.RSSI - a.RSSI
+		}
+		if order := strings.Compare(a.SSID, b.SSID); order != 0 {
+			return order
+		}
+		return strings.Compare(a.Security, b.Security)
+	})
+	return networks
+}
+
+func wifiConnectArgs(input map[string]any) ([]string, error) {
+	ssid := jsonvalue.Text(input["ssid"])
+	if ssid == "" || len(ssid) > 32 || !utf8.ValidString(ssid) || strings.ContainsAny(ssid, `"\`) ||
+		strings.ContainsFunc(ssid, unicode.IsControl) {
+		return nil, fmt.Errorf("此 Wi-Fi 名称无法通过原厂连接接口提交")
+	}
+	security := jsonvalue.Text(input["security"])
+	args := []string{"connect-network", ssid, security}
+	switch security {
+	case "open", "owe":
+		return append(args, "-d"), nil
+	case "wpa2", "wpa3":
+		passphrase := jsonvalue.Text(input["passphrase"])
+		if len(passphrase) < 8 || len(passphrase) > 63 || strings.ContainsAny(passphrase, `"\`) ||
+			strings.ContainsFunc(passphrase, unicode.IsControl) {
+			return nil, fmt.Errorf("请输入 8–63 字节的 Wi-Fi 密码，当前固件接口不接受引号或反斜线")
+		}
+		return append(args, passphrase, "-d"), nil
+	default:
+		return nil, fmt.Errorf("当前固件仅支持开放、OWE、WPA2 个人和 WPA3 个人网络")
+	}
+}
+
+func setUplink(ctx context.Context, enabled bool) error {
+	// cn.kte.mifi re-enables Android Wi-Fi while the device runs as a hotspot.
+	// Control wlan0 association independently so ap0 stays online.
+	if !enabled {
+		if err := supplicantUplink(ctx, "DISCONNECT"); err != nil {
+			if output, statusErr := androidWifi(ctx, "status"); statusErr != nil || wifiInfo(output)["enabled"] != false {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := supplicantUplink(ctx, "RECONNECT"); err != nil {
+		if _, commandErr := androidWifi(ctx, "set-wifi-enabled", "enabled"); commandErr != nil {
+			return err
+		}
+		for attempt := 0; attempt < 8; attempt++ {
+			select {
+			case <-time.After(350 * time.Millisecond):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			if supplicantUplink(ctx, "RECONNECT") == nil {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func (w *Uplink) toggle(ctx context.Context, enabled bool) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.station {
+		value := "disabled"
+		if enabled {
+			value = "enabled"
+		}
+		if out, err := androidWifi(ctx, "set-wifi-enabled", value); err != nil || strings.Contains(out, "Exception") {
+			return fmt.Errorf("系统未接受 Wi-Fi 上联开关")
+		}
+		w.at = time.Time{}
+		for attempt := 0; attempt < 8; attempt++ {
+			if out, err := androidWifi(ctx, "status"); err == nil && wifiInfo(out)["enabled"] == enabled {
+				return nil
+			}
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return fmt.Errorf("Android 尚未确认 Wi-Fi 上联状态")
+	}
+	if err := setUplink(ctx, enabled); err != nil {
+		return err
+	}
+	if err := statefile.SaveJSON(w.path, enabled); err != nil {
+		_ = setUplink(ctx, w.enabled)
+		return fmt.Errorf("未能保存 Wi-Fi 上联开关")
+	}
+	w.enabled = enabled
+	w.at = time.Time{}
+	// Disconnecting the station alone leaves Android's full-band periodic
+	// scans running on the same radio as the hotspot.
+	if err := setFirmwareWifiAutoJoin(ctx, enabled); err != nil {
+		log.Printf("Wi-Fi 上联自动扫描设置未更新: %v", err)
+	}
+	return nil
+}
+
+// Initialize restores the saved uplink setting when the service starts.
+func (w *Uplink) Initialize() {
+	w.actions.Lock()
+	defer w.actions.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	var saved *bool
+	if err := statefile.ReadJSON(w.path, &saved); err != nil {
+		log.Printf("无法读取 Wi-Fi 上联设置: %v", err)
+	}
+	enabled := false
+	if saved != nil {
+		enabled = *saved
+	} else {
+		// Preserve an active Android uplink on the first module upgrade.
+		if output, err := androidWifi(ctx, "status"); err == nil {
+			enabled = wifiInfo(output)["connected"] == true
+		}
+	}
+	if err := w.toggle(ctx, enabled); err != nil {
+		log.Printf("无法恢复 Wi-Fi 上联设置: %v", err)
+	}
+}
+
+// Route handles a Wi-Fi uplink request from the management service.
+func (w *Uplink) Route(ctx context.Context, input map[string]any) (map[string]any, error) {
+	action := jsonvalue.Text(input["action"])
+	if action == "" || action == "status" {
+		return w.Status(ctx, input["refresh"] == true), nil
+	}
+	w.actions.Lock()
+	defer w.actions.Unlock()
+	if action == "toggle" {
+		enabled, ok := input["enabled"].(bool)
+		if !ok {
+			return nil, fmt.Errorf("请选择 Wi-Fi 上联开关状态")
+		}
+		if err := w.toggle(ctx, enabled); err != nil {
+			return nil, err
+		}
+		return w.Status(ctx, true), nil
+	}
+	if w.Status(ctx, true)["enabled"] != true {
+		return nil, fmt.Errorf("请先开启 Wi-Fi 上联")
+	}
+	switch action {
+	case "scan":
+		if out, err := androidWifi(ctx, "start-scan"); err != nil || strings.Contains(out, "Exception") {
+			return nil, fmt.Errorf("设备无法开始扫描 Wi-Fi")
+		}
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		out, err := androidWifi(ctx, "list-scan-results")
+		if err != nil {
+			return nil, fmt.Errorf("无法读取 Wi-Fi 扫描结果")
+		}
+		return map[string]any{"networks": wifiNetworks(out)}, nil
+	case "connect":
+		args, err := wifiConnectArgs(input)
+		if err != nil {
+			return nil, err
+		}
+		out, err := androidWifi(ctx, args...)
+		if err != nil || !strings.Contains(out, "Connection initiated") {
+			return nil, fmt.Errorf("系统未接受该 Wi-Fi 连接请求")
+		}
+		return map[string]any{"requested": true}, nil
+	default:
+		return nil, fmt.Errorf("未知的 Wi-Fi 上联操作")
+	}
+}

@@ -1,0 +1,378 @@
+package app
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"local/zte-u30air-tool/internal/jsonvalue"
+	"local/zte-u30air-tool/internal/statefile"
+)
+
+type chargePolicy struct {
+	Enabled bool `json:"enabled"`
+	Notify  bool `json:"notify"`
+	Resume  int  `json:"resume"`
+	Stop    int  `json:"stop"`
+}
+
+var defaultChargePolicy = chargePolicy{Notify: true, Resume: 60, Stop: 80}
+
+type chargeNotice struct {
+	title, body string
+}
+
+type chargeControl struct {
+	mu            sync.Mutex
+	procDir       string
+	marker        string
+	wake          chan struct{}
+	held          bool
+	state         string
+	fault         string
+	noticeError   string
+	pending       *chargeNotice
+	sampledState  string
+	chargeSince   time.Time
+	startObserved bool
+	zte           *zteChargeVote
+}
+
+func (c *chargeControl) observeCharge(state string, now time.Time) {
+	if state != "Charging" {
+		c.chargeSince = time.Time{}
+		c.startObserved = false
+	} else if c.chargeSince.IsZero() {
+		c.startObserved = c.sampledState == "Not charging" || c.sampledState == "Discharging" || c.sampledState == "Full"
+		c.chargeSince = now
+	}
+	c.sampledState = state
+}
+
+func (a *app) batteryLiveStatus() object {
+	const battery = "/sys/class/power_supply/battery/"
+	status := batteryStatus()
+	c := &a.charge
+	c.mu.Lock()
+	c.withDriverState(status)
+	active := status["state"] == "Charging"
+	c.observeCharge(jsonvalue.Text(status["state"]), time.Now())
+	if active {
+		status["chargingSeconds"] = int64(time.Since(c.chargeSince) / time.Second)
+		status["chargingStartObserved"] = c.startObserved
+	}
+	status["managedPause"] = c.managedPause(status)
+	c.mu.Unlock()
+	a.mu.Lock()
+	policy := a.config.Charging
+	a.mu.Unlock()
+	if policy.Enabled && policy.Stop < 100 {
+		status["chargingLimit"] = policy.Stop
+	} else if active {
+		if seconds, ok := sysNumber(battery+"time_to_full_now", 1).(float64); ok && seconds > 0 && seconds <= 24*60*60 {
+			status["secondsUntilFull"] = seconds
+		}
+	}
+	return status
+}
+
+func (c *chargeControl) command() (limit string, paused bool, ok bool) {
+	if c.zte != nil {
+		paused, ok = c.zte.paused()
+		return "", paused, ok
+	}
+	return parseChargeCommand(statefile.ReadText(filepath.Join(c.procDir, "current_cmd")))
+}
+
+func (c *chargeControl) withDriverState(status object) {
+	if c.zte != nil && c.held {
+		if paused, ok := c.zte.paused(); ok {
+			status["driverPaused"] = paused
+			if paused && externalPower(status) && status["state"] != "Full" {
+				status["state"] = "Not charging"
+			}
+		}
+	}
+}
+
+func parseChargeCommand(value string) (limit string, paused bool, ok bool) {
+	fields := strings.Fields(value)
+	if len(fields) != 2 || (fields[0] != "0" && fields[0] != "1") || (fields[1] != "0" && fields[1] != "1") {
+		return "", false, false
+	}
+	return fields[0], fields[1] == "1", true
+}
+
+func (c *chargeControl) hasPowerPath() bool {
+	if c.zte != nil {
+		return c.zte.powerPathReady()
+	}
+	return statefile.ReadText(filepath.Join(c.procDir, "en_power_path")) == "1"
+}
+
+func (c *chargeControl) setPaused(limit string, paused bool) error {
+	if c.zte != nil {
+		return c.zte.setPaused(paused)
+	}
+	f, err := os.OpenFile(filepath.Join(c.procDir, "current_cmd"), os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("无法写入充电驱动")
+	}
+	value := 0
+	if paused {
+		value = 1
+	}
+	_, err = fmt.Fprintf(f, "%s %d\n", limit, value)
+	closeErr := f.Close()
+	_, actual, valid := c.command()
+	if err != nil || closeErr != nil || !valid || actual != paused {
+		return fmt.Errorf("充电驱动未确认切换")
+	}
+	return nil
+}
+
+func (c *chargeControl) setHold(held bool) error {
+	if err := statefile.SaveJSON(c.marker, held); err != nil {
+		return fmt.Errorf("无法保存充电暂停状态")
+	}
+	c.held = held
+	return nil
+}
+
+func (c *chargeControl) release(keepHold bool) error {
+	if !c.held {
+		return nil
+	}
+	limit, paused, ok := c.command()
+	if !ok {
+		return fmt.Errorf("无法确认充电驱动状态")
+	}
+	if paused {
+		if err := c.setPaused(limit, false); err != nil {
+			return err
+		}
+	}
+	if keepHold {
+		return nil
+	}
+	return c.setHold(false)
+}
+
+func externalPower(status object) bool {
+	if connected, known := status["powerConnected"].(bool); known {
+		return connected
+	}
+	sources, _ := status["power"].([]string)
+	return len(sources) != 0
+}
+
+func (c *chargeControl) managedPause(status object) bool {
+	return c.held && externalPower(status) && status["driverPaused"] == true
+}
+
+func (c *chargeControl) enforce(policy chargePolicy, status object) error {
+	if connected, sampled := status["powerConnected"]; policy.Enabled && sampled && connected == nil {
+		return fmt.Errorf("外部电源状态暂不可读")
+	}
+	level, validLevel := status["percent"].(float64)
+	hold := policy.Enabled && externalPower(status) && validLevel && level >= 0 && level <= 100 &&
+		(level >= float64(policy.Stop) || (c.held && level > float64(policy.Resume)))
+	if !hold {
+		return c.release(false)
+	}
+	if !c.hasPowerPath() {
+		if err := c.release(false); err != nil {
+			return err
+		}
+		return fmt.Errorf("外部供电路径未就绪，已交由系统管理充电")
+	}
+	limit, paused, ok := c.command()
+	if !ok {
+		return fmt.Errorf("当前固件未提供兼容的充电开关")
+	}
+	if paused {
+		if !c.held {
+			return fmt.Errorf("充电已被系统或其他服务暂停")
+		}
+		return nil
+	}
+	if !c.held {
+		if err := c.setHold(true); err != nil {
+			return err
+		}
+	}
+	return c.setPaused(limit, true)
+}
+
+func (c *chargeControl) chargeState(status object) string {
+	level, valid := status["percent"].(float64)
+	if !valid || level < 0 || level > 100 {
+		return ""
+	}
+	if status["powerConnected"] == false {
+		return "电池供电"
+	}
+	if c.managedPause(status) {
+		return "已暂停充电 · 外部电源已接入"
+	}
+	switch status["state"] {
+	case "Charging":
+		if externalPower(status) {
+			return "正在充电"
+		}
+	case "Full":
+		return "已充满"
+	case "Not charging":
+		if externalPower(status) {
+			return "已接入外部电源 · 未充电"
+		}
+		return "未充电"
+	case "Discharging":
+		if externalPower(status) {
+			return "已接入外部电源 · 电池放电"
+		}
+		return "正在放电"
+	}
+	return ""
+}
+
+func (a *app) saveChargePolicy(input object) error {
+	enabled, valid := input["enabled"].(bool)
+	notify, validNotify := input["notify"].(bool)
+	resume, stop := stockInt(input, "resume"), stockInt(input, "stop")
+	if !valid || !validNotify || resume < 1 || resume >= stop || stop > 100 {
+		return fmt.Errorf("请填写 1–100 的整数，恢复电量须小于停止电量")
+	}
+	c := &a.charge
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, _, supported := c.command(); enabled && !supported {
+		return fmt.Errorf("当前固件未提供兼容的充电开关")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	next := a.config
+	next.Charging = chargePolicy{Enabled: enabled, Notify: notify, Resume: resume, Stop: stop}
+	if err := statefile.SaveJSON(a.configPath(), next); err != nil {
+		return fmt.Errorf("无法保存充电管理设置")
+	}
+	a.config = next
+	if !enabled || !notify {
+		c.pending = nil
+		c.noticeError = ""
+	}
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (a *app) chargingStatus(status object) object {
+	c := &a.charge
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	a.mu.Lock()
+	policy, barkReady := a.config.Charging, a.config.Key != ""
+	a.mu.Unlock()
+	_, _, supported := c.command()
+	c.withDriverState(status)
+	return object{"policy": policy, "supported": supported, "paused": c.managedPause(status),
+		"state": c.chargeState(status), "barkReady": barkReady, "error": c.fault, "noticeError": c.noticeError}
+}
+
+func (a *app) chargeWorker(stop <-chan struct{}, done chan<- struct{}) {
+	c := &a.charge
+	defer close(done)
+	for {
+		c.mu.Lock()
+		a.mu.Lock()
+		policy := a.config.Charging
+		a.mu.Unlock()
+		active := policy.Enabled || c.held
+		interval := 15 * time.Second
+		if active {
+			interval = 10 * time.Second
+			status := batteryStatus()
+			c.withDriverState(status)
+			before := c.chargeState(status)
+			err := c.enforce(policy, status)
+			c.fault = ""
+			if err != nil {
+				c.fault = err.Error()
+			}
+			// The battery driver may take another sample to reflect the change.
+			status = batteryStatus()
+			c.withDriverState(status)
+			c.observeCharge(jsonvalue.Text(status["state"]), time.Now())
+			state := c.chargeState(status)
+			previous := c.state
+			if previous == "" {
+				previous = before
+			}
+			if state != "" {
+				c.state = state
+			}
+			if policy.Enabled && policy.Notify && previous != "" && state != "" && previous != state {
+				level := status["percent"].(float64)
+				c.pending = &chargeNotice{
+					title: state,
+					body:  batteryDetails(status, fmt.Sprintf("当前电量：%.0f%%", level)),
+				}
+				a.wakeBattery()
+			}
+		} else {
+			c.observeCharge(jsonvalue.Text(batteryStatus()["state"]), time.Now())
+		}
+		if !policy.Enabled {
+			c.state = ""
+			if !c.held {
+				c.fault = ""
+			}
+		}
+		c.mu.Unlock()
+
+		timer := time.NewTimer(interval)
+		select {
+		case <-c.wake:
+		case <-timer.C:
+		case <-stop:
+			timer.Stop()
+			c.mu.Lock()
+			if err := c.release(true); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+			}
+			c.mu.Unlock()
+			return
+		}
+		timer.Stop()
+	}
+}
+
+func (a *app) sendChargeNotice(config settings) error {
+	if !config.Charging.Enabled || !config.Charging.Notify || config.Key == "" {
+		return nil
+	}
+	c := &a.charge
+	c.mu.Lock()
+	pending := c.pending
+	c.mu.Unlock()
+	if pending == nil {
+		return nil
+	}
+	err := sendBarkGroup(a.client, config, config.Device+" · "+pending.title, pending.body, "ZTE-U30Air-Tool 充电")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending == pending {
+		if err != nil {
+			c.noticeError = "充电状态通知发送失败，将自动重试"
+			return err
+		}
+		c.pending = nil
+		c.noticeError = ""
+	}
+	return nil
+}

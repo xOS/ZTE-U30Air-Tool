@@ -1,0 +1,214 @@
+package app
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"local/zte-u30air-tool/internal/dbwatch"
+	"local/zte-u30air-tool/internal/httpclient"
+	"local/zte-u30air-tool/internal/moduleinfo"
+	"local/zte-u30air-tool/internal/nettuning"
+	"local/zte-u30air-tool/internal/powerkey"
+	"local/zte-u30air-tool/internal/services"
+	"local/zte-u30air-tool/internal/sms"
+	"local/zte-u30air-tool/internal/sshserver"
+	"local/zte-u30air-tool/internal/statefile"
+	"local/zte-u30air-tool/internal/wifi"
+)
+
+// Run serves the management application using the command's flags.
+func Run() {
+	dir := flag.String("state", moduleinfo.StateDir, "private state directory")
+	migrate := flag.Bool("migrate-state", false, "move the legacy state to the default directory and exit")
+	path := flag.String("db", defaultSMSDB, "SMS database")
+	tool := flag.String("sqlite", "", "optional external sqlite3 executable")
+	port := flag.Int("port", 8899, "local settings port")
+	check := flag.Bool("check", false, "check the database without reading any message fields")
+	web := flag.String("web", "", "original WebUI assets")
+	stock := flag.String("stock", "http://127.0.0.1:8080", "ZTE factory API")
+	device := flag.String("device", "u30air", "target device profile")
+	bind := flag.String("bind", "127.0.0.1", "listen address")
+	leases := flag.String("client-hosts", moduleinfo.ClientHosts, "DNSmasq static leases")
+	prepareDHCP := flag.Bool("prepare-dhcp-range", false, "prepare the hotspot DHCP range and exit")
+	flag.Parse()
+	if *device != "u30air" {
+		log.Fatal("此项目只支持 U30 Air")
+	}
+	if *prepareDHCP {
+		if err := prepareZTEDHCP(context.Background(), systemCommand, hotspotDHCPConfig); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(24 << 20)
+	}
+	db := sms.DB{Tool: *tool, Path: *path}
+	if *check {
+		if _, err := db.Latest(); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("U30 Air SMS database: read-only access OK")
+		return
+	}
+	if *migrate {
+		log.Print("U30 Air 使用独立的设置目录")
+		return
+	}
+	if err := os.MkdirAll(*dir, 0700); err != nil {
+		log.Fatal("无法创建私有配置目录")
+	}
+	a := &app{dir: *dir, db: db, client: httpclient.New(), config: settings{Server: defaultServer, Device: "U30 Air", Prefix: "新短信", Interval: 15, Battery: defaultBatteryPolicy, Charging: defaultChargePolicy},
+		status: "已停止转发", wake: make(chan struct{}, 1), batteryWake: make(chan struct{}, 1)}
+	a.calls.wake = make(chan struct{}, 1)
+	a.charge = chargeControl{procDir: "/proc/mtk_battery_cmd", marker: filepath.Join(*dir, "charge-hold.json"), wake: make(chan struct{}, 1)}
+	fingerprint, _ := systemCommand(context.Background(), getpropPath, "ro.build.fingerprint")
+	zteB14 := strings.TrimSpace(string(fingerprint)) == zteVoLTEFirmware
+	if zteB14 {
+		var closeDriver func()
+		a.charge.zte, closeDriver = newZTEChargeVote(*dir)
+		defer closeDriver()
+	}
+	if statefile.ReadJSON(a.configPath(), &a.config) != nil || statefile.ReadJSON(a.deliveryPath(), &a.delivery) != nil {
+		log.Fatal("配置或转发进度文件无法读取")
+	}
+	if err := statefile.ReadJSON(a.batteryPath(), &a.batteryCheckpoint); err != nil {
+		log.Print("无法载入电量通知记录")
+	}
+	if err := statefile.ReadJSON(a.charge.marker, &a.charge.held); err != nil {
+		log.Print("无法载入充电暂停状态")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if *web == "" {
+		*web = filepath.Join(filepath.Dir(filepath.Dir(executable)), "web")
+	}
+	stockClient := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	stockURL := strings.TrimRight(*stock, "/")
+	ui := &webUI{app: a, assets: *web, stock: stockAPI{base: *stock, client: stockClient, zte: &zteAPI{base: stockURL, client: stockClient,
+		useUFI: zteB14 && stockURL == "http://127.0.0.1:8080", dailyQuotaPath: filepath.Join(*dir, "daily-quota.json"),
+		aclLabelsPath: filepath.Join(*dir, "wifi-acl-labels.json")}}}
+	ui.sessions.path = filepath.Join(*dir, "web-sessions.json")
+	ui.sessions.seal = true
+	for _, line := range strings.Split(statefile.ReadText(filepath.Join(filepath.Dir(*web), "module.prop")), "\n") {
+		if release, ok := strings.CutPrefix(line, "version="); ok {
+			ui.release = strings.TrimSpace(release)
+			break
+		}
+	}
+	ui.tailscale = services.NewTailscale(filepath.Join(*dir, "tailscale"), filepath.Dir(executable))
+	ui.clients.path = *leases
+	ui.hosts.path = hostMapFile
+	ui.dns.path = filepath.Join(*dir, "hotspot-dns.json")
+	ui.firewall.path = filepath.Join(*dir, "firewall.json")
+	ui.firewall.dnsPath = firewallDNSFile
+	ui.firewall.wake = make(chan struct{}, 1)
+	ui.batteryLED.initialize(*dir)
+	ui.networkLED.zte = ui.stock.zte
+	ui.networkLED.zteWiFi, ui.networkLED.zteCellular = zteNetworkLEDGroups(zteB14)
+	ui.networkLED.initialize(*dir)
+	ui.initializeIndicatorScheme(*dir)
+	ui.wifiUplink = wifi.New(filepath.Join(*dir, "wifi-uplink.json"))
+	if zteB14 {
+		ui.stationMode = true
+		ui.wifiUplink = wifi.NewAndroidStation()
+	}
+	ui.volte.path = filepath.Join(*dir, "volte.json")
+	ui.networkTuning = nettuning.New(filepath.Join(*dir, "network-tuning.json"), statefile.ReadText, writeKernelSetting)
+	ui.ssh = sshserver.New(*dir, "/system/bin/sh")
+	ui.openList = services.NewOpenList(filepath.Join(*dir, "openlist"), filepath.Dir(executable))
+	server := &http.Server{
+		Addr: net.JoinHostPort(*bind, fmt.Sprint(*port)), Handler: ui,
+		ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 8 * time.Second,
+		WriteTimeout: 25 * time.Second, IdleTimeout: 20 * time.Second, MaxHeaderBytes: 8192,
+	}
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		log.Fatal("无法监听本机配置端口")
+	}
+	if err := os.WriteFile(filepath.Join(*dir, "service.pid"), []byte(fmt.Sprintln(os.Getpid())), 0600); err != nil {
+		log.Fatal("无法记录服务进程")
+	}
+	ui.networkTuning.Restore()
+	ui.ssh.Initialize()
+	smsCtx, cancelSMS := context.WithCancel(context.Background())
+	defer cancelSMS()
+	if zteB14 {
+		// The vendor's late boot services can restore their own TCP defaults.
+		go func() {
+			timer := time.NewTimer(12 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-smsCtx.Done():
+			case <-timer.C:
+				ui.networkTuning.Restore()
+			}
+		}()
+	}
+	go a.worker(smsCtx, dbwatch.Watch(smsCtx, a.db.Path))
+	if runtime.GOOS == "android" {
+		calls := deviceCallLog{path: defaultCallDB, sqlite: *tool, run: ui.runner(), zte: true, voice: ui.zteVoiceCall}
+		go a.callWorker(smsCtx, calls, dbwatch.Watch(smsCtx, calls.path), watchCallSignals)
+	}
+	go a.batteryWorker()
+	go ui.tailscale.Restore()
+	go ui.openList.Restore()
+	volteCtx, cancelVoLTE := context.WithCancel(context.Background())
+	defer cancelVoLTE()
+	go ui.volte.restore(volteCtx, ui.runner())
+	dnsCtx, cancelDNS := context.WithCancel(context.Background())
+	defer cancelDNS()
+	go ui.dns.restore(dnsCtx, ui.runner())
+	go ui.firewall.restore(dnsCtx, ui.runner())
+	serial, _ := systemCommand(dnsCtx, getpropPath, "ro.serialno")
+	go ui.firewall.serveUPnP(dnsCtx, ui.runner(), strings.TrimSpace(string(serial)))
+	indicatorCtx, cancelIndicator := context.WithCancel(context.Background())
+	defer cancelIndicator()
+	var indicatorWorkers sync.WaitGroup
+	indicatorWorkers.Go(func() { ui.batteryLED.run(indicatorCtx) })
+	indicatorWorkers.Go(func() { ui.networkLED.run(indicatorCtx, ui.runner()) })
+	stop, chargeDone := make(chan struct{}), make(chan struct{})
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(interrupt)
+	keyCtx, cancelKey := context.WithCancel(context.Background())
+	defer cancelKey()
+	var keyWorker sync.WaitGroup
+	keyWorker.Go(func() {
+		if err := powerkey.Run(keyCtx); err != nil {
+			log.Printf("无法接管电源键，继续使用原厂按键：%v", err)
+		}
+	})
+	go a.chargeWorker(stop, chargeDone)
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	select {
+	case <-interrupt:
+		_ = server.Close()
+	case err := <-served:
+		log.Print(err)
+	}
+	cancelSMS()
+	cancelIndicator()
+	cancelKey()
+	keyWorker.Wait()
+	ui.ssh.Shutdown()
+	close(stop)
+	<-chargeDone
+	indicatorWorkers.Wait()
+}

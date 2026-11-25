@@ -1,0 +1,45 @@
+package app
+
+import "testing"
+
+func TestBatteryIndicatorThresholds(t *testing.T) {
+	policy := defaultBatteryIndicator
+	for _, tt := range []struct {
+		temperature any
+		previous    string
+		want        string
+	}{
+		{nil, "red", ""},
+		{255.0, "red", ""},
+		{44.9, "", ""},
+		{45.0, "", "orange"},
+		{49.9, "orange", "orange"},
+		{50.0, "orange", "red"},
+		{48.1, "red", "red"},
+		{48.0, "red", "orange"},
+		{43.1, "orange", "orange"},
+		{43.0, "orange", ""},
+		{42.0, "red", ""},
+	} {
+		if got := indicatorLevel(policy, tt.temperature, tt.previous); got != tt.want {
+			t.Errorf("temperature=%v previous=%q got=%q want=%q", tt.temperature, tt.previous, got, tt.want)
+		}
+	}
+	policy.Enabled = false
+	if got := indicatorLevel(policy, 55.0, "red"); got != "" {
+		t.Errorf("disabled indicator retained %q", got)
+	}
+}
+
+func TestBatteryIndicatorPolicyValidation(t *testing.T) {
+	if !validIndicatorPolicy(defaultBatteryIndicator) {
+		t.Fatal("default policy is invalid")
+	}
+	for _, policy := range []batteryIndicatorPolicy{
+		{Enabled: true, High: 29, Critical: 50}, {Enabled: true, High: 50, Critical: 50}, {Enabled: true, High: 45, Critical: 46}, {Enabled: true, High: 64, Critical: 65}, {Enabled: true, High: 45, Critical: 66},
+	} {
+		if validIndicatorPolicy(policy) {
+			t.Errorf("accepted invalid thresholds %+v", policy)
+		}
+	}
+}
