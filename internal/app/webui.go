@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,6 +33,9 @@ var advancedJSON []byte
 
 //go:embed assets/web/labels.js
 var labelsJS []byte
+
+//go:embed assets/web/refresh-dom.js
+var refreshDOMJS []byte
 
 //go:embed assets/web/monitor.js
 var monitorJS []byte
@@ -74,10 +78,12 @@ type webUI struct {
 	ledScheme       indicatorScheme
 	monitor         deviceMonitor
 	live            liveMonitor
+	networkRates    networkRateMonitor
 	registry        radioRegistry
 	mobileRadioData mobileRadioCache
 	apnCache        apnCache
 	traffic         trafficMonitor
+	trafficGuard    quotaGuard
 	wifiUplink      wifi.Uplink
 	stationMode     bool
 	volte           volteControl
@@ -263,6 +269,10 @@ func (u *webUI) static(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(zteFirmwareBlockJS)
 		}
 		_, _ = w.Write(labelsJS)
+	case "/zte-refresh-dom.js":
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(refreshDOMJS)
 	case "/m3a-monitor.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -280,6 +290,8 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 	switch r.URL.Path {
 	case "/v1/live":
 		data = u.liveStatus(r.Context(), password)
+	case "/v1/live/rates":
+		data = u.networkRates.sample(r.Context(), u.runner())
 	case "/v1/wifi/uplink":
 		if u.stationMode {
 			data, err = u.zteStation(r.Context(), input)
@@ -325,7 +337,12 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 	case "/v1/indicators/scheme":
 		data, err = u.indicatorScheme(input)
 	case "/v1/telemetry":
-		data = u.telemetry(r.Context(), password)
+		if u.stock.zte != nil && input["connection"] == true {
+			wifi, _ := zteLiveHotspot(r.Context())
+			data = object{"wifi": wifi, "interfaces": interfaceStatus(true)}
+		} else {
+			data = u.telemetry(r.Context(), password)
+		}
 	case "/v1/traffic":
 		data = u.trafficPage(r.Context(), password)
 	case "/v1/runtime":
@@ -374,7 +391,7 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		if _, ok := input["enabled"]; ok {
 			err = u.app.saveBatteryPolicy(input)
 		}
-		data = u.app.batteryAlertStatus()
+		data = u.app.batteryAlertStatus(u.batteryLED.policySnapshot())
 	case "/v1/devices/alerts":
 		data, err = u.app.clientAlertSettings(input)
 	case "/v1/calls/alerts":
@@ -434,6 +451,9 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		data = u.app.chargingStatus(batteryStatus())
 	case "/v1/battery/indicator":
 		data, err = u.batteryLED.route(input)
+		if err == nil && input["enabled"] != nil {
+			u.app.wakeBattery()
+		}
 	case "/v1/settings":
 		if _, changed := input["enabled"]; changed {
 			err = u.app.applySettings(input)
@@ -627,6 +647,9 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 	}
 	if data == nil {
 		data = object{}
+	} else {
+		// Some routes return a cached snapshot shared by concurrent requests.
+		data = maps.Clone(data)
 	}
 	if _, has := data["code"]; !has {
 		data["code"] = 200
@@ -880,10 +903,11 @@ func dashboard(raw, battery object) object {
 	view["data"] = base
 	view["network"] = base
 	view["status"] = base
-	wifi := object{"name": stockText(base, "wifi_name", "ssid"), "ssid": stockText(base, "wifi_name", "ssid"), "band": stockInt(base, "wifi_hz")}
+	wifi := object{"name": stockText(base, "wifi_name", "ssid"), "ssid": stockText(base, "wifi_name", "ssid")}
 	for key, val := range base {
 		wifi[key] = val
 	}
+	wifi["band"] = stockInt(base, "wifi_hz")
 	view["wifi"] = wifi
 	view["battery"] = object{"percent": percent, "charging": charging, "state": state, "power": battery["power"],
 		"powerConnected": battery["powerConnected"], "present": battery["present"]}

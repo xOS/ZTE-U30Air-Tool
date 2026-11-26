@@ -89,6 +89,25 @@ func TestTrafficDoesNotUseLegacyOrSentinelCountersForCalendarUsage(t *testing.T)
 	}
 }
 
+func TestConnectionDetailsUsesTheActiveHotspotBand(t *testing.T) {
+	for _, tt := range []struct {
+		wifi object
+		want int
+	}{
+		{object{"freq": 5745, "state": "ENABLED"}, 2},
+		{object{"freq": 2412, "state": "ENABLED"}, 1},
+		{object{"freq": 5745, "state": "DISABLED"}, 0},
+		{object{"state": "ENABLED"}, 0},
+	} {
+		raw := object{"band": "78", "wifi_hz": 3 - tt.want}
+		updateZTEDashboardBand(raw, tt.wifi)
+		view := dashboard(raw, object{})
+		if stockInt(view, "wifi_hz") != tt.want || nested(view, "wifi.band") != tt.want || view["band"] != "78" {
+			t.Fatalf("inconsistent Wi-Fi and cellular bands for %v: %v", tt.wifi, view)
+		}
+	}
+}
+
 func TestDashboardBatteryDistinguishesChargingAndPower(t *testing.T) {
 	for _, test := range []struct {
 		state    string

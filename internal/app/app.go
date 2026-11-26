@@ -34,6 +34,7 @@ type app struct {
 	batteryMu         sync.Mutex
 	batteryCheckpoint batteryCheckpoint
 	batteryError      string
+	temperatureError  string
 	charge            chargeControl
 	calls             callAlertControl
 }

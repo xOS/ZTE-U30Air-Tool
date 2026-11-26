@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -27,7 +28,6 @@ func (u *webUI) mobileRadio(ctx context.Context, password string) object {
 	now := time.Now()
 	cache := &u.mobileRadioData
 	cache.mu.Lock()
-	defer cache.mu.Unlock()
 	if !cache.factoryBusy && !now.Before(cache.factoryNext) {
 		cache.factoryBusy = true
 		go u.refreshMobileRadio(context.WithoutCancel(ctx), password)
@@ -36,25 +36,76 @@ func (u *webUI) mobileRadio(ctx context.Context, password string) object {
 	if now.Sub(cache.factoryAt) < 20*time.Second && stockText(cache.factory, "simselect") == slot {
 		raw = cache.factory
 	}
+	factoryBusy := cache.factoryBusy
+	cache.mu.Unlock()
 	radio := radioView(registry, raw, true)
 	rat := stockText(asObject(radio["serving"]), "rat")
-	if rat == "NR" || rat == "LTE" {
-		key := rat + "/" + slot
-		if cache.qosKey != key {
-			cache.qosKey, cache.qos, cache.qosNext = key, nil, time.Time{}
-		}
-		if !cache.qosBusy && !now.Before(cache.qosNext) {
-			cache.qosBusy = true
-			cache.qosNext = now.Add(45 * time.Second)
-			go u.refreshMobileQoS(context.WithoutCancel(ctx), key, rat, slot)
-		}
-		if len(cache.qos) > 0 {
-			radio["qosContexts"] = cache.qos
-		}
-	} else {
-		cache.qosKey, cache.qos = "", nil
+	qos, qosBusy := u.cachedMobileQoS(ctx, rat, slot)
+	if len(qos) > 0 {
+		radio["qosContexts"] = qos
 	}
-	return object{"radio": radio, "refreshing": cache.factoryBusy || cache.qosBusy}
+	return object{"radio": radio, "refreshing": factoryBusy || qosBusy}
+}
+
+func (u *webUI) cachedMobileQoS(ctx context.Context, rat, slot string) ([]object, bool) {
+	cache := &u.mobileRadioData
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if rat != "NR" && rat != "LTE" {
+		cache.qosKey, cache.qos = "", nil
+		return nil, false
+	}
+	key := rat + "/" + slot
+	if cache.qosKey != key {
+		cache.qosKey, cache.qos, cache.qosNext = key, nil, time.Time{}
+	}
+	if now := time.Now(); !cache.qosBusy && !now.Before(cache.qosNext) {
+		cache.qosBusy = true
+		cache.qosNext = now.Add(45 * time.Second)
+		go u.refreshMobileQoS(context.WithoutCancel(ctx), key, rat, slot)
+	}
+	return cache.qos, cache.qosBusy
+}
+
+func internetQoS(raw object, qos []object, rat string) object {
+	kind := "QCI"
+	if rat == "NR" {
+		kind = "5QI"
+	}
+	apn := strings.TrimSpace(stockText(raw, "c_apn"))
+	if apn != "" {
+		for _, bearer := range qos {
+			if bearer["kind"] == kind && strings.EqualFold(apn, stockText(bearer, "apn")) {
+				return bearer
+			}
+		}
+	}
+	if value, err := strconv.Atoi(stockText(raw, strings.ToLower(kind))); err == nil && value > 0 && value <= 255 {
+		return object{"kind": kind, "value": value}
+	}
+	return nil
+}
+
+func (u *webUI) liveInternetQoS(ctx context.Context, raw, cellular, registry object) object {
+	rat := stockText(asObject(registry["serving"]), "rat")
+	switch stockText(cellular, "network") {
+	case "5G SA":
+		rat = "NR"
+	case "5G", "5G NSA":
+		if rat != "LTE" {
+			rat = "NR"
+		}
+	case "4G":
+		rat = "LTE"
+	default:
+		return nil
+	}
+	slot := stockText(raw, "simselect")
+	if slot != "0" && slot != "1" {
+		slot = strconv.Itoa(int(u.stock.zte.slot.Load()))
+	}
+	qos, _ := u.cachedMobileQoS(ctx, rat, slot)
+	return internetQoS(raw, qos, rat)
 }
 
 func (u *webUI) refreshMobileRadio(ctx context.Context, password string) {

@@ -192,6 +192,9 @@ func (u *webUI) liveNetworkStatus(ctx context.Context, password string, raw obje
 			if bandwidth := reportedCellBandwidth(raw, registry); bandwidth != "" {
 				radio["bandwidth"] = bandwidth
 			}
+			if u.stock.zte != nil {
+				radio["internetQoS"] = u.liveInternetQoS(ctx, raw, cellular, registry)
+			}
 		}
 	}
 	var uplink object

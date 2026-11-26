@@ -23,6 +23,7 @@ type trafficMonitor struct {
 type trafficSnapshot struct {
 	nextDay   time.Time
 	startedAt int64
+	resetAt   int64
 	daily     float64
 	monthly   float64
 	total     float64
@@ -61,6 +62,9 @@ func (m *trafficMonitor) usage(ctx context.Context, run commandFunc, raw object)
 	asObject(out["monthly"])["usedMB"] = snapshot.monthly
 	out["source"] = "android"
 	out["timeZone"] = snapshot.nextDay.Location().String()
+	if snapshot.resetAt != 0 {
+		out["resetAt"] = snapshot.resetAt
+	}
 	if snapshot.startedAt != 0 {
 		out["startedAt"] = snapshot.startedAt
 		out["totalMB"] = snapshot.total
@@ -175,11 +179,12 @@ func parseTrafficSnapshot(dump []byte, now time.Time, startedAt int64) trafficSn
 	if !found || scanner.Err() != nil {
 		return trafficSnapshot{}
 	}
+	resetAt := startedAt
 	if startedAt == 0 {
 		startedAt = oldest
 	}
 	const bytesPerMiB = 1 << 20
-	return trafficSnapshot{nextDay: day.AddDate(0, 0, 1), startedAt: startedAt,
+	return trafficSnapshot{nextDay: day.AddDate(0, 0, 1), startedAt: startedAt, resetAt: resetAt,
 		daily: daily / bytesPerMiB, monthly: monthly / bytesPerMiB, total: total / bytesPerMiB}
 }
 

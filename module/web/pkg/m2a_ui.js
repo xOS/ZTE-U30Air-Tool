@@ -1,3 +1,4 @@
+import { updateNativeHTML } from '/zte-refresh-dom.js';
 let wasm;
 
 const heap = new Array(128).fill(undefined);
@@ -918,7 +919,7 @@ function __wbg_get_imports() {
         getObject(arg0).id = getStringFromWasm0(arg1, arg2);
     };
     imports.wbg.__wbg_setinnerHTML_31bde41f835786f7 = function(arg0, arg1, arg2) {
-        getObject(arg0).innerHTML = getStringFromWasm0(arg1, arg2);
+        updateNativeHTML(getObject(arg0), getStringFromWasm0(arg1, arg2));
     };
     imports.wbg.__wbg_setmethod_3c5280fe5d890842 = function(arg0, arg1, arg2) {
         getObject(arg0).method = getStringFromWasm0(arg1, arg2);

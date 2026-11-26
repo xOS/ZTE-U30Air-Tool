@@ -119,6 +119,70 @@ func TestMediaTekQoSResponse(t *testing.T) {
 	}
 }
 
+func TestInternetQoSUsesActiveAPN(t *testing.T) {
+	qos := parseATQoS("+C5GQOSRDP:11,5,0,0,0,0,314000,104000,0\r\n" +
+		"+C5GQOSRDP:1,9,0,0,0,0,4000000,4000000,0\r\nOK")
+	if len(qos) != 2 {
+		t.Fatalf("unexpected modem response: %v", qos)
+	}
+	qos[0]["apn"], qos[1]["apn"] = "ims", "ctiot"
+	got := internetQoS(object{"c_apn": "CTIOT", "5qi": "5"}, qos, "NR")
+	if got["value"] != 9 || got["ambrDownKbps"] != uint64(4_000_000) || got["ambrUpKbps"] != uint64(4_000_000) {
+		t.Fatalf("incorrect Internet QoS: %v", got)
+	}
+	if otherAPN := internetQoS(object{"c_apn": "new-internet"}, qos, "NR"); otherAPN != nil {
+		t.Fatalf("old QoS was reported for a different APN: %v", otherAPN)
+	}
+	got = internetQoS(object{"c_apn": "ctiot", "qci": "8"}, qos, "LTE")
+	if got["kind"] != "QCI" || got["value"] != 8 || got["ambrDownKbps"] != nil {
+		t.Fatalf("invalid fallback from NR to LTE: %v", got)
+	}
+}
+
+func TestQoSBitRatesPreserveDirectionAndIgnoreUnknownValues(t *testing.T) {
+	qos := parseATQoS("+CGEQOSRDP:3,8,0,0,0,0,140000,21000\n" +
+		"+CGEQOSRDP:4,7,100,200,300,400,0,4294967295\n" +
+		"+C5GQOSRDP:5,255\nOK")
+	if len(qos) != 3 || qos[0]["kind"] != "QCI" ||
+		qos[0]["ambrDownKbps"] != uint64(140000) || qos[0]["ambrUpKbps"] != uint64(21000) {
+		t.Fatalf("incorrect AMBR conversion: %v", qos)
+	}
+	for _, bearer := range qos[1:] {
+		if bearer["ambrDownKbps"] != nil || bearer["ambrUpKbps"] != nil {
+			t.Fatalf("guessed an AMBR value: %v", bearer)
+		}
+	}
+}
+
+func TestBatteryTemperatureNoticesEscalateAndRearm(t *testing.T) {
+	var titles []string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var message object
+		if err := json.NewDecoder(r.Body).Decode(&message); err != nil {
+			t.Error(err)
+		}
+		titles = append(titles, stockText(message, "title"))
+		writeJSON(w, http.StatusOK, object{"code": 200})
+	}))
+	defer server.Close()
+	a := &app{client: server.Client()}
+	config := settings{Device: "U30 Air", Key: "fixture", Server: server.URL}
+	policy := defaultBatteryIndicator
+	policy.Enabled = false // Turning off the LED does not disable Bark.
+	var current batteryCheckpoint
+	for _, temp := range []float64{44, 45, 47, 50, 49, 48, 44, 43, 45} {
+		next, err := a.temperatureCycle(object{"celsius": temp}, config, policy, current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current = next
+	}
+	if len(titles) != 3 || !strings.Contains(titles[0], "高温") || !strings.Contains(titles[1], "临界") ||
+		!strings.Contains(titles[2], "高温") || current.TemperatureLastSent == 0 {
+		t.Fatalf("unexpected heat alerts: %v", titles)
+	}
+}
+
 func TestClientHostsFile(t *testing.T) {
 	c := clientSettings{path: filepath.Join(t.TempDir(), "dhcp-hosts")}
 	state := map[string]clientPreference{"02:01:02:03:04:05": {Name: "客厅设备", FixedIP: "192.168.43.50"}}

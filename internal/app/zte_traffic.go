@@ -29,7 +29,7 @@ func (u *webUI) trafficPage(ctx context.Context, password string) object {
 		}
 		z.addDailyQuota(view)
 	}
-	return object{"traffic": u.traffic.usage(ctx, u.runner(), view)}
+	return object{"traffic": u.traffic.usage(ctx, u.runner(), view), "quotaAlerts": u.trafficGuard.view()}
 }
 
 type zteDailyQuota struct {

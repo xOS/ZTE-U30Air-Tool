@@ -12,20 +12,38 @@ import (
 	"time"
 )
 
-var qosRow = regexp.MustCompile(`(?m)^\+(C5GE?QOSRDP|CGEQOSRDP):\s*([0-9]+)\s*,\s*([0-9]+)(?:,|\s*$)`)
+var qosRow = regexp.MustCompile(`(?m)^\+(C5GE?QOSRDP|CG5QOSRDP|CGEQOSRDP):[ \t]*([^\r\n]+)`)
+var qosContextAPN = regexp.MustCompile(`(?m)^\+CGDCONT:[ \t]*([0-9]+)[ \t]*,[^,\r\n]+,[ \t]*"?([A-Za-z0-9._-]+)"?[ \t]*(?:,|\r?$)`)
 
 func parseATQoS(answer string) []object {
 	rows := []object{}
 	for _, match := range qosRow.FindAllStringSubmatch(answer, 16) {
-		n, err := strconv.Atoi(match[3])
-		if err != nil || n < 1 || n > 255 {
+		fields := strings.Split(match[2], ",")
+		if len(fields) < 2 {
+			continue
+		}
+		cid := strings.TrimSpace(fields[0])
+		_, cidErr := strconv.ParseUint(cid, 10, 16)
+		n, err := strconv.Atoi(strings.TrimSpace(fields[1]))
+		if cidErr != nil || err != nil || n < 1 || n > 255 {
 			continue
 		}
 		kind := "5QI"
 		if match[1] == "CGEQOSRDP" {
 			kind = "QCI"
 		}
-		rows = append(rows, object{"context": match[2], "kind": kind, "value": n})
+		row := object{"context": cid, "kind": kind, "value": n}
+		// TS 27.007 lists the aggregate maximum bit rates in kbit/s
+		// after the guaranteed and maximum rates for the individual flow.
+		if len(fields) >= 8 {
+			for i, key := range []string{"ambrDownKbps", "ambrUpKbps"} {
+				if rate, err := strconv.ParseUint(strings.TrimSpace(fields[6+i]), 10, 53); err == nil &&
+					rate > 0 && rate != 2147483647 && rate != 4294967295 {
+					row[key] = rate
+				}
+			}
+		}
+		rows = append(rows, row)
 	}
 	return rows
 }
@@ -166,7 +184,7 @@ func (u *webUI) zteModemQoS(ctx context.Context, rat, slot string) []object {
 	if slot == "0" || slot == "1" {
 		current, _ = strconv.Atoi(slot)
 	}
-	query := "AT+CGEQOSRDP=1"
+	query := "AT+CGEQOSRDP"
 	if rat == "NR" {
 		query = "AT+C5GQOSRDP"
 	}
@@ -176,5 +194,21 @@ func (u *webUI) zteModemQoS(ctx context.Context, rat, slot string) []object {
 	if err != nil {
 		return nil
 	}
-	return parseATQoS(reply)
+	rows := parseATQoS(reply)
+	if len(rows) == 0 {
+		return nil
+	}
+	contexts, err := zteAT(ctx, u.runner(), current, "AT+CGDCONT?")
+	if err == nil {
+		apns := make(map[string]string)
+		for _, match := range qosContextAPN.FindAllStringSubmatch(contexts, 32) {
+			apns[match[1]] = match[2]
+		}
+		for _, row := range rows {
+			if apn := apns[stockText(row, "context")]; apn != "" {
+				row["apn"] = apn
+			}
+		}
+	}
+	return rows
 }

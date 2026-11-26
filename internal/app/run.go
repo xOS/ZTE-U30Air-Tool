@@ -164,11 +164,12 @@ func Run() {
 	go a.worker(smsCtx, dbwatch.Watch(smsCtx, a.db.Path))
 	if runtime.GOOS == "android" {
 		go ui.preloadInternetAPNs(smsCtx)
+		go ui.runQuotaGuard(smsCtx)
 		calls := deviceCallLog{path: defaultCallDB, sqlite: *tool, run: ui.runner(), zte: true, voice: ui.zteVoiceCall}
 		go a.callWorker(smsCtx, calls, dbwatch.Watch(smsCtx, calls.path), watchCallSignals)
 		go ui.clientAlertWorker(smsCtx)
 	}
-	go a.batteryWorker()
+	go a.batteryWorker(ui.batteryLED.policySnapshot)
 	go ui.tailscale.Restore()
 	go ui.openList.Restore()
 	volteCtx, cancelVoLTE := context.WithCancel(context.Background())

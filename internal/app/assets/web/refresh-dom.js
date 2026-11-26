@@ -1,0 +1,214 @@
+const routes = new WeakMap();
+const templates = new WeakMap();
+const liveNodes = new WeakMap();
+const baselines = new WeakMap();
+
+export function setText(node, text) {
+  text = String(text ?? '');
+  if (node.textContent !== text) node.textContent = text;
+}
+
+// A readback can update clean inputs without overwriting edits made since the last read.
+export function syncValue(control, value, force = false) {
+  const property = control.type === 'checkbox' || control.type === 'radio' ? 'checked' : 'value';
+  const next = property === 'checked' ? Boolean(value) : String(value ?? '');
+  const previous = baselines.get(control);
+  if (!force && previous !== undefined && control[property] !== previous && control[property] !== next) return false;
+  if (control[property] !== next) control[property] = next;
+  baselines.set(control, control[property]);
+  return true;
+}
+
+export function syncOptions(select, values) {
+  const before = Array.from(select.options, option => [option.value, option.text, option.disabled]);
+  const after = values.map(option => [option.value, option.text, option.disabled]);
+  if (JSON.stringify(before) === JSON.stringify(after)) return;
+  const current = select.value;
+  syncList(select, values, option => option.value, option => option, (live, option) => {
+    setText(live, option.text);
+    live.disabled = option.disabled;
+  });
+  if (values.some(option => option.value === current)) select.value = current;
+  else if (baselines.get(select) === current) baselines.set(select, select.value);
+}
+
+// The container contains only rows from this list. A row's handlers and controls
+// stay attached while its data changes.
+export function syncList(container, items, key, create, update) {
+  const desired = new Map(items.map(item => [String(key(item)), item]));
+  const rows = new Map();
+  for (const row of container.children) rows.set(row.dataset.refreshKey ?? row.value, row);
+  for (const [id, row] of rows) {
+    if (!desired.has(id)) row.remove();
+  }
+  let position = container.firstElementChild;
+  for (const [id, item] of desired) {
+    let row = rows.get(id);
+    if (!row) {
+      row = create(item);
+      row.dataset.refreshKey = id;
+    }
+    if (row !== position) container.insertBefore(row, position);
+    position = row.nextElementSibling;
+    update(row, item);
+  }
+}
+
+function identity(node) {
+  if (node.nodeType !== Node.ELEMENT_NODE) return '';
+  if (node.id) return 'id:' + node.id;
+  if (node.classList.contains('sms-card')) {
+    const message = node.querySelector('details[id^="message-"]');
+    if (message) return 'sms:' + message.id;
+  }
+  if (node.classList.contains('client-card')) {
+    const mac = node.textContent.match(/(?:[a-f\d]{2}:){5}[a-f\d]{2}/i);
+    if (mac) return 'client:' + mac[0].toLowerCase();
+  }
+  if (node.tagName === 'OPTION') return 'option:' + node.value;
+  if (node.dataset.submit) return 'form:' + node.dataset.submit;
+  if (/^(nav:|adv:group:|sms:filter:)/.test(node.dataset.action || '')) return 'action:' + node.dataset.action;
+  return '';
+}
+
+function kind(node) {
+  const id = identity(node);
+  const structuralClass = node.classList?.[0];
+  return node.nodeName + ':' + (id || (/^(panel|card|field|list|row|actions|advanced|section|stat|nav|segment|button)(-|$)/.test(structuralClass || '') ? structuralClass : ''));
+}
+
+function track(template, live) {
+  liveNodes.set(template, live);
+  if (live.nodeType === Node.ELEMENT_NODE) templates.set(live, template);
+}
+
+function recordChildren(template, live) {
+  if (!live) return;
+  track(template, live);
+  for (let i = 0; i < template.childNodes.length; i++) {
+    recordChildren(template.childNodes[i], live.childNodes[i]);
+  }
+}
+
+function patchAttributes(live, before, after) {
+  const dirty = live.dataset.dirty === 'true' || live.ownerDocument.activeElement === live;
+  const changedValue = ('value' in before) && before.value !== live.value;
+  const changedCheck = ('checked' in before) && before.checked !== live.checked;
+  const keepOpen = before.tagName === 'DETAILS' && live.open !== before.open;
+  const names = new Set([...before.getAttributeNames(), ...after.getAttributeNames()]);
+  for (const attr of names) {
+    const previous = before.getAttribute(attr);
+    const next = after.getAttribute(attr);
+    if (previous === next || (attr === 'open' && keepOpen)) continue;
+    if (attr === 'class') {
+      // The controls and icons added by monitor.js have their own classes.
+      const old = new Set(before.classList);
+      const current = new Set(after.classList);
+      for (const name of old) if (!current.has(name)) live.classList.remove(name);
+      for (const name of current) if (!old.has(name)) live.classList.add(name);
+      continue;
+    }
+    if (attr === 'value' && (dirty || changedValue)) continue;
+    if (attr === 'checked' && (dirty || changedCheck)) continue;
+    if (next == null) live.removeAttribute(attr);
+    else if (live.getAttribute(attr) !== next) live.setAttribute(attr, next);
+    if (live.tagName === 'INPUT') {
+      if (attr === 'checked') live.checked = after.checked;
+      if (attr === 'value' && live.type !== 'file') live.value = after.value;
+    }
+  }
+}
+
+function patchNode(live, before, after) {
+  if (!live?.isConnected) return;
+  if (live.nodeType === Node.TEXT_NODE || live.nodeType === Node.COMMENT_NODE) {
+    if (before.data !== after.data && live.data !== after.data) live.data = after.data;
+    return;
+  }
+  if (live.nodeType !== Node.ELEMENT_NODE) return;
+  patchAttributes(live, before, after);
+  if (live.dataset.refreshContent === 'custom') return;
+  const isSelect = live.tagName === 'SELECT';
+  const isTextarea = live.tagName === 'TEXTAREA';
+  const preserve = (isSelect || isTextarea) &&
+    (live.dataset.dirty === 'true' || live.ownerDocument.activeElement === live || live.value !== before.value);
+  const previous = preserve ? live.value : null;
+  patchChildren(live, before, after);
+  if (isSelect || isTextarea) {
+    const value = previous ?? after.value;
+    if (live.value !== value) live.value = value;
+  }
+}
+
+function patchChildren(parent, before, after) {
+  const old = Array.from(before.childNodes);
+  const existing = old.map(node => liveNodes.get(node));
+  const tail = existing.findLast(node => node?.parentNode === parent)?.nextSibling ?? null;
+  const groups = new Map();
+  for (const node of old) {
+    const key = kind(node);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(node);
+  }
+  const ordered = [];
+  for (const node of after.childNodes) {
+    const previous = groups.get(kind(node))?.shift();
+    if (!previous) {
+      const live = node.cloneNode(true);
+      recordChildren(node, live);
+      ordered.push(live);
+      continue;
+    }
+    const live = liveNodes.get(previous);
+    if (live) track(node, live);
+    patchNode(live, previous, node);
+    // Some native nodes are intentionally moved into a custom section.
+    if (live?.parentNode === parent) ordered.push(live);
+  }
+  for (const unmatched of groups.values()) {
+    for (const node of unmatched) liveNodes.get(node)?.remove();
+  }
+  const tracked = new Set(ordered);
+  let next = tail?.parentNode === parent ? tail : null;
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const node = ordered[i];
+    if (node.parentNode !== parent) parent.insertBefore(node, next);
+    else if (next && tracked.has(next)) {
+      let following = node.nextSibling;
+      while (following && !tracked.has(following)) following = following.nextSibling;
+      if (following !== next) parent.insertBefore(node, next);
+    }
+    next = node;
+  }
+}
+
+export function updateNativeHTML(target, html) {
+  const root = target.closest('#app');
+  if (!root || !target.isConnected) {
+    target.innerHTML = html;
+    return;
+  }
+  const route = location.pathname + location.hash;
+  const before = templates.get(target);
+  const view = target.cloneNode(false);
+  view.innerHTML = html;
+  const sameView = before && routes.get(root) === route && (target !== root ||
+    Boolean(before.querySelector('#page-content')) === Boolean(view.querySelector('#page-content')));
+  if (sameView) {
+    if (before.isEqualNode(view)) return;
+    if (target.dataset.refreshContent !== 'custom') patchChildren(target, before, view);
+  } else {
+    delete target.dataset.refreshContent;
+    target.innerHTML = html;
+    recordChildren(view, target);
+  }
+  if (before && target !== root) {
+    // Native setters can target #app or only part of a page. Keep the
+    // enclosing template current so subsequent renders use the same nodes.
+    before.replaceChildren(...view.childNodes);
+    track(before, target);
+  } else {
+    track(view, target);
+  }
+  routes.set(root, route);
+}

@@ -19,9 +19,11 @@ type batteryPolicy struct {
 var defaultBatteryPolicy = batteryPolicy{Low: 20, High: 100}
 
 type batteryCheckpoint struct {
-	Policy   batteryPolicy `json:"policy"`
-	Zone     string        `json:"zone"`
-	LastSent int64         `json:"lastSent,omitempty"`
+	Policy              batteryPolicy `json:"policy"`
+	Zone                string        `json:"zone"`
+	LastSent            int64         `json:"lastSent,omitempty"`
+	TemperatureZone     string        `json:"temperatureZone,omitempty"`
+	TemperatureLastSent int64         `json:"temperatureLastSent,omitempty"`
 }
 
 func batteryZone(percent float64, policy batteryPolicy) string {
@@ -67,13 +69,16 @@ func (a *app) saveBatteryPolicy(input object) error {
 	return nil
 }
 
-func (a *app) batteryAlertStatus() object {
+func (a *app) batteryAlertStatus(thermal batteryIndicatorPolicy) object {
 	a.mu.Lock()
 	policy := a.config.Battery
+	configured := a.config.Key != ""
 	a.mu.Unlock()
 	a.batteryMu.Lock()
 	defer a.batteryMu.Unlock()
-	return object{"policy": policy, "lastSent": a.batteryCheckpoint.LastSent, "error": a.batteryError}
+	return object{"policy": policy, "lastSent": a.batteryCheckpoint.LastSent, "error": a.batteryError,
+		"temperature": object{"configured": configured, "high": thermal.High, "critical": thermal.Critical,
+			"lastSent": a.batteryCheckpoint.TemperatureLastSent, "error": a.temperatureError}}
 }
 
 func batteryAlertBody(status object, level float64, zone string, policy batteryPolicy) string {
@@ -150,7 +155,35 @@ func (a *app) batteryCycle(status object, config settings, previous batteryCheck
 	return next, nil
 }
 
-func (a *app) batteryWorker() {
+func (a *app) temperatureCycle(status object, config settings, policy batteryIndicatorPolicy, current batteryCheckpoint) (batteryCheckpoint, error) {
+	if config.Key == "" {
+		return current, nil
+	}
+	celsius, ok := status["celsius"].(float64)
+	if !ok || !(celsius >= -30 && celsius <= 100) || status["present"] == false {
+		return current, nil
+	}
+	policy.Enabled = true
+	zone := indicatorLevel(policy, celsius, current.TemperatureZone)
+	if zone == current.TemperatureZone {
+		return current, nil
+	}
+	if zone == "red" || (zone == "orange" && current.TemperatureZone == "") {
+		label, limit := "电池高温", policy.High
+		if zone == "red" {
+			label, limit = "电池温度达到临界值", policy.Critical
+		}
+		body := batteryDetails(status, fmt.Sprintf("温度已达到设定的 %d °C", limit))
+		if err := sendBarkGroup(a.client, config, config.Device+" · "+label, body, "ZTE-U30Air-Tool 电池温度"); err != nil {
+			return current, err
+		}
+		current.TemperatureLastSent = time.Now().UnixMilli()
+	}
+	current.TemperatureZone = zone
+	return current, nil
+}
+
+func (a *app) batteryWorker(thermal func() batteryIndicatorPolicy) {
 	current := a.batteryCheckpoint
 	var dirty bool
 	for {
@@ -158,10 +191,11 @@ func (a *app) batteryWorker() {
 		config := a.config
 		a.mu.Unlock()
 		var status object
-		if config.Battery.Enabled {
+		if config.Battery.Enabled || config.Key != "" {
 			status = batteryStatus()
 		}
 		next, err := a.batteryCycle(status, config, current)
+		next, temperatureErr := a.temperatureCycle(status, config, thermal(), next)
 		if current != next || dirty {
 			dirty = statefile.SaveJSON(a.batteryPath(), next) != nil
 			if dirty && err == nil {
@@ -172,12 +206,16 @@ func (a *app) batteryWorker() {
 		a.batteryMu.Lock()
 		a.batteryCheckpoint = current
 		a.batteryError = ""
+		a.temperatureError = ""
 		if err != nil {
 			a.batteryError = err.Error()
 		}
+		if temperatureErr != nil {
+			a.temperatureError = temperatureErr.Error()
+		}
 		a.batteryMu.Unlock()
 		noticeErr := a.sendChargeNotice(config)
-		if !config.Battery.Enabled && !dirty && noticeErr == nil {
+		if !config.Battery.Enabled && config.Key == "" && !dirty && noticeErr == nil {
 			<-a.batteryWake
 			continue
 		}

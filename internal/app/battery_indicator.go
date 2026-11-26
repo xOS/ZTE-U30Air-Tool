@@ -490,6 +490,12 @@ func (c *batteryIndicator) status() object {
 	return c.statusLocked()
 }
 
+func (c *batteryIndicator) policySnapshot() batteryIndicatorPolicy {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.policy
+}
+
 func (c *batteryIndicator) route(input object) (object, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

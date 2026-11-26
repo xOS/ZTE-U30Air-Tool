@@ -25,7 +25,6 @@ func (u *webUI) zteDashboardBase(ctx context.Context, password string) object {
 func (u *webUI) zteLiveStatus(ctx context.Context, password string) object {
 	m := &u.live
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	u.refreshOverviewIfDue(ctx, password, m)
 	now := time.Now()
 	if m.last == nil || now.Sub(m.at) >= 400*time.Millisecond {
@@ -40,6 +39,8 @@ func (u *webUI) zteLiveStatus(ctx context.Context, password string) object {
 		view["wifi"] = object{"ipv4": hotspotGateway()}
 	}
 	view["refreshing"] = (m.networkBusy && m.network == nil) || m.last["cpu"] == nil
+	m.mu.Unlock()
+	view["rates"] = u.networkRates.sample(ctx, u.runner())
 	return view
 }
 
@@ -71,6 +72,7 @@ func (u *webUI) refreshZTEOverview(ctx context.Context, password string) {
 		if raw == nil {
 			raw = object{"code": 200, "model": "U30 Air"}
 		}
+		updateZTEDashboardBand(raw, wifi)
 		if clients >= 0 {
 			raw["conn_sum"] = strconv.Itoa(clients)
 		}
@@ -98,6 +100,20 @@ func (u *webUI) refreshZTEOverview(ctx context.Context, password string) {
 	m.nextNetwork = time.Now().Add(interval)
 	m.networkBusy = false
 	m.factory, m.network = raw, network
+}
+
+func updateZTEDashboardBand(view, wifi object) {
+	delete(view, "wifi_hz")
+	if wifi["state"] != "ENABLED" {
+		return
+	}
+	frequency, _ := wifi["freq"].(int)
+	switch {
+	case frequency >= 2400 && frequency < 2500:
+		view["wifi_hz"] = 1
+	case frequency >= 4900 && frequency < 5925:
+		view["wifi_hz"] = 2
+	}
 }
 
 func (z *zteAPI) readOverview(ctx context.Context, password string) object {
