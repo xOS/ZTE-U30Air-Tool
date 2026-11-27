@@ -105,3 +105,33 @@ func TestMobileRadioUsesRegistryWhileFactoryRefreshes(t *testing.T) {
 		t.Fatalf("mobile radio did not return the registry snapshot: %v", data)
 	}
 }
+
+func TestZTEOverviewReturnsQoSAsSoonAsModemResponds(t *testing.T) {
+	now := time.Now()
+	radio := object{"serving": object{"rat": "NR"}}
+	u := webUI{
+		stock: stockAPI{zte: &zteAPI{}},
+		live: liveMonitor{
+			at:          now,
+			last:        object{"cpu": 12.0},
+			nextNetwork: now.Add(time.Minute),
+			factory:     object{"c_apn": "internet", "simselect": "0"},
+			network:     object{"cellular": object{"state": "connected", "network": "5G SA"}, "radio": radio},
+		},
+		networkRates:    networkRateMonitor{lastSample: now},
+		mobileRadioData: mobileRadioCache{qosBusy: true, qosKey: "NR/0"},
+	}
+	if view := u.zteLiveStatus(t.Context(), ""); view["qosRefreshing"] != true || view["refreshing"] != false {
+		t.Fatalf("overview did not distinguish the pending modem sample: %v", view)
+	}
+	u.mobileRadioData.qos = []object{{"kind": "5QI", "value": 9, "apn": "internet", "ambrDownKbps": uint64(4000000)}}
+	u.mobileRadioData.qosAt, u.mobileRadioData.qosNext, u.mobileRadioData.qosBusy = now, now.Add(time.Minute), false
+	view := u.zteLiveStatus(t.Context(), "")
+	if view["qosRefreshing"] != false || nested(view, "radio.internetQoS.value") != 9 ||
+		nested(view, "radio.internetQoS.ambrDownKbps") != uint64(4000000) {
+		t.Fatalf("overview waited for a network refresh after the modem returned: %v", view)
+	}
+	if _, found := radio["internetQoS"]; found {
+		t.Fatal("overview mutated the cached network snapshot")
+	}
+}

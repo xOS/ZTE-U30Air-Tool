@@ -188,7 +188,9 @@ func (u *webUI) zteModemQoS(ctx context.Context, rat, slot string) []object {
 	if rat == "NR" {
 		query = "AT+C5GQOSRDP"
 	}
-	u.atMutex.Lock()
+	if !u.atMutex.TryLock() {
+		return nil
+	}
 	defer u.atMutex.Unlock()
 	reply, err := zteAT(ctx, u.runner(), current, query)
 	if err != nil {

@@ -18,6 +18,7 @@ type mobileRadioCache struct {
 	factoryBusy bool
 	qos         []object
 	qosKey      string
+	qosAt       time.Time
 	qosNext     time.Time
 	qosBusy     bool
 }
@@ -52,16 +53,19 @@ func (u *webUI) cachedMobileQoS(ctx context.Context, rat, slot string) ([]object
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if rat != "NR" && rat != "LTE" {
-		cache.qosKey, cache.qos = "", nil
+		cache.qosKey, cache.qos, cache.qosAt = "", nil, time.Time{}
 		return nil, false
 	}
 	key := rat + "/" + slot
 	if cache.qosKey != key {
-		cache.qosKey, cache.qos, cache.qosNext = key, nil, time.Time{}
+		cache.qosKey, cache.qos, cache.qosAt, cache.qosNext = key, nil, time.Time{}, time.Time{}
 	}
-	if now := time.Now(); !cache.qosBusy && !now.Before(cache.qosNext) {
+	now := time.Now()
+	if now.Sub(cache.qosAt) > 90*time.Second {
+		cache.qos = nil
+	}
+	if !cache.qosBusy && !now.Before(cache.qosNext) {
 		cache.qosBusy = true
-		cache.qosNext = now.Add(45 * time.Second)
 		go u.refreshMobileQoS(context.WithoutCancel(ctx), key, rat, slot)
 	}
 	return cache.qos, cache.qosBusy
@@ -86,8 +90,11 @@ func internetQoS(raw object, qos []object, rat string) object {
 	return nil
 }
 
-func (u *webUI) liveInternetQoS(ctx context.Context, raw, cellular, registry object) object {
-	rat := stockText(asObject(registry["serving"]), "rat")
+func (u *webUI) liveInternetQoS(ctx context.Context, raw, cellular, radio object) (object, bool) {
+	if cellular["state"] != "connected" {
+		return nil, false
+	}
+	rat := stockText(asObject(radio["serving"]), "rat")
 	switch stockText(cellular, "network") {
 	case "5G SA":
 		rat = "NR"
@@ -98,14 +105,15 @@ func (u *webUI) liveInternetQoS(ctx context.Context, raw, cellular, registry obj
 	case "4G":
 		rat = "LTE"
 	default:
-		return nil
+		return nil, false
 	}
 	slot := stockText(raw, "simselect")
 	if slot != "0" && slot != "1" {
 		slot = strconv.Itoa(int(u.stock.zte.slot.Load()))
 	}
-	qos, _ := u.cachedMobileQoS(ctx, rat, slot)
-	return internetQoS(raw, qos, rat)
+	qos, busy := u.cachedMobileQoS(ctx, rat, slot)
+	internet := internetQoS(raw, qos, rat)
+	return internet, busy && (internet == nil || (internet["ambrDownKbps"] == nil && internet["ambrUpKbps"] == nil))
 }
 
 func (u *webUI) refreshMobileRadio(ctx context.Context, password string) {
@@ -156,7 +164,18 @@ func (u *webUI) refreshMobileQoS(ctx context.Context, key, rat, slot string) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	cache.qosBusy = false
-	if cache.qosKey == key {
-		cache.qos = qos
+	if cache.qosKey != key {
+		return
+	}
+	now := time.Now()
+	cache.qosNext = now.Add(2 * time.Second)
+	for _, bearer := range qos {
+		if stockText(bearer, "apn") != "" {
+			cache.qos, cache.qosAt, cache.qosNext = qos, now, now.Add(45*time.Second)
+			return
+		}
+	}
+	if len(qos) > 0 && cache.qos == nil {
+		cache.qos, cache.qosAt = qos, now
 	}
 }

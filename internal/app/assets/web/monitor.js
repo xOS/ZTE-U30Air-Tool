@@ -970,7 +970,9 @@ function groupNavigation() {
   moduleShortcuts(sidebar, 'sidebar', all);
   moduleShortcuts(menu, 'menu', all);
   moduleShortcuts(app.querySelector('.mobile-navigation .dock'), 'dock', ['battery']);
-  for (const item of app.querySelectorAll(':is(.sidebar, #more-sheet) [data-action="nav:sms"]')) {
+  // On mobile the open More sheet also contains the dock. Only rename the
+  // sheet's card, so the dock label never alternates between two writers.
+  for (const item of app.querySelectorAll(':is(.sidebar .nav-item, #more-sheet .more-card)[data-action="nav:sms"]')) {
     const name = [...item.children].find(el => el.textContent.trim() === '短信');
     if (name) name.textContent = '短信服务';
   }
@@ -1842,7 +1844,8 @@ async function sample() {
     clearTimeout(timeout);
     pendingSample = undefined;
     const usual = overview || ['traffic','indicators','mobile','network-status'].includes(source.dataset.mode) ? 4000 : 10000;
-    const delay = telemetry?.refreshing ? (overview ? 650 : source.dataset.mode === 'mobile' ? 1200 : usual) : usual;
+    const delay = overview && (telemetry?.refreshing || telemetry?.qosRefreshing) ? 500
+      : source.dataset.mode === 'mobile' && telemetry?.refreshing ? 1200 : usual;
     setSampling(source === panel ? delay : 0);
   }
 }

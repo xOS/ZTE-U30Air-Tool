@@ -35,11 +35,18 @@ func (u *webUI) zteLiveStatus(ctx context.Context, password string) object {
 	}
 	view := maps.Clone(m.last)
 	maps.Copy(view, m.network)
+	raw := m.factory
 	if m.network == nil {
 		view["wifi"] = object{"ipv4": hotspotGateway()}
 	}
 	view["refreshing"] = (m.networkBusy && m.network == nil) || m.last["cpu"] == nil
 	m.mu.Unlock()
+	// The modem can finish after the shared network snapshot was published.
+	// Publish its latest reading without waiting for the next Wi-Fi/traffic refresh.
+	if radio := maps.Clone(asObject(view["radio"])); radio != nil {
+		radio["internetQoS"], view["qosRefreshing"] = u.liveInternetQoS(ctx, raw, asObject(view["cellular"]), radio)
+		view["radio"] = radio
+	}
 	view["rates"] = u.networkRates.sample(ctx, u.runner())
 	return view
 }
