@@ -41,19 +41,20 @@ type callNotice struct {
 }
 
 type callDelivery struct {
-	Policy           callAlertPolicy `json:"policy"`
-	BootID           string          `json:"bootID,omitempty"`
-	Ringing          bool            `json:"ringing,omitempty"`
-	Number           string          `json:"number,omitempty"`
-	Initialized      bool            `json:"initialized,omitempty"`
-	MissedID         int64           `json:"missedID,omitempty"`
-	Pending          []callNotice    `json:"pending,omitempty"`
-	LastSent         int64           `json:"lastSent,omitempty"`
-	LastRingSent     int64           `json:"lastRingSent,omitempty"`
-	LastMissedSent   int64           `json:"lastMissedSent,omitempty"`
-	LastCompleteSent int64           `json:"lastCompleteSent,omitempty"`
-	Incoming         incomingCall    `json:"incoming"`
-	ObservedMissed   []callNotice    `json:"observedMissed,omitempty"`
+	Policy           callAlertPolicy    `json:"policy"`
+	BootID           string             `json:"bootID,omitempty"`
+	Ringing          bool               `json:"ringing,omitempty"`
+	Number           string             `json:"number,omitempty"`
+	Initialized      bool               `json:"initialized,omitempty"`
+	MissedID         int64              `json:"missedID,omitempty"`
+	Pending          []callNotice       `json:"pending,omitempty"`
+	LastSent         int64              `json:"lastSent,omitempty"`
+	LastRingSent     int64              `json:"lastRingSent,omitempty"`
+	LastMissedSent   int64              `json:"lastMissedSent,omitempty"`
+	LastCompleteSent int64              `json:"lastCompleteSent,omitempty"`
+	Incoming         incomingCall       `json:"incoming"`
+	ObservedMissed   []callNotice       `json:"observedMissed,omitempty"`
+	ObservedAnswered []callHistoryEntry `json:"observedAnswered,omitempty"`
 }
 
 func (d *callDelivery) recordRing(ring ringingCall, now int64) bool {
@@ -63,10 +64,9 @@ func (d *callDelivery) recordRing(ring ringingCall, now int64) bool {
 		return changed
 	}
 	if !d.Ringing || (d.Number != "" && ring.number != "" && ring.number != d.Number) {
-		if len(d.Pending) >= maxCallNotices {
-			return false
+		if len(d.Pending) < maxCallNotices {
+			d.Pending = append(d.Pending, callNotice{Number: ring.number, At: now})
 		}
-		d.Pending = append(d.Pending, callNotice{Number: ring.number, At: now})
 		d.Incoming = incomingCall{At: now, Number: ring.number}
 		d.Ringing, d.Number = true, ring.number
 		return true
@@ -82,6 +82,7 @@ func (d *callDelivery) recordRing(ring ringingCall, now int64) bool {
 type callAlertControl struct {
 	mu                                 sync.Mutex
 	answerMu                           sync.Mutex
+	answerStatus                       string
 	wake                               chan struct{}
 	ready                              bool
 	pending                            int
@@ -143,15 +144,15 @@ func (a *app) setCallAlertPolicy(input object) error {
 }
 
 func (a *app) callAutoAnswerSettings(input object) (object, error) {
+	a.calls.answerMu.Lock()
+	defer a.calls.answerMu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if value, changed := input["enabled"]; changed {
 		enabled, ok := value.(bool)
 		if !ok {
 			return nil, fmt.Errorf("自动接听开关无效")
 		}
-		a.calls.answerMu.Lock()
-		defer a.calls.answerMu.Unlock()
-		a.mu.Lock()
-		defer a.mu.Unlock()
 		if a.config.AutoAnswer != enabled {
 			next := a.config
 			next.AutoAnswer = enabled
@@ -163,9 +164,7 @@ func (a *app) callAutoAnswerSettings(input object) (object, error) {
 		}
 		return object{"enabled": enabled}, nil
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return object{"enabled": a.config.AutoAnswer}, nil
+	return object{"enabled": a.config.AutoAnswer, "status": a.calls.answerStatus}, nil
 }
 
 func (a *app) requestAutomaticAnswer(ctx context.Context, answer func(context.Context) (bool, error)) bool {
@@ -179,7 +178,13 @@ func (a *app) requestAutomaticAnswer(ctx context.Context, answer func(context.Co
 	}
 	sent, err := answer(ctx)
 	if err != nil {
-		log.Printf("自动接听失败：%v", err)
+		if a.calls.answerStatus != err.Error() {
+			log.Printf("自动接听失败：%v", err)
+		}
+		a.calls.answerStatus = err.Error()
+	} else if sent {
+		a.calls.answerStatus = "已发出接听请求，等待设备确认"
+		log.Print("自动接听：已发出接听请求")
 	}
 	return sent
 }
@@ -230,7 +235,7 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 		state = callDelivery{}
 	}
 	bootID := statefile.ReadText("/proc/sys/kernel/random/boot_id")
-	dirty := state.BootID != bootID && state.Policy.Enabled
+	dirty := state.recoverAnsweredHistory() || (state.BootID != bootID && state.Policy.Enabled)
 	if state.BootID != bootID {
 		state.BootID, state.Ringing, state.Number = bootID, false, ""
 		state.Incoming = incomingCall{}
@@ -276,7 +281,8 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 			policy.Enabled = false
 		}
 		if state.Policy != policy {
-			state = callDelivery{Policy: policy, BootID: bootID}
+			state = callDelivery{Policy: policy, BootID: bootID, ObservedAnswered: state.ObservedAnswered,
+				ObservedMissed: state.ObservedMissed, Incoming: state.Incoming, Ringing: state.Ringing, Number: state.Number}
 			dirty = stateErr == nil
 			nextRing, nextMissed, nextSend = time.Time{}, time.Time{}, time.Time{}
 			retry = 0
@@ -289,7 +295,7 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 				nextRing = time.Time{}
 			}
 		}
-		watching := policy.Enabled || autoAnswer
+		watching := policy.Enabled || autoAnswer || (db.zte && state.Incoming.Connected > 0 && !state.Incoming.Ended)
 		if watching && stopSignals == nil && watch != nil {
 			var listening context.Context
 			listening, stopSignals = context.WithCancel(ctx)
@@ -326,7 +332,7 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 		if watching && signal != nil {
 			ring := ringingCall{active: signal.ringing}
 			if ring.active {
-				if policy.Enabled {
+				if policy.Enabled || db.zte {
 					details, err := readRingingDetails(ctx, db.run)
 					if err == nil {
 						ring.number = details.number
@@ -337,9 +343,12 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 				ringGuardUntil = now.Add(8 * time.Second)
 			} else {
 				ringGuardUntil = time.Time{}
+				if answerRequested {
+					a.calls.finishAutomaticAnswer(signal.answered)
+				}
 				answerRequested, nextAnswer = false, time.Time{}
 			}
-			if policy.Enabled {
+			if policy.Enabled || db.zte {
 				if db.zte && signal.answered && state.Incoming.At != 0 && !state.Incoming.Ended {
 					dirty = state.observeVoice(modemVoiceCall{state: "active", incoming: true}, signal.at) || dirty
 				} else if state.recordRing(ring, signal.at) {
@@ -370,12 +379,15 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 			if known {
 				ringErr = nil
 				if voice.state != "idle" || !now.Before(ringGuardUntil) {
-					if policy.Enabled && state.observeVoice(voice, now.UnixMilli()) {
+					if (policy.Enabled || db.zte) && state.observeVoice(voice, now.UnixMilli()) {
 						dirty = true
 					}
 					if voice.state == "incoming" && voice.incoming {
 						tryAnswer()
 					} else {
+						if answerRequested {
+							a.calls.finishAutomaticAnswer(voice.state == "active" && voice.incoming)
+						}
 						answerRequested, nextAnswer = false, time.Time{}
 					}
 				}
@@ -424,7 +436,11 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 				}
 			}
 		}
-		if dirty {
+		if !policy.Enabled && len(state.Pending) > 0 {
+			state.Pending = nil
+			dirty = true
+		}
+		if dirty && stateErr == nil {
 			diskErr = statefile.SaveJSON(path, state)
 			dirty = diskErr != nil
 			if dirty {
@@ -478,12 +494,62 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 	}
 }
 
+func (c *callAlertControl) finishAutomaticAnswer(connected bool) {
+	c.answerMu.Lock()
+	defer c.answerMu.Unlock()
+	if connected {
+		c.answerStatus = "最近一次自动接听已确认接通"
+		log.Print("自动接听：设备已确认接通")
+	} else {
+		c.answerStatus = "接听请求发出后，设备未确认接通"
+		log.Print("自动接听：接听请求发出后，设备未确认接通")
+	}
+}
+
 type incomingCall struct {
 	At        int64  `json:"at,omitempty"`
 	Connected int64  `json:"connected,omitempty"`
 	Number    string `json:"number,omitempty"`
 	Ended     bool   `json:"ended,omitempty"`
 	IdleSince int64  `json:"idleSince,omitempty"`
+}
+
+func (d *callDelivery) rememberAnswered(duration int64) bool {
+	call := d.Incoming
+	if call.At <= 0 || call.Connected <= 0 {
+		return false
+	}
+	for i := len(d.ObservedAnswered) - 1; i >= 0; i-- {
+		entry := &d.ObservedAnswered[i]
+		if entry.At != call.At {
+			continue
+		}
+		previous := *entry
+		if number := callNumber(call.Number); number != "" {
+			entry.Number = number
+		}
+		if entry.Duration < 0 && duration >= 0 {
+			entry.Duration = duration
+		}
+		return previous != *entry
+	}
+	entry := callHistoryEntry{ID: -call.At, At: call.At, Number: callNumber(call.Number), Type: 1, Duration: duration}
+	d.ObservedAnswered = append(d.ObservedAnswered, entry)
+	if len(d.ObservedAnswered) > 128 {
+		d.ObservedAnswered = d.ObservedAnswered[1:]
+	}
+	return true
+}
+
+func (d *callDelivery) recoverAnsweredHistory() bool {
+	duration := int64(-1)
+	for _, notice := range d.Pending {
+		if notice.Complete && notice.At == d.Incoming.At {
+			duration = notice.Duration
+			break
+		}
+	}
+	return d.rememberAnswered(duration)
 }
 
 type incomingRecord struct {
@@ -534,21 +600,33 @@ func (d *callDelivery) observeVoice(voice modemVoiceCall, now int64) bool {
 		}
 		if d.Incoming.At != 0 && d.Incoming.Connected == 0 {
 			d.Incoming.Connected, d.Incoming.IdleSince = now, 0
-			return true
+			changed = true
 		}
-		return changed
+		if d.Incoming.Number == "" && voice.number != "" {
+			d.Incoming.Number, d.Number = voice.number, voice.number
+			changed = true
+		}
+		return d.rememberAnswered(-1) || changed
 	case voice.state == "idle":
 		changed := d.recordRing(ringingCall{}, now)
-		if d.Incoming.At == 0 || d.Incoming.Ended || len(d.Pending) >= maxCallNotices {
+		if d.Incoming.At == 0 || d.Incoming.Ended {
 			return changed
 		}
-		if now-d.Incoming.At > 30*60*1000 {
+		if d.Incoming.Connected != 0 {
+			duration := max(0, (now-d.Incoming.Connected)/1000)
+			if len(d.Pending) >= maxCallNotices {
+				return d.rememberAnswered(duration) || changed
+			}
+			d.rememberAnswered(duration)
+			d.Pending = append(d.Pending, callNotice{Complete: true, At: d.Incoming.At, Number: d.Incoming.Number,
+				Duration: duration})
 			d.Incoming.Ended = true
 			return true
 		}
-		if d.Incoming.Connected != 0 {
-			d.Pending = append(d.Pending, callNotice{Complete: true, At: d.Incoming.At, Number: d.Incoming.Number,
-				Duration: max(0, (now-d.Incoming.Connected)/1000)})
+		if len(d.Pending) >= maxCallNotices {
+			return changed
+		}
+		if now-d.Incoming.At > 30*60*1000 {
 			d.Incoming.Ended = true
 			return true
 		}
@@ -585,6 +663,10 @@ func sameIncomingCall(at int64, number string, row incomingRecord) bool {
 }
 
 func (d *callDelivery) addIncomingRecord(row incomingRecord) {
+	matched := sameIncomingCall(d.Incoming.At, d.Incoming.Number, row)
+	if matched && d.Incoming.Connected > 0 && row.kind != 1 {
+		return
+	}
 	for i, notice := range d.ObservedMissed {
 		if sameIncomingCall(notice.At, notice.Number, row) {
 			d.ObservedMissed = append(d.ObservedMissed[:i], d.ObservedMissed[i+1:]...)
@@ -596,7 +678,6 @@ func (d *callDelivery) addIncomingRecord(row incomingRecord) {
 			return
 		}
 	}
-	matched := sameIncomingCall(d.Incoming.At, d.Incoming.Number, row)
 	if !matched {
 		d.Pending = append(d.Pending, callNotice{At: row.at, Number: row.number})
 	}
@@ -605,6 +686,9 @@ func (d *callDelivery) addIncomingRecord(row incomingRecord) {
 			Missed: row.kind != 1, Duration: row.duration})
 	}
 	if matched {
+		if row.kind == 1 && d.Incoming.Connected > 0 {
+			d.rememberAnswered(row.duration)
+		}
 		d.Incoming.Ended, d.Ringing = true, false
 	}
 }

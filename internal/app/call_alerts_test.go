@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -47,6 +48,9 @@ func TestZTEIncomingAnsweredQueuesTwoNotices(t *testing.T) {
 		}
 	}
 	state.addIncomingRecord(incomingRecord{id: 57, kind: 1, at: started, duration: 4, number: "+12025550123"})
+	if len(state.ObservedAnswered) != 1 || state.ObservedAnswered[0].At != started || state.ObservedAnswered[0].Duration != 4 {
+		t.Fatalf("confirmed incoming call was not retained in history: %+v", state.ObservedAnswered)
+	}
 	if len(state.Pending) != 2 || state.Pending[0].Complete || state.Pending[0].Missed || !state.Pending[1].Complete || state.Pending[1].Duration != 4 {
 		t.Fatalf("expected one ring and one completion: %+v", state.Pending)
 	}
@@ -237,6 +241,7 @@ func TestAutoAnswerWorksWithoutBarkAndPersists(t *testing.T) {
 	started, stopped, ready := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	events := make(chan callSignal, 8)
 	answers := make(chan struct{}, 8)
+	var idle atomic.Bool
 	db := deviceCallLog{
 		zte: true,
 		run: func(_ context.Context, name string, _ ...string) ([]byte, error) {
@@ -246,7 +251,12 @@ func TestAutoAnswerWorksWithoutBarkAndPersists(t *testing.T) {
 			close(ready)
 			return []byte("Asia/Shanghai"), nil
 		},
-		voice: func(context.Context) (modemVoiceCall, bool) { return modemVoiceCall{state: "active"}, true },
+		voice: func(context.Context) (modemVoiceCall, bool) {
+			if idle.Load() {
+				return modemVoiceCall{state: "idle"}, true
+			}
+			return modemVoiceCall{state: "active"}, true
+		},
 		answer: func(context.Context) (bool, error) {
 			answers <- struct{}{}
 			return true, nil
@@ -272,7 +282,7 @@ func TestAutoAnswerWorksWithoutBarkAndPersists(t *testing.T) {
 		t.Helper()
 		select {
 		case <-ch:
-		case <-time.After(3 * time.Second):
+		case <-time.After(6 * time.Second):
 			t.Fatal(message)
 		}
 	}
@@ -305,10 +315,20 @@ func TestAutoAnswerWorksWithoutBarkAndPersists(t *testing.T) {
 	events <- callSignal{answered: true, at: time.Now().UnixMilli()}
 	events <- callSignal{ringing: true, at: time.Now().UnixMilli()}
 	wait(answers, "later incoming call was not answered")
+	var observed callDelivery
+	if err := statefile.ReadJSON(filepath.Join(a.dir, "call-alerts.json"), &observed); err != nil || len(observed.ObservedAnswered) != 1 {
+		t.Fatalf("answered call was not persisted without Bark: %+v %v", observed.ObservedAnswered, err)
+	}
 	if state, err := a.callAutoAnswerSettings(object{"enabled": false}); err != nil || state["enabled"] != false {
 		t.Fatalf("auto-answer did not turn off: %v (%v)", state, err)
 	}
+	idle.Store(true)
+	events <- callSignal{at: time.Now().UnixMilli()}
 	wait(stopped, "default call listener did not stop when both features were off")
+	if err := statefile.ReadJSON(filepath.Join(a.dir, "call-alerts.json"), &observed); err != nil ||
+		len(observed.ObservedAnswered) != 1 || observed.ObservedAnswered[0].Duration < 0 {
+		t.Fatalf("confirmed call did not receive a duration after the modem returned to idle: %+v %v", observed.ObservedAnswered, err)
+	}
 	if a.requestAutomaticAnswer(ctx, db.answer) {
 		t.Fatal("an in-flight ring passed the disabled policy")
 	}

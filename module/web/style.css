@@ -2423,6 +2423,30 @@ aside > #m3a-wifi-qr {
 .m3a-call-list :is(time, .m3a-call-duration) { color: var(--muted); }
 .m3a-call-list .m3a-call-missed { color: #df1111; }
 #app .m3a-call-list .m3a-callback { inline-size: 54px; min-inline-size: 54px; }
+.m3a-call-task-panel { min-inline-size: 0; margin: 0 0 10px; }
+.m3a-call-task-panel > h2.m3a-section-title { margin: 0; padding: 11px 12px 0; }
+.m3a-call-task-panel > .advanced-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 0 12px 9px;
+  overflow-wrap: anywhere;
+}
+.m3a-call-task-panel .m3a-switch-row h3, .m3a-call-task-panel .field-note, .m3a-call-tasks { margin: 0; }
+.m3a-call-task-panel :is(output, .field-note, .m3a-call-tasks):empty,
+.m3a-call-task-footer:not(:has(output:not(:empty), .field-note:not(:empty), button:not([hidden]))) { display: none; }
+.m3a-call-task-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; font-size: 12px; }
+.m3a-call-tasks li {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 10px;
+  padding-block: 6px;
+}
+.m3a-call-tasks li .m3a-call-task-main { text-align: start; }
+.m3a-call-tasks li .m3a-call-task-actions { display: flex; flex-wrap: wrap; max-inline-size: 100%; gap: 6px; }
+#app .m3a-call-task-actions .button { inline-size: auto; min-inline-size: 0; padding-inline: 10px; }
+@media (max-width: 520px) {
+  .m3a-call-tasks li { grid-template-columns: minmax(0, 1fr); }
+}
 .m3a-phone-dialog {
   box-sizing: border-box;
   width: min(380px, calc(100% - 24px));

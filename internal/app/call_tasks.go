@@ -10,12 +10,13 @@ import (
 )
 
 type callTask struct {
-	Number    string `json:"number,omitempty"`
-	At        int64  `json:"at"`
-	Seen      bool   `json:"seen"`
-	State     string `json:"state"`
-	IdleSince int64  `json:"-"`
-	LastIdle  int64  `json:"-"`
+	Number        string `json:"number,omitempty"`
+	At            int64  `json:"at"`
+	Seen          bool   `json:"seen"`
+	State         string `json:"state"`
+	IdleSince     int64  `json:"-"`
+	LastIdle      int64  `json:"-"`
+	IdleConfirmed bool   `json:"-"`
 }
 
 func (u *webUI) browserCallLog() deviceCallLog {
@@ -23,7 +24,9 @@ func (u *webUI) browserCallLog() deviceCallLog {
 	if u.stock.zte != nil {
 		var state callDelivery
 		if statefile.ReadJSON(filepath.Join(u.app.dir, "call-alerts.json"), &state) == nil {
+			state.recoverAnsweredHistory()
 			calls.observedMissed = state.ObservedMissed
+			calls.observedAnswered = state.ObservedAnswered
 		}
 	}
 	return calls
@@ -87,6 +90,7 @@ func (u *webUI) currentCallTask(ctx context.Context) (callTask, error) {
 		return callTask{}, err
 	}
 	next := updateCallTask(saved, status, time.Now().UnixMilli())
+	next.IdleConfirmed = next.At == 0 && err == nil && status["idleConfirmed"] == true
 	if next.At != saved.At || next.State != saved.State || next.Number != saved.Number || next.Seen != saved.Seen {
 		if err := statefile.SaveJSON(path, next); err != nil {
 			return callTask{}, fmt.Errorf("无法保存通话任务")
@@ -120,7 +124,12 @@ func (u *webUI) callTasks(ctx context.Context) (object, error) {
 	if task.At != 0 {
 		tasks = append(tasks, task)
 	}
-	return object{"tasks": tasks}, nil
+	revision := ""
+	if log := u.browserCallLog(); len(log.observedAnswered) > 0 {
+		last := log.observedAnswered[len(log.observedAnswered)-1]
+		revision = fmt.Sprintf("%d:%d", last.At, last.Duration)
+	}
+	return object{"tasks": tasks, "idleConfirmed": task.IdleConfirmed, "historyRevision": revision}, nil
 }
 
 func (u *webUI) startCallTask(ctx context.Context, number string) (object, error) {

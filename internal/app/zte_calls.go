@@ -15,6 +15,7 @@ type modemVoiceCall struct {
 
 var zteVoiceCallLine = regexp.MustCompile(`\+CLCC:\s*\d+\s*,\s*([01])\s*,\s*([0-6])\s*,\s*(\d+)\s*,\s*[01](?:\s*,\s*"([^"]*)")?`)
 var telecomVoidReply = regexp.MustCompile(`(?m)^Result: Parcel\(00000000(?:[ \t]+'.*')?\)`)
+var zteSingleIncomingVoice = regexp.MustCompile(`^\+CLCC:[ \t]*[0-9]+[ \t]*,[ \t]*1[ \t]*,[ \t]*4[ \t]*,[ \t]*0[ \t]*,[ \t]*0(?:[ \t]*,[ \t]*"[^"]*"[ \t]*,[ \t]*[0-9]+(?:[ \t]*,.*)?)?$`)
 
 func parseZTEVoiceCall(response string) (modemVoiceCall, bool) {
 	if !strings.HasSuffix(strings.TrimSpace(response), "OK") {
@@ -83,7 +84,11 @@ func (u *webUI) ztePhoneStatus(ctx context.Context) (object, error) {
 }
 
 func (u *webUI) acceptZTERingingCall(ctx context.Context) (bool, error) {
-	if state, known := readTelecomState(ctx, u.runner()); !known || state != "incoming" {
+	state, known := readTelecomState(ctx, u.runner())
+	if !known || state == "idle" {
+		return u.acceptZTEBasebandCall(ctx)
+	}
+	if state != "incoming" {
 		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -93,6 +98,53 @@ func (u *webUI) acceptZTERingingCall(ctx context.Context) (bool, error) {
 	reply, err := u.runner()(ctx, "/system/bin/service", "call", "telecom", "36", "s16", "com.android.shell", "i32", "0")
 	if err != nil || !telecomVoidReply.Match(reply) {
 		return false, fmt.Errorf("Android Telecom 未接受自动接听请求")
+	}
+	return true, nil
+}
+
+func (u *webUI) acceptZTEBasebandCall(ctx context.Context) (bool, error) {
+	if u.stock.zte == nil || !u.atMutex.TryLock() {
+		return false, nil
+	}
+	defer u.atMutex.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	slot := u.stock.zte.slot.Load()
+	reply, err := zteAT(ctx, u.runner(), int(slot), "AT+CLCC")
+	if err != nil {
+		return false, nil
+	}
+	// ATA answers the modem's current incoming call without a call ID.
+	// Require a fresh, unambiguous single voice call on the same SIM.
+	var incoming, complete bool
+	for line := range strings.SplitSeq(reply, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line == "AT+CLCC" {
+			continue
+		}
+		if complete {
+			return false, nil
+		}
+		if line == "OK" && incoming {
+			complete = true
+			continue
+		}
+		if incoming || strings.Count(line, "+CLCC:") != 1 || !zteSingleIncomingVoice.MatchString(line) {
+			return false, nil
+		}
+		incoming = true
+	}
+	if !complete || slot != u.stock.zte.slot.Load() || ctx.Err() != nil {
+		return false, nil
+	}
+	reply, err = zteAT(ctx, u.runner(), int(slot), "ATA")
+	if err != nil {
+		return false, fmt.Errorf("展锐基带接听请求超时或未得到应答")
+	}
+	final := strings.TrimSpace(reply)
+	final = strings.TrimSpace(final[strings.LastIndexByte(final, '\n')+1:])
+	if final != "OK" && final != "CONNECT" {
+		return false, fmt.Errorf("展锐基带未接受语音接听请求")
 	}
 	return true, nil
 }

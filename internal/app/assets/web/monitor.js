@@ -22,19 +22,9 @@ layout.textContent = `
 .m3a-at-quick{margin:14px 0;display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .m3a-at-quick .button{min-height:38px;padding:4px 13px;border-radius:999px;font-family:monospace}
 .m3a-client-config{margin-top:10px}
-.m3a-call-tasks li{grid-template-columns:minmax(0,1fr) minmax(0,max-content)}
-.m3a-call-tasks .m3a-call-task-main{text-align:start}
-.m3a-call-tasks .m3a-call-task-actions{display:flex;justify-content:flex-end;align-items:center;flex-wrap:wrap;gap:6px}
-.m3a-call-task-panel{min-width:0; margin-block:0 12px; box-sizing:border-box}
-.m3a-call-task-panel > .advanced-content{display:grid; grid-template-columns:minmax(0,1fr); gap:10px; min-width:0; padding-block-end:16px}
-.m3a-call-task-panel :is(.m3a-call-tasks,.field-note){margin:0;min-width:0;overflow-wrap:anywhere}
-.m3a-call-task-panel :is(.m3a-call-tasks,.field-note):empty{display:none}
 #m3a-device-monitor[data-mode="mobile"] > .advanced-stack{margin-top:0}
 #m3a-device-monitor[data-mode="mobile"] > .advanced-stack > #advanced-traffic{display:none}
 #m3a-wifi-uplink:last-child{margin-block:var(--space-panel) 0}
-#app .m3a-call-task-actions .button{inline-size:auto;min-inline-size:0;padding-inline:12px}
-.m3a-call-task-footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-@media(max-width:520px){.m3a-call-tasks li{grid-template-columns:minmax(0,1fr);gap:6px}.m3a-call-tasks .m3a-call-task-actions{justify-content:flex-start}}
 @media(max-width:850px){.m3a-at-fields{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
 @media(max-width:630px){.m3a-at-fields{grid-template-columns:minmax(0,1fr)}}
 #advanced-logs .zte-log-actions{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
@@ -2513,7 +2503,7 @@ function callAutoAnswerControl() {
     if (saving) return;
     apply(data);
     control.disabled = false;
-    setText(feedback, '');
+    setText(feedback, enabled ? data.status || '' : '');
   }, feedback);
   control.addEventListener('change', async () => {
     if (saving) return;
@@ -2554,17 +2544,16 @@ function callHistoryPanel() {
   const taskStatus = document.createElement('output');
   taskStatus.setAttribute('aria-live', 'polite');
   const emergencyHangup = actionButton('挂断电话');
-  emergencyHangup.hidden = !zte;
+  emergencyHangup.hidden = true;
   emergencyHangup.addEventListener('click', () => void endTask(emergencyHangup));
   const taskFooter = document.createElement('div');
   taskFooter.className = 'm3a-call-task-footer';
-  taskFooter.append(taskStatus, emergencyHangup);
   const alertStatus = document.createElement('p');
   alertStatus.className = 'field-note';
-  taskRows.append(taskList, taskFooter);
+  taskFooter.append(taskStatus, alertStatus, emergencyHangup);
   if (zte) taskRows.append(callAutoAnswerControl());
-  taskRows.append(alertStatus);
-  let taskTimer, taskReading = false, taskEnding = false;
+  taskRows.append(taskList, taskFooter);
+  let taskTimer, historyRevision, taskReading = false, taskEnding = false;
   const phone = phoneDialog(() => void loadTasks());
   const launch = actionButton('拨号');
   launch.classList.add('m3a-dial-open');
@@ -2578,7 +2567,7 @@ function callHistoryPanel() {
   });
   let filter = 'all', next = '', busy = false, pages = 1;
   let records = [];
-  const recordKey = item => item.id > 0 ? item.id : [item.at, item.number, item.type].join(':');
+  const recordKey = item => item.id || [item.at, item.number, item.type].join(':');
   const createRecord = () => {
     const row = document.createElement('li');
     const info = document.createElement('div');
@@ -2613,7 +2602,8 @@ function callHistoryPanel() {
     type.classList.toggle('m3a-call-missed', item.type === 3);
     length.hidden = !(item.duration > 0 || item.type === 1 || item.type === 2);
     const minutes = Math.floor(item.duration / 60);
-    setText(length, length.hidden ? '' : (minutes ? minutes + ' 分 ' : '') + (item.duration % 60) + ' 秒');
+    setText(length, length.hidden ? '' : item.duration < 0 ? '时长未知' :
+      (minutes ? minutes + ' 分 ' : '') + (item.duration % 60) + ' 秒');
     dial.hidden = !item.number;
     dial.setAttribute('aria-label', '回拨 ' + (item.number || ''));
   };
@@ -2699,9 +2689,14 @@ function callHistoryPanel() {
     try {
       const view = await (await post('calls/tasks')).json();
       if (!section.isConnected) return;
-      emergencyHangup.hidden = !zte || view.tasks.length > 0;
+      if (!busy && typeof view.historyRevision === 'string' && view.historyRevision !== historyRevision) {
+        if (historyRevision !== undefined) void load();
+        historyRevision = view.historyRevision;
+      }
+      emergencyHangup.hidden = !zte || view.tasks.length > 0 || view.idleConfirmed === true;
       if (view.tasks.length) next = 1400;
-      if (!taskEnding) setText(taskStatus, view.tasks.length ? '' : '当前没有进行中的通话');
+      const status = view.idleConfirmed === true ? '当前没有进行中的通话' : '通话状态暂未确认';
+      if (!taskEnding) setText(taskStatus, view.tasks.length ? '' : status);
       syncList(taskList, view.tasks, (task) => [task.at, task.number].join(':'), () => {
           const row = document.createElement('li');
           const name = document.createElement('strong');
@@ -2724,12 +2719,20 @@ function callHistoryPanel() {
         setText(name, task.number || '未知或隐藏号码');
         setText(phase, callStateLabel[task.state] || '通话进行中');
       });
-      const alerts = await (await post('calls/alerts')).json();
-      const last = alerts.lastMissedSent ? '最近未接通知 ' + formatter.format(new Date(alerts.lastMissedSent)) : '';
-      setText(alertStatus, [!alerts.enabled ? '来电通知已关闭' : !alerts.configured ? '请先配置 Bark' : '来电通知已开启', last,
-        alerts.queued ? alerts.queued + ' 条待推送' : '', alerts.error].filter(Boolean).join(' · '));
+      try {
+        const alerts = await (await post('calls/alerts')).json();
+        if (!section.isConnected) return;
+        const last = alerts.lastMissedSent ? '最近未接通知 ' + formatter.format(new Date(alerts.lastMissedSent)) : '';
+        setText(alertStatus, [!alerts.enabled ? '来电通知已关闭' : !alerts.configured ? '请先配置 Bark' : '来电通知已开启', last,
+          alerts.queued ? alerts.queued + ' 条待推送' : '', alerts.error].filter(Boolean).join(' · '));
+      } catch (error) {
+        if (section.isConnected) setText(alertStatus, error.message);
+      }
     } catch (error) {
-      if (section.isConnected) taskStatus.textContent = error.message;
+      if (section.isConnected) {
+        setText(taskStatus, error.message);
+        emergencyHangup.hidden = !zte || taskList.childElementCount > 0;
+      }
     } finally {
       taskReading = false;
       if (section.isConnected) taskTimer = setTimeout(loadTasks, next);

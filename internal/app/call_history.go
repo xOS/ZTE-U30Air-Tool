@@ -42,15 +42,22 @@ func (db deviceCallLog) history(ctx context.Context, input object) (object, erro
 		dateText, idText, ok := strings.Cut(cursor, ":")
 		date, dateErr := strconv.ParseInt(dateText, 10, 64)
 		id, idErr := strconv.ParseInt(idText, 10, 64)
-		if !ok || dateErr != nil || idErr != nil || date < 0 || id < 0 {
+		if !ok || dateErr != nil || idErr != nil || date < 0 || (id < 0 && id != -date) {
 			return nil, fmt.Errorf("无效的通话记录分页位置")
 		}
 		cursorAt, cursorID, hasCursor = date, id, true
 		where += fmt.Sprintf(" AND (COALESCE(date,0)<%d OR (COALESCE(date,0)=%d AND _id<%d))", date, date, id)
 	}
-	sql := fmt.Sprintf("SELECT _id,COALESCE(date,0),COALESCE(duration,0),COALESCE(type,0),"+
-		"hex(CASE WHEN presentation=1 THEN number ELSE '' END) FROM calls WHERE %s "+
-		"ORDER BY COALESCE(date,0) DESC,_id DESC LIMIT %d;", where, callHistoryPageSize+1)
+	source, prefix := "calls", ""
+	if filter != "outgoing" {
+		prefix = db.observedHistoryCTE()
+		if prefix != "" {
+			source = "visible_calls"
+		}
+	}
+	sql := prefix + fmt.Sprintf("SELECT _id,COALESCE(date,0),COALESCE(duration,0),COALESCE(type,0),"+
+		"hex(CASE WHEN presentation=1 THEN number ELSE '' END) FROM %s WHERE %s "+
+		"ORDER BY COALESCE(date,0) DESC,_id DESC LIMIT %d;", source, where, callHistoryPageSize+1)
 	raw, err := db.query(ctx, sql)
 	if err != nil {
 		return nil, err
@@ -75,8 +82,12 @@ func (db deviceCallLog) history(ctx context.Context, input object) (object, erro
 		if err != nil {
 			return nil, fmt.Errorf("通话记录号码格式无效")
 		}
+		duration := max(values[2], 0)
+		if values[0] < 0 && values[2] < 0 {
+			duration = -1
+		}
 		entries = append(entries, callHistoryEntry{
-			ID: values[0], At: values[1], Duration: max(values[2], 0), Type: values[3], Number: callNumber(string(number)),
+			ID: values[0], At: values[1], Duration: duration, Type: values[3], Number: callNumber(string(number)),
 		})
 	}
 	if filter != "outgoing" {
@@ -85,6 +96,12 @@ func (db deviceCallLog) history(ctx context.Context, input object) (object, erro
 				continue
 			}
 			duplicate := false
+			for _, answer := range db.observedAnswered {
+				if sameObservedAnswer(answer, notice) {
+					duplicate = true
+					break
+				}
+			}
 			for _, entry := range entries {
 				if (entry.Type == 1 || entry.Type == 3 || entry.Type == 5) && sameIncomingCall(notice.At, notice.Number,
 					incomingRecord{at: entry.At, number: entry.Number}) {
@@ -109,6 +126,38 @@ func (db deviceCallLog) history(ctx context.Context, input object) (object, erro
 	return object{"calls": entries, "next": next}, nil
 }
 
+func sameObservedAnswer(answer callHistoryEntry, notice callNotice) bool {
+	delta := notice.At - answer.At
+	if answer.Number == "" || notice.Number == "" {
+		return answer.Number == "" && notice.Number == "" && delta >= -2000 && delta <= 2000
+	}
+	return delta >= -5000 && delta <= 5000 &&
+		sameIncomingCall(answer.At, answer.Number, incomingRecord{at: notice.At, number: notice.Number})
+}
+
+func (db deviceCallLog) observedHistoryCTE() string {
+	values := make([]string, 0, len(db.observedAnswered))
+	for _, entry := range db.observedAnswered {
+		if entry.At > 0 && entry.ID == -entry.At {
+			values = append(values, fmt.Sprintf("(%d,%d,%d,1,'%s',1)", entry.ID, entry.At, entry.Duration, callNumber(entry.Number)))
+		}
+	}
+	if len(values) == 0 {
+		return ""
+	}
+	// Reconcile before filtering and pagination so a late Android row can't
+	// duplicate a modem record on another page or mislabel it as missed.
+	normalized := "ltrim(replace(replace(replace(replace(CASE WHEN n.presentation=1 THEN COALESCE(n.number,'') ELSE '' END,' ',''),'-',''),'(',''),')',''),'+')"
+	match := "n.date BETWEEN o.date-5000 AND o.date+5000 AND ((o.number='' AND " + normalized +
+		"='' AND n.date BETWEEN o.date-2000 AND o.date+2000) OR (o.number<>'' AND (" + normalized +
+		"=ltrim(o.number,'+') OR (length(" + normalized + ")>=7 AND length(ltrim(o.number,'+'))>=7 AND (" +
+		normalized + " LIKE '%'||ltrim(o.number,'+') OR ltrim(o.number,'+') LIKE '%'||" + normalized + ")))))"
+	return "WITH observed(_id,date,duration,type,number,presentation) AS (VALUES " + strings.Join(values, ",") +
+		"), visible_calls AS (SELECT n._id,n.date,n.duration,n.type,n.number,n.presentation FROM calls n " +
+		"WHERE NOT (COALESCE(n.type,0) IN (3,5,6,7) AND EXISTS(SELECT 1 FROM observed o WHERE " + match + ")) " +
+		"UNION ALL SELECT o.* FROM observed o WHERE NOT EXISTS(SELECT 1 FROM calls n WHERE n.type=1 AND " + match + ")) "
+}
+
 func (db deviceCallLog) callBack(ctx context.Context, input object) error {
 	number, err := db.callbackNumber(ctx, input)
 	if err != nil {
@@ -120,8 +169,16 @@ func (db deviceCallLog) callBack(ctx context.Context, input object) error {
 func (db deviceCallLog) callbackNumber(ctx context.Context, input object) (string, error) {
 	id, idErr := strconv.ParseInt(jsonvalue.Text(input["id"]), 10, 64)
 	date, dateErr := strconv.ParseInt(jsonvalue.Text(input["at"]), 10, 64)
-	if idErr != nil || dateErr != nil || id < 0 || date < 0 {
+	if idErr != nil || dateErr != nil || date < 0 || (id < 0 && id != -date) {
 		return "", fmt.Errorf("无效的通话记录")
+	}
+	if id < 0 {
+		for _, entry := range db.observedAnswered {
+			if entry.ID == id && entry.At == date && callNumber(entry.Number) != "" {
+				return callNumber(entry.Number), nil
+			}
+		}
+		return "", fmt.Errorf("该记录没有可回拨的号码")
 	}
 	if id == 0 {
 		for _, notice := range db.observedMissed {

@@ -104,12 +104,13 @@ func callNumber(raw string) string {
 }
 
 type deviceCallLog struct {
-	path, sqlite   string
-	run            commandFunc
-	zte            bool
-	voice          func(context.Context) (modemVoiceCall, bool)
-	answer         func(context.Context) (bool, error)
-	observedMissed []callNotice
+	path, sqlite     string
+	run              commandFunc
+	zte              bool
+	voice            func(context.Context) (modemVoiceCall, bool)
+	answer           func(context.Context) (bool, error)
+	observedMissed   []callNotice
+	observedAnswered []callHistoryEntry
 }
 
 func (db deviceCallLog) query(ctx context.Context, sql string) (string, error) {
