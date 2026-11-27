@@ -400,6 +400,12 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		} else {
 			data, err = u.app.callAutoAnswerSettings(input)
 		}
+	case "/v1/calls/auto-reject":
+		if u.stock.zte == nil {
+			err = fmt.Errorf("当前设备不支持自动拒接")
+		} else {
+			data, err = u.app.callAutomationSettings(input, true)
+		}
 	case "/v1/calls/history":
 		calls := u.browserCallLog()
 		data, err = calls.history(r.Context(), input)

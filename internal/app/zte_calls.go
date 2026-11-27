@@ -103,6 +103,14 @@ func (u *webUI) acceptZTERingingCall(ctx context.Context) (bool, error) {
 }
 
 func (u *webUI) acceptZTEBasebandCall(ctx context.Context) (bool, error) {
+	return u.zteBasebandIncomingAction(ctx, false)
+}
+
+func (u *webUI) rejectZTERingingCall(ctx context.Context) (bool, error) {
+	return u.zteBasebandIncomingAction(ctx, true)
+}
+
+func (u *webUI) zteBasebandIncomingAction(ctx context.Context, reject bool) (bool, error) {
 	if u.stock.zte == nil || !u.atMutex.TryLock() {
 		return false, nil
 	}
@@ -114,8 +122,8 @@ func (u *webUI) acceptZTEBasebandCall(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, nil
 	}
-	// ATA answers the modem's current incoming call without a call ID.
-	// Require a fresh, unambiguous single voice call on the same SIM.
+	// Neither ATA nor CHUP takes a call ID. Require a fresh, single incoming
+	// voice call on the same SIM before touching the modem's call state.
 	var incoming, complete bool
 	for line := range strings.SplitSeq(reply, "\n") {
 		line = strings.TrimSpace(line)
@@ -137,14 +145,18 @@ func (u *webUI) acceptZTEBasebandCall(ctx context.Context) (bool, error) {
 	if !complete || slot != u.stock.zte.slot.Load() || ctx.Err() != nil {
 		return false, nil
 	}
-	reply, err = zteAT(ctx, u.runner(), int(slot), "ATA")
+	command, action := "ATA", "接听"
+	if reject {
+		command, action = "AT+CHUP", "拒接"
+	}
+	reply, err = zteAT(ctx, u.runner(), int(slot), command)
 	if err != nil {
-		return false, fmt.Errorf("展锐基带接听请求超时或未得到应答")
+		return false, fmt.Errorf("展锐基带%s请求超时或未得到应答", action)
 	}
 	final := strings.TrimSpace(reply)
 	final = strings.TrimSpace(final[strings.LastIndexByte(final, '\n')+1:])
-	if final != "OK" && final != "CONNECT" {
-		return false, fmt.Errorf("展锐基带未接受语音接听请求")
+	if final != "OK" && (reject || final != "CONNECT") {
+		return false, fmt.Errorf("展锐基带未接受语音%s请求", action)
 	}
 	return true, nil
 }

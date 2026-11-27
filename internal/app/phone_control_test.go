@@ -168,20 +168,24 @@ func TestObservedAnsweredHistoryMergesBeforeFilteringAndPaging(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "calls.db")
 	sql := `CREATE TABLE calls(_id INTEGER PRIMARY KEY, date INTEGER, duration INTEGER, type INTEGER, number TEXT, presentation INTEGER);
-INSERT INTO calls VALUES (1,100000,17,1,'+1 (202) 555-0101',1),(2,997000,0,3,'2025550133',1),(3,998000,0,3,'2025550144',1);`
+INSERT INTO calls VALUES (1,100000,17,1,'+1 (202) 555-0101',1),(2,997000,0,3,'2025550133',1),(3,998000,0,3,'2025550144',1),
+(4,999000,0,3,'2025550155',1),(5,999500,0,5,'2025550166',1);`
 	if output, err := exec.Command(sqlite, path, sql).CombinedOutput(); err != nil {
 		t.Fatalf("prepare SQLite fixture: %s %v", output, err)
 	}
-	db := deviceCallLog{path: path, observedAnswered: []callHistoryEntry{
+	db := deviceCallLog{path: path, observedIncoming: []callHistoryEntry{
 		{ID: -100000, At: 100000, Type: 1, Number: "+12025550101", Duration: 16},
 		{ID: -997000, At: 997000, Type: 1, Number: "+12025550133", Duration: -1},
+		{ID: -999000, At: 999000, Type: 5, Number: "+12025550155"},
+		{ID: -999500, At: 999500, Type: 5, Number: "+12025550166"},
 	}}
 	page, err := db.history(t.Context(), object{"filter": "incoming"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rows := page["calls"].([]callHistoryEntry)
-	if len(rows) != 3 || rows[0].ID != 3 || rows[1].ID != -997000 || rows[1].Duration != -1 || rows[2].ID != 1 || rows[2].Duration != 17 {
+	if len(rows) != 5 || rows[0].ID != 5 || rows[1].ID != -999000 || rows[1].Type != 5 || rows[2].ID != 3 ||
+		rows[3].ID != -997000 || rows[3].Duration != -1 || rows[4].ID != 1 || rows[4].Duration != 17 {
 		t.Fatalf("incorrect merge or duration: %+v", rows)
 	}
 	page, err = db.history(t.Context(), object{"filter": "missed"})
@@ -298,48 +302,58 @@ func TestZTEBasebandAnswerRequiresOneConfirmedIncomingVoiceCall(t *testing.T) {
 		{"multiple calls", incoming + "\n+CLCC: 2,0,0,0,0\nOK", "", false, false, false},
 		{"incomplete snapshot", incoming, "", false, false, false},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			parcel := func(answer string) []byte {
-				encoded := []byte(answer)
-				var out strings.Builder
-				fmt.Fprintf(&out, "Result: Parcel(00000000 %08x", len(encoded))
-				if len(encoded)%2 != 0 {
-					encoded = append(encoded, 0)
-				}
-				for i := 0; i < len(encoded); i += 2 {
-					fmt.Fprintf(&out, " %08x", uint32(encoded[i+1])<<16|uint32(encoded[i]))
-				}
-				out.WriteString(")")
-				return []byte(out.String())
+		for _, reject := range []bool{false, true} {
+			command := "ATA"
+			if reject {
+				command = "AT+CHUP"
 			}
-			var sent bool
-			zte := &zteAPI{}
-			u := webUI{stock: stockAPI{zte: zte}, command: func(_ context.Context, cmd string, args ...string) ([]byte, error) {
-				if cmd == "/system/bin/dumpsys" {
-					return []byte("CallsManager:\n  mCalls:\n  mCallAudioManager:\n"), nil
-				}
-				if cmd != "/system/bin/service" || args[1] != zteATService {
-					t.Fatalf("unexpected command: %s %v", cmd, args)
-				}
-				switch args[len(args)-1] {
-				case "sendAt 0 AT+CLCC":
-					if test.switchSIM {
-						zte.slot.Store(1)
+			t.Run(test.name+"/"+command, func(t *testing.T) {
+				parcel := func(answer string) []byte {
+					encoded := []byte(answer)
+					var out strings.Builder
+					fmt.Fprintf(&out, "Result: Parcel(00000000 %08x", len(encoded))
+					if len(encoded)%2 != 0 {
+						encoded = append(encoded, 0)
 					}
-					return parcel(test.calls), nil
-				case "sendAt 0 ATA":
-					sent = true
-					return parcel(test.reply), nil
-				default:
-					t.Fatalf("unexpected modem command %q", args[len(args)-1])
-					return nil, nil
+					for i := 0; i < len(encoded); i += 2 {
+						fmt.Fprintf(&out, " %08x", uint32(encoded[i+1])<<16|uint32(encoded[i]))
+					}
+					out.WriteString(")")
+					return []byte(out.String())
 				}
-			}}
-			got, err := u.acceptZTERingingCall(t.Context())
-			if sent != test.wantSend || got != test.wantAnswer || (err != nil) != (test.wantSend && !test.wantAnswer) {
-				t.Fatalf("sent %v, accepted %v, err %v", sent, got, err)
-			}
-		})
+				var sent bool
+				zte := &zteAPI{}
+				u := webUI{stock: stockAPI{zte: zte}, command: func(_ context.Context, cmd string, args ...string) ([]byte, error) {
+					if cmd == "/system/bin/dumpsys" {
+						return []byte("CallsManager:\n  mCalls:\n  mCallAudioManager:\n"), nil
+					}
+					if cmd != "/system/bin/service" || args[1] != zteATService {
+						t.Fatalf("unexpected command: %s %v", cmd, args)
+					}
+					switch args[len(args)-1] {
+					case "sendAt 0 AT+CLCC":
+						if test.switchSIM {
+							zte.slot.Store(1)
+						}
+						return parcel(test.calls), nil
+					case "sendAt 0 " + command:
+						sent = true
+						return parcel(test.reply), nil
+					default:
+						t.Fatalf("unexpected modem command %q", args[len(args)-1])
+						return nil, nil
+					}
+				}}
+				call := u.acceptZTERingingCall
+				if reject {
+					call = u.rejectZTERingingCall
+				}
+				got, err := call(t.Context())
+				if sent != test.wantSend || got != test.wantAnswer || (err != nil) != (test.wantSend && !test.wantAnswer) {
+					t.Fatalf("sent %v, accepted %v, err %v", sent, got, err)
+				}
+			})
+		}
 	}
 }
 

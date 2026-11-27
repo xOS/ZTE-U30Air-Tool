@@ -39,25 +39,30 @@ func (a *app) clientAlertSettings(input object) (object, error) {
 			return nil, err
 		}
 	}
-	return object{"enabled": a.config.clientAlertsEnabled(), "configured": a.config.Key != ""}, nil
+	return object{"enabled": a.config.clientAlertsEnabled(), "configured": a.config.Key != "",
+		"lastSent": a.clientAlertSent, "error": a.clientAlertError}, nil
 }
 
-func zteArrivalMAC(reply string) string {
+type clientStationEvent struct {
+	mac       string
+	connected bool
+}
+
+func zteStationEvent(reply string) clientStationEvent {
 	reply = strings.TrimSpace(reply)
 	if _, tail, ok := strings.Cut(reply, ">"); strings.HasPrefix(reply, "<") && ok {
 		reply = tail
 	}
 	fields := strings.Fields(reply)
-	if len(fields) < 2 || fields[0] != "AP-STA-CONNECTED" {
-		return ""
+	if len(fields) < 2 || (fields[0] != "AP-STA-CONNECTED" && fields[0] != "AP-STA-DISCONNECTED") {
+		return clientStationEvent{}
 	}
-	return normalMAC(fields[1])
+	return clientStationEvent{mac: normalMAC(fields[1]), connected: fields[0] == "AP-STA-CONNECTED"}
 }
 
-func (u *webUI) watchClientArrivals(ctx context.Context, out chan<- clientArrival) {
-	zone := readDeviceTimeZone(ctx, u.runner())
+func (u *webUI) watchClientArrivalEvents(ctx context.Context, out chan<- clientStationEvent) {
 	for ctx.Err() == nil {
-		u.readClientArrivals(ctx, out, zone)
+		u.readClientArrivals(ctx, out)
 		timer := time.NewTimer(2 * time.Second)
 		select {
 		case <-ctx.Done():
@@ -67,7 +72,7 @@ func (u *webUI) watchClientArrivals(ctx context.Context, out chan<- clientArriva
 	}
 }
 
-func (u *webUI) readClientArrivals(ctx context.Context, out chan<- clientArrival, zone *time.Location) {
+func (u *webUI) readClientArrivals(ctx context.Context, out chan<- clientStationEvent) {
 	conn, err := openZTEHostapd()
 	if err != nil {
 		return
@@ -109,30 +114,138 @@ func (u *webUI) readClientArrivals(ctx context.Context, out chan<- clientArrival
 		if strings.TrimSpace(reply) == "PONG" {
 			pingPending = false
 		}
-		mac := zteArrivalMAC(reply)
-		if mac == "" {
+		event := zteStationEvent(reply)
+		if event.mac == "" {
 			continue
 		}
-		u.app.mu.Lock()
-		enabled := u.app.config.clientAlertsEnabled() && u.app.config.Key != ""
-		u.app.mu.Unlock()
-		if enabled {
-			event := clientArrival{mac: mac, at: time.Now().In(zone), count: -1}
-			if clients, _, known := zteHostapdStatus(ctx); known && clients > 0 {
-				event.count = clients
+		select {
+		case out <- event:
+		case <-ctx.Done():
+			return
+		default:
+			log.Print("设备接入事件队列已满，将通过在线列表校对")
+		}
+	}
+}
+
+func zteOnlineStations(ctx context.Context) (map[string]bool, bool) {
+	conn, err := openZTEHostapd()
+	if err != nil {
+		return nil, false
+	}
+	defer conn.Close()
+	return readZTEOnlineStations(func(cmd string) (string, error) { return zteHostapdRequest(ctx, conn, cmd) })
+}
+
+func readZTEOnlineStations(request func(string) (string, error)) (map[string]bool, bool) {
+	stations, seen := make(map[string]bool), make(map[string]bool)
+	command := "STA-FIRST"
+	for len(seen) <= 128 {
+		reply, err := request(command)
+		if err != nil {
+			return nil, false
+		}
+		reply = strings.TrimSpace(reply)
+		if reply == "" || reply == "FAIL" {
+			status, err := request("STATUS")
+			count, enabled, known := parseZTEHostapdStatus(status)
+			return stations, err == nil && known && ((!enabled && len(seen) == 0) || count == len(seen))
+		}
+		first, fields, _ := strings.Cut(reply, "\n")
+		mac := normalMAC(strings.TrimSpace(first))
+		if mac == "" || seen[mac] || len(seen) == 128 {
+			return nil, false
+		}
+		seen[mac] = true
+		for line := range strings.SplitSeq(fields, "\n") {
+			if flags, ok := strings.CutPrefix(line, "flags="); ok && strings.Contains(flags, "[AUTHORIZED]") {
+				stations[mac] = true
+				break
 			}
-			select {
-			case out <- event:
-			case <-ctx.Done():
-				return
-			default:
-				log.Print("设备接入通知队列已满")
+		}
+		command = "STA-NEXT " + mac
+	}
+	return nil, false
+}
+
+func zteNewStations(previous, current map[string]bool) []string {
+	var arrived []string
+	if previous != nil {
+		for mac := range current {
+			if !previous[mac] {
+				arrived = append(arrived, mac)
+			}
+		}
+	}
+	return arrived
+}
+
+func (u *webUI) watchClientArrivals(ctx context.Context, out chan<- clientArrival) {
+	zone := readDeviceTimeZone(ctx, u.runner())
+	events := make(chan clientStationEvent, 64)
+	go u.watchClientArrivalEvents(ctx, events)
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	var online map[string]bool
+	enabled := func() bool {
+		u.app.mu.Lock()
+		defer u.app.mu.Unlock()
+		return u.app.config.clientAlertsEnabled() && u.app.config.Key != ""
+	}
+	queue := func(mac string, count int) {
+		select {
+		case out <- clientArrival{mac: mac, count: count, at: time.Now().In(zone)}:
+		case <-ctx.Done():
+		default:
+			log.Print("设备接入通知队列已满")
+		}
+	}
+	poll := func() {
+		if !enabled() {
+			online = nil
+			return
+		}
+		step, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		defer cancel()
+		if current, known := zteOnlineStations(step); known {
+			for _, mac := range zteNewStations(online, current) {
+				queue(mac, len(current))
+			}
+			online = current
+		}
+	}
+	poll()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			poll()
+		case event := <-events:
+			if !enabled() {
+				online = nil
+				continue
+			}
+			if !event.connected {
+				delete(online, event.mac)
+			} else if !online[event.mac] {
+				count := -1
+				if online != nil {
+					online[event.mac] = true
+					count = len(online)
+				}
+				queue(event.mac, count)
 			}
 		}
 	}
 }
 
 func (u *webUI) enrichClientArrival(ctx context.Context, event clientArrival) clientArrival {
+	if event.count < 0 {
+		if count, _, known := zteHostapdStatus(ctx); known && count > 0 {
+			event.count = count
+		}
+	}
 	u.clients.mu.Lock()
 	preferred := u.clients.read()[event.mac]
 	u.clients.mu.Unlock()
@@ -156,9 +269,9 @@ func (u *webUI) enrichClientArrival(ctx context.Context, event clientArrival) cl
 	if event.ip == "" {
 		event.ip = neighborIPs(ctx, zteLAN)[event.mac]
 	}
-	if event.ip == "" || event.name == "" || event.count < 0 {
+	if incoming := u.stock.zte; incoming != nil && (event.ip == "" || event.name == "" || event.count < 0) {
 		// A public read never creates or replaces an administrator session.
-		stock := zteAPI{base: u.stock.zte.base, client: u.stock.zte.client}
+		stock := zteAPI{base: incoming.base, client: incoming.client}
 		if raw, err := stock.read(ctx, "station_list,wifi_access_sta_num"); err == nil {
 			if event.count < 0 {
 				if n, err := strconv.Atoi(stockText(raw, "wifi_access_sta_num")); err == nil && n > 0 && n <= 128 {
@@ -202,6 +315,10 @@ func (e clientArrival) body() string {
 func (u *webUI) clientAlertWorker(ctx context.Context) {
 	arrivals := make(chan clientArrival, 64)
 	go u.watchClientArrivals(ctx, arrivals)
+	u.deliverClientArrivals(ctx, arrivals)
+}
+
+func (u *webUI) deliverClientArrivals(ctx context.Context, arrivals <-chan clientArrival) {
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
 	defer timer.Stop()
@@ -252,6 +369,14 @@ func (u *webUI) clientAlertWorker(ctx context.Context) {
 					item.event = u.enrichClientArrival(ctx, item.event)
 				}
 				err := sendBarkGroupContext(ctx, u.app.client, config, config.Device+" · 新设备接入", item.event.body(), clientAlertGroup)
+				u.app.mu.Lock()
+				if err == nil {
+					u.app.clientAlertSent = time.Now().UnixMilli()
+					u.app.clientAlertError = ""
+				} else {
+					u.app.clientAlertError = err.Error()
+				}
+				u.app.mu.Unlock()
 				if err != nil && now.Sub(item.event.at) < 10*time.Minute {
 					item.attempts++
 					item.next = now.Add(time.Duration(min(item.attempts, 6)) * 10 * time.Second)

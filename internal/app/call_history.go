@@ -96,8 +96,8 @@ func (db deviceCallLog) history(ctx context.Context, input object) (object, erro
 				continue
 			}
 			duplicate := false
-			for _, answer := range db.observedAnswered {
-				if sameObservedAnswer(answer, notice) {
+			for _, observed := range db.observedIncoming {
+				if sameObservedIncoming(observed, notice) {
 					duplicate = true
 					break
 				}
@@ -126,20 +126,20 @@ func (db deviceCallLog) history(ctx context.Context, input object) (object, erro
 	return object{"calls": entries, "next": next}, nil
 }
 
-func sameObservedAnswer(answer callHistoryEntry, notice callNotice) bool {
-	delta := notice.At - answer.At
-	if answer.Number == "" || notice.Number == "" {
-		return answer.Number == "" && notice.Number == "" && delta >= -2000 && delta <= 2000
+func sameObservedIncoming(entry callHistoryEntry, notice callNotice) bool {
+	delta := notice.At - entry.At
+	if entry.Number == "" || notice.Number == "" {
+		return entry.Number == "" && notice.Number == "" && delta >= -2000 && delta <= 2000
 	}
 	return delta >= -5000 && delta <= 5000 &&
-		sameIncomingCall(answer.At, answer.Number, incomingRecord{at: notice.At, number: notice.Number})
+		sameIncomingCall(entry.At, entry.Number, incomingRecord{at: notice.At, number: notice.Number})
 }
 
 func (db deviceCallLog) observedHistoryCTE() string {
-	values := make([]string, 0, len(db.observedAnswered))
-	for _, entry := range db.observedAnswered {
-		if entry.At > 0 && entry.ID == -entry.At {
-			values = append(values, fmt.Sprintf("(%d,%d,%d,1,'%s',1)", entry.ID, entry.At, entry.Duration, callNumber(entry.Number)))
+	values := make([]string, 0, len(db.observedIncoming))
+	for _, entry := range db.observedIncoming {
+		if entry.At > 0 && entry.ID == -entry.At && (entry.Type == 1 || entry.Type == 5) {
+			values = append(values, fmt.Sprintf("(%d,%d,%d,%d,'%s',1)", entry.ID, entry.At, entry.Duration, entry.Type, callNumber(entry.Number)))
 		}
 	}
 	if len(values) == 0 {
@@ -154,8 +154,9 @@ func (db deviceCallLog) observedHistoryCTE() string {
 		normalized + " LIKE '%'||ltrim(o.number,'+') OR ltrim(o.number,'+') LIKE '%'||" + normalized + ")))))"
 	return "WITH observed(_id,date,duration,type,number,presentation) AS (VALUES " + strings.Join(values, ",") +
 		"), visible_calls AS (SELECT n._id,n.date,n.duration,n.type,n.number,n.presentation FROM calls n " +
-		"WHERE NOT (COALESCE(n.type,0) IN (3,5,6,7) AND EXISTS(SELECT 1 FROM observed o WHERE " + match + ")) " +
-		"UNION ALL SELECT o.* FROM observed o WHERE NOT EXISTS(SELECT 1 FROM calls n WHERE n.type=1 AND " + match + ")) "
+		"WHERE NOT (COALESCE(n.type,0) IN (3,5,6,7) AND EXISTS(SELECT 1 FROM observed o WHERE " + match +
+		" AND (o.type=1 OR n.type<>5))) " +
+		"UNION ALL SELECT o.* FROM observed o WHERE NOT EXISTS(SELECT 1 FROM calls n WHERE (n.type=1 OR (o.type=5 AND n.type=5)) AND " + match + ")) "
 }
 
 func (db deviceCallLog) callBack(ctx context.Context, input object) error {
@@ -173,7 +174,7 @@ func (db deviceCallLog) callbackNumber(ctx context.Context, input object) (strin
 		return "", fmt.Errorf("无效的通话记录")
 	}
 	if id < 0 {
-		for _, entry := range db.observedAnswered {
+		for _, entry := range db.observedIncoming {
 			if entry.ID == id && entry.At == date && callNumber(entry.Number) != "" {
 				return callNumber(entry.Number), nil
 			}

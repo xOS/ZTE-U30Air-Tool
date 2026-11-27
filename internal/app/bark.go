@@ -25,6 +25,7 @@ type settings struct {
 	ClientAlerts *bool            `json:"clientAlerts,omitempty"`
 	Calls        *callAlertPolicy `json:"calls,omitempty"`
 	AutoAnswer   bool             `json:"autoAnswer,omitempty"`
+	AutoReject   bool             `json:"autoReject,omitempty"`
 }
 
 func barkEndpoint(server string) (string, error) {

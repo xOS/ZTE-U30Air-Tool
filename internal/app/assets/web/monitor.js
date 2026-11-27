@@ -2215,11 +2215,14 @@ function mountNotifications(page) {
   const arrivalStatus = document.createElement('output');
   arrivalStatus.setAttribute('aria-live', 'polite');
   let arrivalSaving = false;
+  let lastArrival = {};
   const showArrivals = data => {
+    lastArrival = {...lastArrival, ...data};
     arrivalControl.checked = data.enabled;
     arrivalControl.disabled = !data.configured;
     arrivalStatus.textContent = !data.configured ? '请先保存 Bark 地址' :
-      data.enabled ? '设备接入热点时通知' : '设备接入通知已关闭';
+      data.enabled ? [lastArrival.error || '设备接入热点时通知',
+        lastArrival.lastSent ? '最近发送 ' + new Date(lastArrival.lastSent).toLocaleString('zh-CN') : ''].filter(Boolean).join(' · ') : '设备接入通知已关闭';
   };
   arrivalControl.addEventListener('change', async () => {
     arrivalSaving = true;
@@ -2484,41 +2487,53 @@ function phoneDialog(onChange) {
   };
 }
 
-function callAutoAnswerControl() {
-  const control = document.createElement('input');
-  control.type = 'checkbox';
-  control.setAttribute('role', 'switch');
-  control.disabled = true;
-  const feedback = document.createElement('output');
-  feedback.className = 'field-note';
-  feedback.setAttribute('aria-live', 'polite');
+function callAutomationControls() {
   const section = document.createElement('section');
-  section.append(switchRow('来电自动接听', control), feedback);
-  let enabled = false, saving = false;
-  const apply = data => {
-    enabled = data.enabled === true;
-    control.checked = enabled;
+  const controls = [
+    {label:'接听', field:'autoAnswer', status:'answerStatus', endpoint:'calls/auto-answer'},
+    {label:'拒接', field:'autoReject', status:'rejectStatus', endpoint:'calls/auto-reject'},
+  ];
+  let saved = {}, saving = false;
+  const lock = disabled => {
+    for (const {input} of controls) input.disabled = disabled;
   };
+  const apply = data => {
+    saved = data;
+    for (const {input, feedback, field, status} of controls) {
+      input.checked = saved[field] === true;
+      setText(feedback, input.checked ? saved[status] || '' : '');
+    }
+  };
+  for (const setting of controls) {
+    const input = setting.input = document.createElement('input');
+    input.type = 'checkbox';
+    input.setAttribute('role', 'switch');
+    input.disabled = true;
+    const feedback = setting.feedback = document.createElement('output');
+    feedback.className = 'field-note';
+    feedback.setAttribute('aria-live', 'polite');
+    section.append(switchRow('来电自动' + setting.label, input), feedback);
+    input.addEventListener('change', async () => {
+      if (saving) return;
+      saving = true;
+      lock(true);
+      try {
+        apply(await (await post(setting.endpoint, {enabled:input.checked})).json());
+        setText(feedback, '自动' + setting.label + (input.checked ? '已开启' : '已关闭'));
+      } catch (error) {
+        apply(saved);
+        setText(feedback, error.message);
+      } finally {
+        saving = false;
+        lock(false);
+      }
+    });
+  }
   readCard(section, 'calls/auto-answer', data => {
     if (saving) return;
     apply(data);
-    control.disabled = false;
-    setText(feedback, enabled ? data.status || '' : '');
-  }, feedback);
-  control.addEventListener('change', async () => {
-    if (saving) return;
-    saving = control.disabled = true;
-    const desired = control.checked;
-    try {
-      apply(await (await post('calls/auto-answer', {enabled:desired})).json());
-      setText(feedback, enabled ? '自动接听已开启' : '自动接听已关闭');
-    } catch (error) {
-      control.checked = enabled;
-      setText(feedback, error.message);
-    } finally {
-      saving = control.disabled = false;
-    }
-  });
+    lock(false);
+  }, controls[0].feedback);
   return section;
 }
 
@@ -2551,7 +2566,7 @@ function callHistoryPanel() {
   const alertStatus = document.createElement('p');
   alertStatus.className = 'field-note';
   taskFooter.append(taskStatus, alertStatus, emergencyHangup);
-  if (zte) taskRows.append(callAutoAnswerControl());
+  if (zte) taskRows.append(callAutomationControls());
   taskRows.append(taskList, taskFooter);
   let taskTimer, historyRevision, taskReading = false, taskEnding = false;
   const phone = phoneDialog(() => void loadTasks());

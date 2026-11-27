@@ -34,6 +34,7 @@ func (s settings) callPolicy() callAlertPolicy {
 
 type callNotice struct {
 	Missed   bool   `json:"missed,omitempty"`
+	Rejected bool   `json:"rejected,omitempty"`
 	Complete bool   `json:"complete,omitempty"`
 	Number   string `json:"number,omitempty"`
 	At       int64  `json:"at"`
@@ -55,6 +56,7 @@ type callDelivery struct {
 	Incoming         incomingCall       `json:"incoming"`
 	ObservedMissed   []callNotice       `json:"observedMissed,omitempty"`
 	ObservedAnswered []callHistoryEntry `json:"observedAnswered,omitempty"`
+	ObservedRejected []callHistoryEntry `json:"observedRejected,omitempty"`
 }
 
 func (d *callDelivery) recordRing(ring ringingCall, now int64) bool {
@@ -63,7 +65,7 @@ func (d *callDelivery) recordRing(ring ringingCall, now int64) bool {
 		d.Ringing, d.Number = false, ""
 		return changed
 	}
-	if !d.Ringing || (d.Number != "" && ring.number != "" && ring.number != d.Number) {
+	if !d.Ringing || !sameIncomingCall(now, d.Number, incomingRecord{at: now, number: ring.number}) {
 		if len(d.Pending) < maxCallNotices {
 			d.Pending = append(d.Pending, callNotice{Number: ring.number, At: now})
 		}
@@ -83,6 +85,7 @@ type callAlertControl struct {
 	mu                                 sync.Mutex
 	answerMu                           sync.Mutex
 	answerStatus                       string
+	rejectStatus                       string
 	wake                               chan struct{}
 	ready                              bool
 	pending                            int
@@ -144,6 +147,10 @@ func (a *app) setCallAlertPolicy(input object) error {
 }
 
 func (a *app) callAutoAnswerSettings(input object) (object, error) {
+	return a.callAutomationSettings(input, false)
+}
+
+func (a *app) callAutomationSettings(input object, reject bool) (object, error) {
 	a.calls.answerMu.Lock()
 	defer a.calls.answerMu.Unlock()
 	a.mu.Lock()
@@ -151,40 +158,69 @@ func (a *app) callAutoAnswerSettings(input object) (object, error) {
 	if value, changed := input["enabled"]; changed {
 		enabled, ok := value.(bool)
 		if !ok {
-			return nil, fmt.Errorf("自动接听开关无效")
+			return nil, fmt.Errorf("来电自动处理开关无效")
 		}
-		if a.config.AutoAnswer != enabled {
-			next := a.config
+		next := a.config
+		if reject {
+			next.AutoReject = enabled
+			if enabled {
+				next.AutoAnswer = false
+			}
+		} else {
 			next.AutoAnswer = enabled
+			if enabled {
+				next.AutoReject = false
+			}
+		}
+		if next.AutoAnswer != a.config.AutoAnswer || next.AutoReject != a.config.AutoReject {
 			if err := statefile.SaveJSON(a.configPath(), next); err != nil {
-				return nil, fmt.Errorf("无法保存自动接听设置")
+				return nil, fmt.Errorf("无法保存来电自动处理设置")
+			}
+			if next.AutoAnswer != a.config.AutoAnswer {
+				a.calls.answerStatus = ""
+			}
+			if next.AutoReject != a.config.AutoReject {
+				a.calls.rejectStatus = ""
 			}
 			a.config = next
 			a.calls.signal()
 		}
-		return object{"enabled": enabled}, nil
 	}
-	return object{"enabled": a.config.AutoAnswer, "status": a.calls.answerStatus}, nil
+	enabled, status := a.config.AutoAnswer, a.calls.answerStatus
+	if reject {
+		enabled, status = a.config.AutoReject, a.calls.rejectStatus
+	}
+	return object{"enabled": enabled, "status": status, "autoAnswer": a.config.AutoAnswer, "autoReject": a.config.AutoReject,
+		"answerStatus": a.calls.answerStatus, "rejectStatus": a.calls.rejectStatus}, nil
 }
 
 func (a *app) requestAutomaticAnswer(ctx context.Context, answer func(context.Context) (bool, error)) bool {
+	return a.requestCallAction(ctx, false, answer)
+}
+
+func (a *app) requestCallAction(ctx context.Context, reject bool, request func(context.Context) (bool, error)) bool {
 	a.calls.answerMu.Lock()
 	defer a.calls.answerMu.Unlock()
 	a.mu.Lock()
-	enabled := a.config.AutoAnswer
+	enabled := a.config.AutoAnswer && !a.config.AutoReject
+	action, status := "接听", &a.calls.answerStatus
+	if reject {
+		enabled = a.config.AutoReject
+		action, status = "拒接", &a.calls.rejectStatus
+	}
 	a.mu.Unlock()
 	if !enabled || ctx.Err() != nil {
 		return false
 	}
-	sent, err := answer(ctx)
+	sent, err := request(ctx)
 	if err != nil {
-		if a.calls.answerStatus != err.Error() {
-			log.Printf("自动接听失败：%v", err)
+		if *status != err.Error() {
+			log.Printf("自动%s失败：%v", action, err)
 		}
-		a.calls.answerStatus = err.Error()
+		*status = err.Error()
 	} else if sent {
-		a.calls.answerStatus = "已发出接听请求，等待设备确认"
-		log.Print("自动接听：已发出接听请求")
+		*status = "已发出" + action + "请求，等待设备确认"
+		log.Printf("自动%s：已发出%s请求", action, action)
 	}
 	return sent
 }
@@ -193,6 +229,9 @@ func (a *app) sendCallNotice(ctx context.Context, config settings, notice callNo
 	kind := "来电"
 	if notice.Missed {
 		kind = "未接来电"
+	}
+	if notice.Rejected {
+		kind = "已拒接来电"
 	}
 	if notice.Complete {
 		kind = "通话结束"
@@ -250,10 +289,17 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 	var completed *sendResult
 	var sending bool
 	var nextRing, nextMissed, nextSend time.Time
-	var autoAnswer, answerRequested bool
+	var autoAnswer, autoReject, answerRequested bool
 	var nextAnswer time.Time
-	tryAnswer := func() {
-		if autoAnswer && !answerRequested && !time.Now().Before(nextAnswer) {
+	tryAction := func() {
+		if time.Now().Before(nextAnswer) || state.Incoming.RejectRequested || answerRequested {
+			return
+		}
+		if autoReject && state.Incoming.At != 0 && state.Incoming.Connected == 0 && !state.Incoming.Ended {
+			state.Incoming.RejectRequested = a.requestCallAction(ctx, true, db.reject)
+			dirty = state.Incoming.RejectRequested || dirty
+			nextAnswer = time.Now().Add(time.Second)
+		} else if autoAnswer {
 			answerRequested = a.requestAutomaticAnswer(ctx, db.answer)
 			nextAnswer = time.Now().Add(time.Second)
 		}
@@ -281,7 +327,7 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 			policy.Enabled = false
 		}
 		if state.Policy != policy {
-			state = callDelivery{Policy: policy, BootID: bootID, ObservedAnswered: state.ObservedAnswered,
+			state = callDelivery{Policy: policy, BootID: bootID, ObservedAnswered: state.ObservedAnswered, ObservedRejected: state.ObservedRejected,
 				ObservedMissed: state.ObservedMissed, Incoming: state.Incoming, Ringing: state.Ringing, Number: state.Number}
 			dirty = stateErr == nil
 			nextRing, nextMissed, nextSend = time.Time{}, time.Time{}, time.Time{}
@@ -289,13 +335,16 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 			ringErr, logErr, pushErr = nil, nil, nil
 			ringGuardUntil, signal = time.Time{}, nil
 		}
-		if enabled := config.AutoAnswer && db.answer != nil; enabled != autoAnswer {
-			autoAnswer, answerRequested, nextAnswer = enabled, false, time.Time{}
-			if enabled {
+		reject := config.AutoReject && db.reject != nil
+		answer := config.AutoAnswer && db.answer != nil && !reject
+		if answer != autoAnswer || reject != autoReject {
+			autoAnswer, autoReject, answerRequested, nextAnswer = answer, reject, false, time.Time{}
+			if answer || reject {
 				nextRing = time.Time{}
 			}
 		}
-		watching := policy.Enabled || autoAnswer || (db.zte && state.Incoming.Connected > 0 && !state.Incoming.Ended)
+		watching := policy.Enabled || autoAnswer || autoReject ||
+			(db.zte && (state.Incoming.Connected > 0 || state.Incoming.RejectRequested) && !state.Incoming.Ended)
 		if watching && stopSignals == nil && watch != nil {
 			var listening context.Context
 			listening, stopSignals = context.WithCancel(ctx)
@@ -356,7 +405,7 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 				}
 			}
 			if ring.active {
-				tryAnswer()
+				tryAction()
 			}
 			signal = nil
 			nextRing = now.Add(2 * time.Second)
@@ -378,12 +427,16 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 			}
 			if known {
 				ringErr = nil
-				if voice.state != "idle" || !now.Before(ringGuardUntil) {
+				if voice.state != "idle" || state.Incoming.RejectRequested || !now.Before(ringGuardUntil) {
+					pendingReject := state.Incoming.RejectRequested && !state.Incoming.Ended
 					if (policy.Enabled || db.zte) && state.observeVoice(voice, now.UnixMilli()) {
 						dirty = true
 					}
+					if pendingReject && (state.Incoming.Ended || state.Incoming.Connected != 0) {
+						a.calls.finishAutomaticReject(state.Incoming.Ended && state.Incoming.Connected == 0)
+					}
 					if voice.state == "incoming" && voice.incoming {
-						tryAnswer()
+						tryAction()
 					} else {
 						if answerRequested {
 							a.calls.finishAutomaticAnswer(voice.state == "active" && voice.incoming)
@@ -417,7 +470,11 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 					var rows []incomingRecord
 					rows, logErr = db.incomingAfter(ctx, state.MissedID, limit)
 					for _, row := range rows {
+						pendingReject := state.Incoming.RejectRequested && !state.Incoming.Ended
 						state.addIncomingRecord(row)
+						if pendingReject && state.Incoming.Ended {
+							a.calls.finishAutomaticReject(state.Incoming.RejectRequested)
+						}
 						state.MissedID, dirty = row.id, true
 					}
 					if len(rows) == limit {
@@ -506,12 +563,35 @@ func (c *callAlertControl) finishAutomaticAnswer(connected bool) {
 	}
 }
 
+func (c *callAlertControl) finishAutomaticReject(confirmed bool) {
+	c.answerMu.Lock()
+	defer c.answerMu.Unlock()
+	c.rejectStatus = "拒接请求发出后，未确认来电被拒接"
+	if confirmed {
+		c.rejectStatus = "最近一次自动拒接已确认"
+	}
+	log.Print("自动拒接：" + c.rejectStatus)
+}
+
 type incomingCall struct {
-	At        int64  `json:"at,omitempty"`
-	Connected int64  `json:"connected,omitempty"`
-	Number    string `json:"number,omitempty"`
-	Ended     bool   `json:"ended,omitempty"`
-	IdleSince int64  `json:"idleSince,omitempty"`
+	At              int64  `json:"at,omitempty"`
+	Connected       int64  `json:"connected,omitempty"`
+	Number          string `json:"number,omitempty"`
+	Ended           bool   `json:"ended,omitempty"`
+	IdleSince       int64  `json:"idleSince,omitempty"`
+	RejectRequested bool   `json:"rejectRequested,omitempty"`
+}
+
+func (d *callDelivery) rememberRejected() {
+	call := d.Incoming
+	if len(d.Pending) < maxCallNotices {
+		d.Pending = append(d.Pending, callNotice{Rejected: true, At: call.At, Number: call.Number})
+	}
+	d.ObservedRejected = append(d.ObservedRejected, callHistoryEntry{ID: -call.At, At: call.At, Number: callNumber(call.Number), Type: 5})
+	if len(d.ObservedRejected) > 50 {
+		d.ObservedRejected = d.ObservedRejected[1:]
+	}
+	d.Incoming.Ended, d.Ringing = true, false
 }
 
 func (d *callDelivery) rememberAnswered(duration int64) bool {
@@ -600,6 +680,7 @@ func (d *callDelivery) observeVoice(voice modemVoiceCall, now int64) bool {
 		}
 		if d.Incoming.At != 0 && d.Incoming.Connected == 0 {
 			d.Incoming.Connected, d.Incoming.IdleSince = now, 0
+			d.Incoming.RejectRequested = false
 			changed = true
 		}
 		if d.Incoming.Number == "" && voice.number != "" {
@@ -611,6 +692,10 @@ func (d *callDelivery) observeVoice(voice modemVoiceCall, now int64) bool {
 		changed := d.recordRing(ringingCall{}, now)
 		if d.Incoming.At == 0 || d.Incoming.Ended {
 			return changed
+		}
+		if d.Incoming.RejectRequested && d.Incoming.Connected == 0 {
+			d.rememberRejected()
+			return true
 		}
 		if d.Incoming.Connected != 0 {
 			duration := max(0, (now-d.Incoming.Connected)/1000)
@@ -666,6 +751,15 @@ func (d *callDelivery) addIncomingRecord(row incomingRecord) {
 	matched := sameIncomingCall(d.Incoming.At, d.Incoming.Number, row)
 	if matched && d.Incoming.Connected > 0 && row.kind != 1 {
 		return
+	}
+	if matched && d.Incoming.RejectRequested {
+		if row.kind != 1 {
+			if !d.Incoming.Ended {
+				d.rememberRejected()
+			}
+			return
+		}
+		d.Incoming.RejectRequested = false
 	}
 	for i, notice := range d.ObservedMissed {
 		if sameIncomingCall(notice.At, notice.Number, row) {

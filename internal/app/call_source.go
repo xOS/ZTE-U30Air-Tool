@@ -109,8 +109,9 @@ type deviceCallLog struct {
 	zte              bool
 	voice            func(context.Context) (modemVoiceCall, bool)
 	answer           func(context.Context) (bool, error)
+	reject           func(context.Context) (bool, error)
 	observedMissed   []callNotice
-	observedAnswered []callHistoryEntry
+	observedIncoming []callHistoryEntry
 }
 
 func (db deviceCallLog) query(ctx context.Context, sql string) (string, error) {

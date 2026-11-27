@@ -168,7 +168,7 @@ func Run() {
 		go ui.preloadInternetAPNs(smsCtx)
 		go ui.runQuotaGuard(smsCtx)
 		calls := deviceCallLog{path: defaultCallDB, sqlite: *tool, run: ui.runner(), zte: true,
-			voice: ui.zteVoiceCall, answer: ui.acceptZTERingingCall}
+			voice: ui.zteVoiceCall, answer: ui.acceptZTERingingCall, reject: ui.rejectZTERingingCall}
 		go a.callWorker(smsCtx, calls, dbwatch.Watch(smsCtx, calls.path), watchCallSignals)
 		go ui.clientAlertWorker(smsCtx)
 	}

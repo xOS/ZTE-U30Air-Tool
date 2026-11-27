@@ -26,7 +26,7 @@ func (u *webUI) browserCallLog() deviceCallLog {
 		if statefile.ReadJSON(filepath.Join(u.app.dir, "call-alerts.json"), &state) == nil {
 			state.recoverAnsweredHistory()
 			calls.observedMissed = state.ObservedMissed
-			calls.observedAnswered = state.ObservedAnswered
+			calls.observedIncoming = append(state.ObservedAnswered, state.ObservedRejected...)
 		}
 	}
 	return calls
@@ -125,9 +125,14 @@ func (u *webUI) callTasks(ctx context.Context) (object, error) {
 		tasks = append(tasks, task)
 	}
 	revision := ""
-	if log := u.browserCallLog(); len(log.observedAnswered) > 0 {
-		last := log.observedAnswered[len(log.observedAnswered)-1]
-		revision = fmt.Sprintf("%d:%d", last.At, last.Duration)
+	if log := u.browserCallLog(); len(log.observedIncoming) > 0 {
+		last := log.observedIncoming[0]
+		for _, entry := range log.observedIncoming[1:] {
+			if entry.At > last.At {
+				last = entry
+			}
+		}
+		revision = fmt.Sprintf("%d:%d:%d", last.At, last.Duration, last.Type)
 	}
 	return object{"tasks": tasks, "idleConfirmed": task.IdleConfirmed, "historyRevision": revision}, nil
 }

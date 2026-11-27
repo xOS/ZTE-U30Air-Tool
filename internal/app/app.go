@@ -37,6 +37,8 @@ type app struct {
 	temperatureError  string
 	charge            chargeControl
 	calls             callAlertControl
+	clientAlertSent   int64
+	clientAlertError  string
 }
 
 func (a *app) configPath() string   { return filepath.Join(a.dir, "config.json") }
@@ -59,6 +61,7 @@ func (a *app) saveLocked(config settings, clearKey bool) error {
 	config.Charging = a.config.Charging
 	config.Calls = a.config.Calls
 	config.AutoAnswer = a.config.AutoAnswer
+	config.AutoReject = a.config.AutoReject
 	config.ClientAlerts = a.config.ClientAlerts
 	if a.config.Key == "" && config.callPolicy().Enabled {
 		config.Calls = &callAlertPolicy{Enabled: true, Epoch: time.Now().UnixNano()}

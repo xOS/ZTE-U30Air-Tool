@@ -31,6 +31,50 @@ func TestZTEMissedWithoutAndroidRecordAndLateDeduplication(t *testing.T) {
 	}
 }
 
+func TestZTEAutomaticRejectIsOptInAndMutuallyExclusive(t *testing.T) {
+	a := &app{dir: t.TempDir(), config: settings{Server: defaultServer, AutoAnswer: true}}
+	if view, err := a.callAutomationSettings(nil, true); err != nil || view["enabled"] != false || view["autoAnswer"] != true {
+		t.Fatalf("unexpected reject default for existing configuration: %v %v", view, err)
+	}
+	called := 0
+	request := func(context.Context) (bool, error) { called++; return true, nil }
+	if a.requestCallAction(t.Context(), true, request) || called != 0 {
+		t.Fatal("disabled reject invoked the modem")
+	}
+	if view, err := a.callAutomationSettings(object{"enabled": true}, true); err != nil || view["autoAnswer"] != false || view["autoReject"] != true {
+		t.Fatalf("reject did not replace auto-answer: %v %v", view, err)
+	}
+	if a.requestAutomaticAnswer(t.Context(), request) || !a.requestCallAction(t.Context(), true, request) || called != 1 {
+		t.Fatal("both automatic actions could operate on one call")
+	}
+	if err := a.save(settings{Server: defaultServer}, false); err != nil {
+		t.Fatal(err)
+	}
+	var saved settings
+	if err := statefile.ReadJSON(a.configPath(), &saved); err != nil || !saved.AutoReject || saved.AutoAnswer {
+		t.Fatalf("Bark settings discarded the auto-reject preference: %v", err)
+	}
+	if view, err := a.callAutoAnswerSettings(object{"enabled": true}); err != nil || view["autoAnswer"] != true || view["autoReject"] != false {
+		t.Fatalf("answer did not replace auto-reject: %v %v", view, err)
+	}
+}
+
+func TestZTERejectedCallIsRecordedAfterRingingStops(t *testing.T) {
+	const start, number = int64(1795598469626), "+12025550123"
+	var state callDelivery
+	state.observeVoice(modemVoiceCall{state: "incoming", incoming: true, number: number}, start)
+	state.Incoming.RejectRequested = true
+	if len(state.ObservedRejected) != 0 {
+		t.Fatal("the request acknowledgement alone created a history entry")
+	}
+	state.observeVoice(modemVoiceCall{state: "idle"}, start+1000)
+	state.addIncomingRecord(incomingRecord{at: start, number: number, kind: 3})
+	if len(state.ObservedRejected) != 1 || state.ObservedRejected[0].Type != 5 || !state.Incoming.Ended ||
+		len(state.ObservedMissed) != 0 || len(state.Pending) != 2 || !state.Pending[1].Rejected {
+		t.Fatalf("confirmed rejection was duplicated or misclassified: %+v", state)
+	}
+}
+
 func TestZTEIncomingAnsweredQueuesTwoNotices(t *testing.T) {
 	const started = int64(1795522975856)
 	var state callDelivery

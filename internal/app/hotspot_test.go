@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -106,12 +107,15 @@ func TestMiFiExitReason(t *testing.T) {
 
 func TestClientArrivalNotification(t *testing.T) {
 	const mac = "02:11:22:33:44:55"
-	if got := zteArrivalMAC("<3>AP-STA-CONNECTED " + mac); got != mac {
-		t.Fatalf("connected MAC = %q", got)
+	if got := zteStationEvent("<3>AP-STA-CONNECTED " + mac); got.mac != mac || !got.connected {
+		t.Fatalf("connected event = %+v", got)
 	}
-	for _, packet := range []string{"PONG", "<3>AP-STA-DISCONNECTED " + mac, "<3>AP-STA-CONNECTED invalid"} {
-		if got := zteArrivalMAC(packet); got != "" {
-			t.Fatalf("non-arrival %q accepted: %s", packet, got)
+	if got := zteStationEvent("<3>AP-STA-DISCONNECTED " + mac); got.mac != mac || got.connected {
+		t.Fatalf("disconnected event = %+v", got)
+	}
+	for _, packet := range []string{"PONG", "<3>AP-STA-CONNECTED invalid"} {
+		if got := zteStationEvent(packet); got.mac != "" {
+			t.Fatalf("non-station event %q accepted: %+v", packet, got)
 		}
 	}
 	event := clientArrival{mac: mac, name: "Tablet", ip: "192.168.0.25", count: 3,
@@ -127,6 +131,84 @@ func TestClientArrivalNotification(t *testing.T) {
 	disabled := false
 	if (settings{ClientAlerts: &disabled}).clientAlertsEnabled() {
 		t.Fatal("explicitly disabled client alerts were enabled")
+	}
+}
+
+func TestZTEClientSnapshotDetectsArrivalWithoutHostapdEvent(t *testing.T) {
+	const old, joined = "02:11:22:33:44:55", "02:11:22:33:44:56"
+	status := "state=ENABLED\nnum_sta[0]=2"
+	replies := map[string]string{
+		"STA-FIRST":          old + "\nflags=[AUTH][ASSOC][AUTHORIZED]",
+		"STA-NEXT " + old:    joined + "\nflags=[AUTH][ASSOC][AUTHORIZED]",
+		"STA-NEXT " + joined: "",
+	}
+	request := func(cmd string) (string, error) {
+		if cmd == "STATUS" {
+			return status, nil
+		}
+		reply, ok := replies[cmd]
+		if !ok {
+			t.Fatalf("unexpected hostapd request %s", cmd)
+		}
+		return reply, nil
+	}
+	current, known := readZTEOnlineStations(request)
+	if !known || len(current) != 2 || len(zteNewStations(nil, current)) != 0 {
+		t.Fatalf("startup must seed the current online list without replaying arrivals: %v %v", current, known)
+	}
+	previous := map[string]bool{old: true}
+	if arrived := zteNewStations(previous, current); len(arrived) != 1 || arrived[0] != joined {
+		t.Fatalf("missed event not recovered from the live station list: %v", arrived)
+	}
+	previous[joined] = true
+	if arrived := zteNewStations(previous, current); len(arrived) != 0 {
+		t.Fatalf("hostapd event repeated by the snapshot: %v", arrived)
+	}
+	status = "state=ENABLED\nnum_sta[0]=3"
+	if partial, known := readZTEOnlineStations(request); known {
+		t.Fatalf("an incomplete enumeration was accepted: %v", partial)
+	}
+}
+
+func TestZTEClientArrivalIsDeliveredWithOnlineCount(t *testing.T) {
+	const mac = "02:11:22:33:44:55"
+	received := make(chan map[string]string, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var message map[string]string
+		if r.URL.Path != "/push" || json.NewDecoder(r.Body).Decode(&message) != nil {
+			http.Error(w, "invalid notice", http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":200}`))
+		received <- message
+	}))
+	defer server.Close()
+	ui := webUI{app: &app{client: server.Client(), config: settings{Server: server.URL, Key: "fixture", Device: "U30 Air"}}}
+	ui.clients.path = filepath.Join(t.TempDir(), "hosts")
+	if err := ui.clients.write(map[string]clientPreference{mac: {Name: "Tablet"}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	defer func() { cancel(); <-done }()
+	arrivals := make(chan clientArrival, 1)
+	go func() {
+		defer close(done)
+		ui.deliverClientArrivals(ctx, arrivals)
+	}()
+	arrivals <- clientArrival{mac: mac, ip: "192.168.0.21", count: 4, at: time.Now().Add(-5 * time.Second)}
+	select {
+	case notice := <-received:
+		if notice["title"] != "U30 Air · 新设备接入" || notice["group"] != clientAlertGroup {
+			t.Fatalf("unexpected notice: %+v", notice)
+		}
+		for _, detail := range []string{"当前在线设备：4 台", "Tablet", "192.168.0.21", mac} {
+			if !strings.Contains(notice["body"], detail) {
+				t.Errorf("notification lacks %q", detail)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("arrival did not reach the local Bark handler")
 	}
 }
 
