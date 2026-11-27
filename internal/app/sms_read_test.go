@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"local/zte-u30air-tool/internal/jsonvalue"
 	"local/zte-u30air-tool/internal/sms"
 )
 
@@ -138,5 +139,47 @@ func TestReadStateUsesEmbeddedSQLiteWithoutCLIBinary(t *testing.T) {
 	got, err := ui.app.db.Query("SELECT read,seen FROM sms ORDER BY _id;")
 	if err != nil || got != "1|1\n0|0\n0|0" {
 		t.Fatalf("unexpected message state: %q (%v)", got, err)
+	}
+}
+
+func TestDeleteSnapshotPreservesChangedLockedUnreadAndNewMessages(t *testing.T) {
+	sqlite, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 unavailable")
+	}
+	db := filepath.Join(t.TempDir(), "sms.db")
+	runSQL := func(sql string) string {
+		t.Helper()
+		output, err := exec.Command(sqlite, db, sql).CombinedOutput()
+		if err != nil {
+			t.Fatalf("fixture SQL: %v: %s", err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	runSQL("CREATE TABLE sms (_id INTEGER PRIMARY KEY,date INTEGER,address TEXT,body TEXT,type INTEGER,read INTEGER,locked INTEGER);" +
+		"INSERT INTO sms VALUES (1,10,'a','delete',1,1,0),(2,20,'b','changed',2,1,0),(3,30,'c','locked',1,1,1),(4,40,'d','unread',1,0,0);")
+	ui := &webUI{app: &app{db: sms.DB{Tool: sqlite, Path: db}}}
+	ui.command = func(_ context.Context, tool string, args ...string) ([]byte, error) {
+		if tool != "/system/bin/content" || args[2] != "content://sms" {
+			t.Fatalf("invalid provider call: %s %v", tool, args)
+		}
+		runSQL("DELETE FROM sms WHERE " + args[len(args)-1] + ";")
+		return nil, nil
+	}
+	preview, err := ui.previewDelete()
+	if err != nil || preview["count"] != 2 {
+		t.Fatalf("preview: %v %v", preview, err)
+	}
+	token := jsonvalue.Text(preview["token"])
+	runSQL("UPDATE sms SET body='updated' WHERE _id=2; INSERT INTO sms VALUES (5,50,'e','new',1,1,0);")
+	result, err := ui.deleteRead(context.Background(), token)
+	if err != nil || result["deleted"] != 1 {
+		t.Fatalf("delete: %v %v", result, err)
+	}
+	if _, err := ui.deleteRead(context.Background(), token); err == nil {
+		t.Fatal("reused delete preview accepted")
+	}
+	if rows := runSQL("SELECT group_concat(_id,',') FROM sms;"); rows != "2,3,4,5" {
+		t.Fatalf("remaining rows: %s", rows)
 	}
 }

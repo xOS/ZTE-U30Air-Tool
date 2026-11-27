@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -188,5 +189,103 @@ func TestChargeNoticeRetriesUntilAcknowledged(t *testing.T) {
 	}
 	if push["group"] != "ZTE-U30Air-Tool 充电" || push["title"] != "测试设备 · 已暂停充电 · 外部供电" || push["body"] != "当前电量：80%" {
 		t.Fatalf("unexpected Bark content: %v", push)
+	}
+}
+
+func TestZTEChargeVoteUsesOnlyItsOwnVoter(t *testing.T) {
+	stock := "FCC: ADB_SETTING_VOTER:\t en=1 v=0\nFCC: effective=ADB_SETTING_VOTER type=Min v=0"
+	for _, test := range []struct {
+		state         string
+		paused, known bool
+	}{
+		{"", false, false},
+		{stock, false, true},
+		{stock + "\nFCC: ZTE_VOTER_LIGHT_CHG:\t en=0 v=0", false, true},
+		{stock + "\nFCC: ZTE_VOTER_LIGHT_CHG:\t en=1 v=0", true, true},
+	} {
+		if paused, known := zteReadChargeVote(test.state); paused != test.paused || known != test.known {
+			t.Errorf("unexpected vote (%t, %t) for %q", paused, known, test.state)
+		}
+	}
+}
+
+func TestBatteryAlertsThresholdsAndDeduplication(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		if r.URL.Path != "/push" || request["group"] != "ZTE-U30Air-Tool 电量" ||
+			!strings.Contains(request["body"], "电池温度") || !strings.Contains(request["body"], "电压") {
+			t.Errorf("incomplete battery push: %v", request)
+		}
+		calls.Add(1)
+		writeJSON(w, http.StatusOK, object{"code": 200})
+	}))
+	defer server.Close()
+
+	a := &app{client: server.Client(), dir: t.TempDir(), config: settings{
+		Server: server.URL, Key: "fixture", Device: "测试设备", Battery: defaultBatteryPolicy,
+	}}
+	var state batteryCheckpoint
+	check := func(level float64, pushes int32) {
+		t.Helper()
+		var err error
+		state, err = a.batteryCycle(object{"percent": level, "mv": 4050.0, "celsius": 27.8}, a.config, state)
+		if err != nil || calls.Load() != pushes {
+			t.Fatalf("%.0f%%: %d pushes, expected %d, err=%v", level, calls.Load(), pushes, err)
+		}
+	}
+	check(19, 0)
+	if err := a.saveBatteryPolicy(object{"enabled": true, "low": 20, "high": 100}); err != nil {
+		t.Fatal(err)
+	}
+	if a.config.Enabled {
+		t.Fatal("battery alert enabled SMS forwarding")
+	}
+	check(20, 0)
+	check(19, 1)
+	check(18, 1)
+	check(20, 1)
+	check(19, 2)
+	check(100, 3)
+	check(100, 3)
+	if err := a.saveBatteryPolicy(object{"enabled": true, "low": 20, "high": 80}); err != nil {
+		t.Fatal(err)
+	}
+	check(79, 3)
+	check(80, 4)
+	if err := a.saveBatteryPolicy(object{"enabled": true, "low": 95, "high": 80}); err == nil {
+		t.Fatal("invalid thresholds accepted")
+	}
+}
+
+func TestBatteryTemperatureNoticesEscalateAndRearm(t *testing.T) {
+	var titles []string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var message object
+		if err := json.NewDecoder(r.Body).Decode(&message); err != nil {
+			t.Error(err)
+		}
+		titles = append(titles, stockText(message, "title"))
+		writeJSON(w, http.StatusOK, object{"code": 200})
+	}))
+	defer server.Close()
+	a := &app{client: server.Client()}
+	config := settings{Device: "U30 Air", Key: "fixture", Server: server.URL}
+	policy := defaultBatteryIndicator
+	policy.Enabled = false // Turning off the LED does not disable Bark.
+	var current batteryCheckpoint
+	for _, temp := range []float64{44, 45, 47, 50, 49, 48, 44, 43, 45} {
+		next, err := a.temperatureCycle(object{"celsius": temp}, config, policy, current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current = next
+	}
+	if len(titles) != 3 || !strings.Contains(titles[0], "高温") || !strings.Contains(titles[1], "临界") ||
+		!strings.Contains(titles[2], "高温") || current.TemperatureLastSent == 0 {
+		t.Fatalf("unexpected heat alerts: %v", titles)
 	}
 }

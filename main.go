@@ -1,4 +1,4 @@
-// Retain the original root build entry point. The documented command is cmd/kt-m3a-tool.
+// Keep the root build entry point alongside cmd/zte-u30air-tool.
 package main
 
 import "local/zte-u30air-tool/internal/app"

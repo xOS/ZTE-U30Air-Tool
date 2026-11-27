@@ -56,6 +56,22 @@ function translate(s) {
 const app = document.getElementById('app');
 const release = typeof m3aRelease === 'string' ? m3aRelease : '';
 
+if (zteFirmware) {
+  document.documentElement.dataset.deviceFirmware = 'zte-u30air';
+  const updateButtons = new Set(['检查系统更新', '上传并升级固件', '升级固件']);
+  const hide = element => element.style.setProperty('display', 'none', 'important');
+  const hideFirmwareControls = () => {
+    for (const field of app.querySelectorAll('#firmware-file')) hide(field.closest('label') || field);
+    for (const button of app.querySelectorAll('#log-firmware-upload, .advanced-actions button')) {
+      if (button.id === 'log-firmware-upload' || updateButtons.has(button.textContent.trim())) hide(button);
+    }
+  };
+  if (app) {
+    hideFirmwareControls();
+    new MutationObserver(hideFirmwareControls).observe(app, {childList: true, subtree: true});
+  }
+}
+
 function sidebarFooter(footer) {
   if (footer.textContent !== projectName) footer.textContent = projectName;
 }

@@ -3,34 +3,9 @@ package app
 import (
 	"testing"
 	"time"
+
+	"local/zte-u30air-tool/internal/jsonvalue"
 )
-
-func TestBarkCombinedAddress(t *testing.T) {
-	config := settings{Server: "https://example.net/bark", Key: "fixture-device"}
-	server, key, err := splitBarkURL(config.address())
-	if err != nil || server != config.Server || key != config.Key {
-		t.Fatalf("custom path did not round trip")
-	}
-	for _, invalid := range []string{"http://example.net/key", "https://example.net", "https://example.net/a%2Fb", "https://example.net/key?title=sample"} {
-		if _, _, err := splitBarkURL(invalid); err == nil {
-			t.Errorf("accepted invalid address %q", invalid)
-		}
-	}
-	server, key, err = splitBarkURL("")
-	if err != nil || server != defaultServer || key != "" {
-		t.Fatal("blank address did not clear the key")
-	}
-
-	a := &app{dir: t.TempDir(), config: config}
-	update := object{"barkURL": "https://other.example/bark/new-device", "interval": "15"}
-	if err := a.applySettings(update); err != nil || a.config.address() != update["barkURL"] {
-		t.Fatal("failed to save the combined address")
-	}
-	update["barkURL"] = ""
-	if err := a.applySettings(update); err != nil || a.config.Key != "" {
-		t.Fatal("failed to clear the combined address")
-	}
-}
 
 func TestRegistryUsesServingRegistrationAndDoesNotInventQCI(t *testing.T) {
 	data := `Phone Id=0
@@ -133,5 +108,214 @@ func TestZTEOverviewReturnsQoSAsSoonAsModemResponds(t *testing.T) {
 	}
 	if _, found := radio["internetQoS"]; found {
 		t.Fatal("overview mutated the cached network snapshot")
+	}
+}
+
+func TestCellularStatusUsesFactoryLinkAndMode(t *testing.T) {
+	for _, test := range []struct {
+		raw     object
+		state   string
+		network string
+	}{
+		{object{"internet_conn": "0", "mode_info": "NR SA| old reading"}, "disconnected", ""},
+		{object{"internet_conn": 2}, "connected", "4G"},
+		{object{"internet_conn": "3", "mode_info": "NR SA| ssrsrp:-79"}, "connected", "5G SA"},
+		{object{"internet_conn": "3", "mode_info": "NR NSA | data"}, "connected", "5G NSA"},
+		{object{"internet_conn": "4"}, "wifi", ""},
+		{object{"airplane_state": "1", "internet_conn": "3"}, "airplane", ""},
+		{object{}, "", ""},
+	} {
+		state := cellularStatus(test.raw)
+		if jsonvalue.Text(state["state"]) != test.state || jsonvalue.Text(state["network"]) != test.network {
+			t.Errorf("incorrect cellular status for %v: %v", test.raw, state)
+		}
+	}
+}
+
+func TestHotspotStatusUsesActiveChannelAndPreservesSSID(t *testing.T) {
+	status := parseHotspotStatus("state=ENABLED\r\nfreq=5745\nchannel=149\nssid[0]=测试设备=WiFi \nieee80211ax=1\nieee80211n=1\nieee80211ac=1\n")
+	if status["state"] != "ENABLED" || status["freq"] != 5745 || status["channel"] != 149 ||
+		status["ssid"] != "测试设备=WiFi " || status["standard"] != "Wi-Fi 6" {
+		t.Fatalf("incorrect active Wi-Fi status: %v", status)
+	}
+	if disabled := parseHotspotStatus("state=DISABLED\nfreq=0\n"); disabled["state"] != "DISABLED" || disabled["freq"] != nil {
+		t.Fatalf("disabled Wi-Fi should not report a frequency: %v", disabled)
+	}
+}
+
+func TestHotspotSecurityDistinguishesActiveEncryptionModes(t *testing.T) {
+	const header = "bssid=02:12:34:56:78:9a\nssid=测试设备\n"
+	for _, test := range []struct{ config, want string }{
+		{header + "wpa=2\nkey_mgmt=WPA-PSK SAE\npassphrase=ignored\n", "WPA2/WPA3"},
+		{header + "wpa=2\nkey_mgmt=WPA-PSK\n", "WPA2"},
+		{header + "wpa=2\nkey_mgmt=SAE\n", "WPA3"},
+		{header + "wpa=3\nkey_mgmt=WPA-PSK\n", "WPA/WPA2"},
+		{header + "wpa=2\nkey_mgmt=OWE\n", "OWE"},
+		{header, "开放"},
+		{"FAIL\n", ""},
+	} {
+		if got := hotspotSecurity(test.config); got != test.want {
+			t.Errorf("hotspot security = %q, want %q", got, test.want)
+		}
+	}
+}
+
+func TestTrafficQuotaUsesOnlyActiveLimits(t *testing.T) {
+	status := trafficUsage(object{
+		"used_flow_today":        "1911",
+		"used_flow_cur":          "512",
+		"used_flow":              "2222",
+		"used_flow_all":          "4022",
+		"traffic_cal_start":      1706400789005,
+		"daily_package_enable":   "0",
+		"daily_package":          "1024",
+		"monthly_package_enable": "1",
+		"monthly_package":        "4194304",
+	})
+	if nested(status, "daily.usedMB") != 1911.0 || nested(status, "daily.unlimited") != true ||
+		nested(status, "daily.limitMB") != nil || nested(status, "monthly.usedMB") != 2222.0 ||
+		nested(status, "monthly.limitMB") != 4194304.0 ||
+		status["totalMB"] != 4022.0 || status["startedAt"] != int64(1706400789005) {
+		t.Fatalf("unexpected traffic usage data: %v", status)
+	}
+}
+
+func TestTrafficDoesNotUseLegacyOrSentinelCountersForCalendarUsage(t *testing.T) {
+	status := trafficUsage(object{
+		"used_flow_cur":          "320",
+		"used_flow_today":        "2147483647",
+		"used_flow_all":          "-1",
+		"monthly_package_enable": "1",
+		"monthly_package":        "0",
+	})
+	if nested(status, "monthly.usedMB") != nil || nested(status, "daily.usedMB") != nil ||
+		nested(status, "monthly.limitMB") != nil || status["totalMB"] != nil {
+		t.Fatalf("invalid or differently scoped counters were shown as calendar usage: %v", status)
+	}
+}
+
+func TestConnectionDetailsUsesTheActiveHotspotBand(t *testing.T) {
+	for _, tt := range []struct {
+		wifi object
+		want int
+	}{
+		{object{"freq": 5745, "state": "ENABLED"}, 2},
+		{object{"freq": 2412, "state": "ENABLED"}, 1},
+		{object{"freq": 5745, "state": "DISABLED"}, 0},
+		{object{"state": "ENABLED"}, 0},
+	} {
+		raw := object{"band": "78", "wifi_hz": 3 - tt.want}
+		updateZTEDashboardBand(raw, tt.wifi)
+		view := dashboard(raw, object{})
+		if stockInt(view, "wifi_hz") != tt.want || nested(view, "wifi.band") != tt.want || view["band"] != "78" {
+			t.Fatalf("inconsistent Wi-Fi and cellular bands for %v: %v", tt.wifi, view)
+		}
+	}
+}
+
+func TestDashboardBatteryDistinguishesChargingAndPower(t *testing.T) {
+	for _, test := range []struct {
+		state    string
+		charging bool
+	}{
+		{"Charging", true},
+		{"Full", false},
+		{"Discharging", false},
+		{"Not charging", false},
+	} {
+		view := dashboard(object{"e_q": 42, "charge_state": "1"}, object{
+			"percent": 100.0, "state": test.state, "power": []string{"usb"},
+		})
+		if nested(view, "battery.charging") != test.charging ||
+			nested(view, "battery.state") != test.state || view["e_q"] != 100.0 {
+			t.Errorf("incorrect state for %s: %v", test.state, view["battery"])
+		}
+	}
+}
+
+func TestReconcileAuthorizedHotspotStations(t *testing.T) {
+	const phone = "42:6c:e1:9e:18:ef"
+	const watch = "fa:aa:dd:73:81:27"
+	const unknown = "5a:79:a1:d0:ab:44"
+	report := phone + "\nflags=[AUTH][ASSOC][AUTHORIZED]\n" + watch +
+		"\nflags=[AUTH][ASSOC]\n" + unknown + "\nflags=[AUTH][ASSOC][AUTHORIZED]\n"
+	history := []any{object{"name": "Phone", "mac": phone}, object{"name": "Watch", "mac": watch}}
+	current := []any{object{"name": "Watch", "mac": watch, "iface": hotspotAP}}
+	online, offline := reconcileStations(current, history, authorizedStations(report), map[string]string{
+		phone: "192.168.43.52", watch: "192.168.43.156",
+	})
+	if len(online) != 2 || len(offline) != 1 || asObject(online[0])["name"] != "Phone" ||
+		asObject(online[0])["ipv4"] != "192.168.43.52" || asObject(online[1])["ipv4"] != "" ||
+		asObject(offline[0])["mac"] != watch {
+		t.Fatalf("inconsistent device lists: %v / %v", online, offline)
+	}
+}
+
+func TestHotspotStatusDecodesEscapedSSIDBytes(t *testing.T) {
+	for _, test := range []struct{ value, want string }{
+		{`\xe5\x96\xb5\xe5\x96\xb5`, "喵喵"},
+		{`WiFi=\\"\x41 `, "WiFi=\\\"A "},
+		{`WiFi\\x41`, `WiFi\x41`},
+		{`Wifi\xc3\xzz`, `Wifi\xc3\xzz`},
+	} {
+		status := parseHotspotStatus("state=ENABLED\nssid[0]=" + test.value + "\n")
+		if status["ssid"] != test.want {
+			t.Errorf("SSID for %q = %q; want %q", test.value, status["ssid"], test.want)
+		}
+	}
+}
+
+func TestQoSPresetsAreReadOnly(t *testing.T) {
+	for _, command := range []string{"AT+CGEQOSRDP", "AT+CGEQOSRDP=1", "AT+C5GQOSRDP=?", "AT+C5GREG?"} {
+		if !radioQuery.MatchString(command) {
+			t.Errorf("read-only preset rejected: %s", command)
+		}
+	}
+	for _, command := range []string{"AT+C5GQOS=1,9", "AT+CGDCONT=1", "AT+CSQ;AT+CFUN=0"} {
+		if radioQuery.MatchString(command) {
+			t.Errorf("write command allowed: %s", command)
+		}
+	}
+}
+
+func TestMediaTekQoSResponse(t *testing.T) {
+	rows := parseATQoS("+C5GEQOSRDP: 1,9,,,,,2000000,200000\n+C5GEQOSRDP: 2,5,,,,,30000,30000\nOK")
+	if len(rows) != 2 || rows[0]["kind"] != "5QI" || rows[0]["context"] != "1" || rows[0]["value"] != 9 || rows[1]["value"] != 5 {
+		t.Fatalf("unexpected QoS response: %v", rows)
+	}
+}
+
+func TestInternetQoSUsesActiveAPN(t *testing.T) {
+	qos := parseATQoS("+C5GQOSRDP:11,5,0,0,0,0,314000,104000,0\r\n" +
+		"+C5GQOSRDP:1,9,0,0,0,0,4000000,4000000,0\r\nOK")
+	if len(qos) != 2 {
+		t.Fatalf("unexpected modem response: %v", qos)
+	}
+	qos[0]["apn"], qos[1]["apn"] = "ims", "ctiot"
+	got := internetQoS(object{"c_apn": "CTIOT", "5qi": "5"}, qos, "NR")
+	if got["value"] != 9 || got["ambrDownKbps"] != uint64(4_000_000) || got["ambrUpKbps"] != uint64(4_000_000) {
+		t.Fatalf("incorrect Internet QoS: %v", got)
+	}
+	if otherAPN := internetQoS(object{"c_apn": "new-internet"}, qos, "NR"); otherAPN != nil {
+		t.Fatalf("old QoS was reported for a different APN: %v", otherAPN)
+	}
+	got = internetQoS(object{"c_apn": "ctiot", "qci": "8"}, qos, "LTE")
+	if got["kind"] != "QCI" || got["value"] != 8 || got["ambrDownKbps"] != nil {
+		t.Fatalf("invalid fallback from NR to LTE: %v", got)
+	}
+}
+
+func TestQoSBitRatesPreserveDirectionAndIgnoreUnknownValues(t *testing.T) {
+	qos := parseATQoS("+CGEQOSRDP:3,8,0,0,0,0,140000,21000\n" +
+		"+CGEQOSRDP:4,7,100,200,300,400,0,4294967295\n" +
+		"+C5GQOSRDP:5,255\nOK")
+	if len(qos) != 3 || qos[0]["kind"] != "QCI" ||
+		qos[0]["ambrDownKbps"] != uint64(140000) || qos[0]["ambrUpKbps"] != uint64(21000) {
+		t.Fatalf("incorrect AMBR conversion: %v", qos)
+	}
+	for _, bearer := range qos[1:] {
+		if bearer["ambrDownKbps"] != nil || bearer["ambrUpKbps"] != nil {
+			t.Fatalf("guessed an AMBR value: %v", bearer)
+		}
 	}
 }

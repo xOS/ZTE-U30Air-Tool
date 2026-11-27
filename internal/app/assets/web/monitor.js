@@ -2494,6 +2494,44 @@ function phoneDialog(onChange) {
   };
 }
 
+function callAutoAnswerControl() {
+  const control = document.createElement('input');
+  control.type = 'checkbox';
+  control.setAttribute('role', 'switch');
+  control.disabled = true;
+  const feedback = document.createElement('output');
+  feedback.className = 'field-note';
+  feedback.setAttribute('aria-live', 'polite');
+  const section = document.createElement('section');
+  section.append(switchRow('来电自动接听', control), feedback);
+  let enabled = false, saving = false;
+  const apply = data => {
+    enabled = data.enabled === true;
+    control.checked = enabled;
+  };
+  readCard(section, 'calls/auto-answer', data => {
+    if (saving) return;
+    apply(data);
+    control.disabled = false;
+    setText(feedback, '');
+  }, feedback);
+  control.addEventListener('change', async () => {
+    if (saving) return;
+    saving = control.disabled = true;
+    const desired = control.checked;
+    try {
+      apply(await (await post('calls/auto-answer', {enabled:desired})).json());
+      setText(feedback, enabled ? '自动接听已开启' : '自动接听已关闭');
+    } catch (error) {
+      control.checked = enabled;
+      setText(feedback, error.message);
+    } finally {
+      saving = control.disabled = false;
+    }
+  });
+  return section;
+}
+
 function callHistoryPanel() {
   const section = document.createElement('section');
   section.className = 'panel m3a-call-history';
@@ -2523,7 +2561,9 @@ function callHistoryPanel() {
   taskFooter.append(taskStatus, emergencyHangup);
   const alertStatus = document.createElement('p');
   alertStatus.className = 'field-note';
-  taskRows.append(taskList, taskFooter, alertStatus);
+  taskRows.append(taskList, taskFooter);
+  if (zte) taskRows.append(callAutoAnswerControl());
+  taskRows.append(alertStatus);
   let taskTimer, taskReading = false, taskEnding = false;
   const phone = phoneDialog(() => void loadTasks());
   const launch = actionButton('拨号');

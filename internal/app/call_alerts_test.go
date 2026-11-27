@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"local/zte-u30air-tool/internal/statefile"
 )
 
 func TestZTEMissedWithoutAndroidRecordAndLateDeduplication(t *testing.T) {
@@ -219,5 +221,95 @@ func TestCallWorkerDeliversNewEvents(t *testing.T) {
 	}
 	if attempts.Load() != 3 {
 		t.Fatalf("unexpected Bark attempts: %d", attempts.Load())
+	}
+}
+
+func TestAutoAnswerWorksWithoutBarkAndPersists(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	a := &app{dir: t.TempDir(), config: settings{Server: defaultServer}}
+	a.calls.wake = make(chan struct{}, 1)
+	if state, err := a.callAutoAnswerSettings(nil); err != nil || state["enabled"] != false {
+		t.Fatalf("auto-answer did not default to off: %v (%v)", state, err)
+	}
+	if _, err := a.callAutoAnswerSettings(object{"enabled": "true"}); err == nil {
+		t.Fatal("accepted a non-boolean setting")
+	}
+	started, stopped, ready := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	events := make(chan callSignal, 8)
+	answers := make(chan struct{}, 8)
+	db := deviceCallLog{
+		zte: true,
+		run: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			if name != getpropPath {
+				return nil, fmt.Errorf("unexpected command %s", name)
+			}
+			close(ready)
+			return []byte("Asia/Shanghai"), nil
+		},
+		voice: func(context.Context) (modemVoiceCall, bool) { return modemVoiceCall{state: "active"}, true },
+		answer: func(context.Context) (bool, error) {
+			answers <- struct{}{}
+			return true, nil
+		},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.callWorker(ctx, db, nil, func(listener context.Context) <-chan callSignal {
+			close(started)
+			go func() {
+				<-listener.Done()
+				close(stopped)
+			}()
+			return events
+		})
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	wait := func(ch <-chan struct{}, message string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatal(message)
+		}
+	}
+	wait(ready, "worker did not initialize")
+	select {
+	case <-started:
+		t.Fatal("default-off auto-answer started listening without Bark")
+	default:
+	}
+	if state, err := a.callAutoAnswerSettings(object{"enabled": true}); err != nil || state["enabled"] != true {
+		t.Fatalf("auto-answer required Bark: %v (%v)", state, err)
+	}
+	if err := a.save(settings{Server: defaultServer, Device: "U30 Air"}, false); err != nil {
+		t.Fatal(err)
+	}
+	var disk settings
+	if err := statefile.ReadJSON(a.configPath(), &disk); err != nil || !disk.AutoAnswer {
+		t.Fatalf("auto-answer lost its persisted setting: %v", err)
+	}
+	wait(started, "auto-answer did not start the listener")
+	first := callSignal{ringing: true, at: time.Now().UnixMilli()}
+	events <- first
+	wait(answers, "incoming call did not request an answer")
+	events <- first
+	select {
+	case <-answers:
+		t.Fatal("duplicate ring repeated the answer request")
+	case <-time.After(75 * time.Millisecond):
+	}
+	events <- callSignal{answered: true, at: time.Now().UnixMilli()}
+	events <- callSignal{ringing: true, at: time.Now().UnixMilli()}
+	wait(answers, "later incoming call was not answered")
+	if state, err := a.callAutoAnswerSettings(object{"enabled": false}); err != nil || state["enabled"] != false {
+		t.Fatalf("auto-answer did not turn off: %v (%v)", state, err)
+	}
+	wait(stopped, "default call listener did not stop when both features were off")
+	if a.requestAutomaticAnswer(ctx, db.answer) {
+		t.Fatal("an in-flight ring passed the disabled policy")
 	}
 }

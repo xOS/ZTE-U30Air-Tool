@@ -1,6 +1,16 @@
 package app
 
-import "testing"
+import (
+	"context"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"local/zte-u30air-tool/internal/statefile"
+)
 
 func TestBootDHCPGatewayPrefersSavedMiFiGateway(t *testing.T) {
 	if got := bootDHCPGateway("192.168.43.1/24", "192.168.5.1"); got != "192.168.5.1/24" {
@@ -26,5 +36,62 @@ func TestHotspotDHCPRange(t *testing.T) {
 				t.Fatalf("range = %q, error = %v", got, err)
 			}
 		})
+	}
+}
+
+func TestPrepareZTEDHCPUsesSavedGatewayAndLeaseHours(t *testing.T) {
+	props := map[string]string{"sGateway": "192.168.8.1", "sSubnetMask": "255.255.255.0", "DHCPLeaseTime": "4",
+		"sStartIP": "192.168.8.10", "sEndIP": "192.168.8.96"}
+	run := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		return []byte(props[args[0][len("persist.sys.tetherconfig."):]]), nil
+	}
+	path := filepath.Join(t.TempDir(), "pool.conf")
+	if err := prepareZTEDHCP(t.Context(), run, path); err != nil {
+		t.Fatal(err)
+	}
+	if value := statefile.ReadText(path); value != "dhcp-range=192.168.8.10,192.168.8.96,255.255.255.0,14400s" {
+		t.Fatalf("unexpected pool: %q", value)
+	}
+}
+
+func TestZTEConnectedDevicesManualIPv4UsesActiveBridge(t *testing.T) {
+	addr, subnet, err := net.ParseCIDR("192.168.0.1/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	subnet.IP = addr.To4()
+	settings := zteStaticIPv4Settings(object{"dhcp_start": "192.168.0.2", "dhcp_end": "192.168.0.253"}, subnet)
+	if settings["gateway"] != "192.168.0.1" || settings["dns"] != settings["gateway"] ||
+		settings["mask"] != "255.255.255.0" || settings["poolEnd"] != "192.168.0.253" {
+		t.Fatalf("unexpected manual configuration: %v", settings)
+	}
+	settings = zteStaticIPv4Settings(object{"dhcp_start": "192.168.43.2", "dhcp_end": "192.168.43.253"}, subnet)
+	if settings["poolStart"] != nil || settings["poolEnd"] != nil {
+		t.Fatalf("stale pool exposed: %v", settings)
+	}
+}
+
+func TestClientHostsFile(t *testing.T) {
+	c := clientSettings{path: filepath.Join(t.TempDir(), "dhcp-hosts")}
+	state := map[string]clientPreference{"02:01:02:03:04:05": {Name: "客厅设备", FixedIP: "192.168.43.50"}}
+	legacy := "02:01:02:03:04:05,192.168.43.50\n# ZTE-U30Air-Tool 02:01:02:03:04:05 {\"name\":\"客厅设备\",\"fixedIP\":\"192.168.43.50\"}\n"
+	if err := os.WriteFile(c.path, []byte(legacy), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.read()["02:01:02:03:04:05"]; got != state["02:01:02:03:04:05"] {
+		t.Fatalf("legacy reservation lost: %+v", got)
+	}
+	if err := c.write(state); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(c.path)
+	if err != nil || !strings.Contains(string(raw), "02:01:02:03:04:05,192.168.43.50\n") || !strings.Contains(string(raw), clientRecordPrefix) || c.read()["02:01:02:03:04:05"] != state["02:01:02:03:04:05"] {
+		t.Fatalf("unexpected reservations file: %v", err)
+	}
+	subnet := &net.IPNet{IP: net.ParseIP("192.168.43.1"), Mask: net.CIDRMask(24, 32)}
+	for ip, want := range map[string]bool{"192.168.43.0": false, "192.168.43.1": false, "192.168.43.50": true, "192.168.43.255": false, "192.168.44.50": false} {
+		if got := validClientIP(netip.MustParseAddr(ip), subnet); got != want {
+			t.Errorf("%s: %v", ip, got)
+		}
 	}
 }

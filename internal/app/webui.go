@@ -40,9 +40,6 @@ var refreshDOMJS []byte
 //go:embed assets/web/monitor.js
 var monitorJS []byte
 
-//go:embed assets/web/zte-firmware-block.js
-var zteFirmwareBlockJS []byte
-
 type webUI struct {
 	app             *app
 	assets          string
@@ -264,10 +261,8 @@ func (u *webUI) static(w http.ResponseWriter, r *http.Request) {
 	case "/bark-labels.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = fmt.Fprintf(w, "const m3aRelease = %s;\n", strconv.Quote(u.release))
-		if u.stock.zte != nil {
-			_, _ = w.Write(zteFirmwareBlockJS)
-		}
+		_, _ = fmt.Fprintf(w, "const m3aRelease = %s;\nconst zteFirmware = %t;\n",
+			strconv.Quote(u.release), u.stock.zte != nil)
 		_, _ = w.Write(labelsJS)
 	case "/zte-refresh-dom.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
@@ -399,6 +394,12 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			err = u.app.setCallAlertPolicy(input)
 		}
 		data = u.app.callAlertStatus()
+	case "/v1/calls/auto-answer":
+		if u.stock.zte == nil {
+			err = fmt.Errorf("当前设备不支持自动接听")
+		} else {
+			data, err = u.app.callAutoAnswerSettings(input)
+		}
 	case "/v1/calls/history":
 		calls := u.browserCallLog()
 		data, err = calls.history(r.Context(), input)

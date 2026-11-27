@@ -2,9 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +81,7 @@ func (d *callDelivery) recordRing(ring ringingCall, now int64) bool {
 
 type callAlertControl struct {
 	mu                                 sync.Mutex
+	answerMu                           sync.Mutex
 	wake                               chan struct{}
 	ready                              bool
 	pending                            int
@@ -138,6 +142,48 @@ func (a *app) setCallAlertPolicy(input object) error {
 	return nil
 }
 
+func (a *app) callAutoAnswerSettings(input object) (object, error) {
+	if value, changed := input["enabled"]; changed {
+		enabled, ok := value.(bool)
+		if !ok {
+			return nil, fmt.Errorf("自动接听开关无效")
+		}
+		a.calls.answerMu.Lock()
+		defer a.calls.answerMu.Unlock()
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.config.AutoAnswer != enabled {
+			next := a.config
+			next.AutoAnswer = enabled
+			if err := statefile.SaveJSON(a.configPath(), next); err != nil {
+				return nil, fmt.Errorf("无法保存自动接听设置")
+			}
+			a.config = next
+			a.calls.signal()
+		}
+		return object{"enabled": enabled}, nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return object{"enabled": a.config.AutoAnswer}, nil
+}
+
+func (a *app) requestAutomaticAnswer(ctx context.Context, answer func(context.Context) (bool, error)) bool {
+	a.calls.answerMu.Lock()
+	defer a.calls.answerMu.Unlock()
+	a.mu.Lock()
+	enabled := a.config.AutoAnswer
+	a.mu.Unlock()
+	if !enabled || ctx.Err() != nil {
+		return false
+	}
+	sent, err := answer(ctx)
+	if err != nil {
+		log.Printf("自动接听失败：%v", err)
+	}
+	return sent
+}
+
 func (a *app) sendCallNotice(ctx context.Context, config settings, notice callNotice, loc *time.Location) error {
 	kind := "来电"
 	if notice.Missed {
@@ -178,9 +224,10 @@ func readDeviceTimeZone(ctx context.Context, run commandFunc) *time.Location {
 func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan struct{}, watch func(context.Context) <-chan callSignal) {
 	path := filepath.Join(a.dir, "call-alerts.json")
 	var state callDelivery
+	var stateErr error
 	if err := statefile.ReadJSON(path, &state); err != nil {
-		a.calls.report(state, fmt.Errorf("无法读取来电通知进度"))
-		return
+		stateErr = fmt.Errorf("无法读取来电通知进度")
+		state = callDelivery{}
 	}
 	bootID := statefile.ReadText("/proc/sys/kernel/random/boot_id")
 	dirty := state.BootID != bootID && state.Policy.Enabled
@@ -198,6 +245,14 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 	var completed *sendResult
 	var sending bool
 	var nextRing, nextMissed, nextSend time.Time
+	var autoAnswer, answerRequested bool
+	var nextAnswer time.Time
+	tryAnswer := func() {
+		if autoAnswer && !answerRequested && !time.Now().Before(nextAnswer) {
+			answerRequested = a.requestAutomaticAnswer(ctx, db.answer)
+			nextAnswer = time.Now().Add(time.Second)
+		}
+	}
 	var ringGuardUntil time.Time
 	var signal *callSignal
 	var signals <-chan callSignal
@@ -217,22 +272,33 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 		config := a.config
 		a.mu.Unlock()
 		policy := config.callPolicy()
+		if stateErr != nil {
+			policy.Enabled = false
+		}
 		if state.Policy != policy {
 			state = callDelivery{Policy: policy, BootID: bootID}
-			dirty = true
+			dirty = stateErr == nil
 			nextRing, nextMissed, nextSend = time.Time{}, time.Time{}, time.Time{}
 			retry = 0
 			ringErr, logErr, pushErr = nil, nil, nil
 			ringGuardUntil, signal = time.Time{}, nil
 		}
-		if policy.Enabled && stopSignals == nil && watch != nil {
+		if enabled := config.AutoAnswer && db.answer != nil; enabled != autoAnswer {
+			autoAnswer, answerRequested, nextAnswer = enabled, false, time.Time{}
+			if enabled {
+				nextRing = time.Time{}
+			}
+		}
+		watching := policy.Enabled || autoAnswer
+		if watching && stopSignals == nil && watch != nil {
 			var listening context.Context
 			listening, stopSignals = context.WithCancel(ctx)
 			signals = watch(listening)
 		}
-		if !policy.Enabled && stopSignals != nil {
+		if !watching && stopSignals != nil {
 			stopSignals()
 			stopSignals, signals = nil, nil
+			signal = nil
 		}
 		now := time.Now()
 		if completed != nil {
@@ -257,28 +323,36 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 			}
 			completed = nil
 		}
-		if policy.Enabled && signal != nil {
+		if watching && signal != nil {
 			ring := ringingCall{active: signal.ringing}
 			if ring.active {
-				details, err := readRingingDetails(ctx, db.run)
-				if err == nil {
-					ring.number = details.number
+				if policy.Enabled {
+					details, err := readRingingDetails(ctx, db.run)
+					if err == nil {
+						ring.number = details.number
+					}
 				}
 				// The event is authoritative even when the state RPC still
 				// reports idle on this firmware.
 				ringGuardUntil = now.Add(8 * time.Second)
 			} else {
 				ringGuardUntil = time.Time{}
+				answerRequested, nextAnswer = false, time.Time{}
 			}
-			if db.zte && signal.answered && state.Incoming.At != 0 && !state.Incoming.Ended {
-				dirty = state.observeVoice(modemVoiceCall{state: "active", incoming: true}, signal.at) || dirty
-			} else if state.recordRing(ring, signal.at) {
-				dirty = true
+			if policy.Enabled {
+				if db.zte && signal.answered && state.Incoming.At != 0 && !state.Incoming.Ended {
+					dirty = state.observeVoice(modemVoiceCall{state: "active", incoming: true}, signal.at) || dirty
+				} else if state.recordRing(ring, signal.at) {
+					dirty = true
+				}
+			}
+			if ring.active {
+				tryAnswer()
 			}
 			signal = nil
 			nextRing = now.Add(2 * time.Second)
 		}
-		if policy.Enabled && !now.Before(nextRing) {
+		if watching && !now.Before(nextRing) {
 			voice, known := modemVoiceCall{}, false
 			if db.voice != nil {
 				voice, known = db.voice(ctx)
@@ -295,8 +369,15 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 			}
 			if known {
 				ringErr = nil
-				if (voice.state != "idle" || !now.Before(ringGuardUntil)) && state.observeVoice(voice, now.UnixMilli()) {
-					dirty = true
+				if voice.state != "idle" || !now.Before(ringGuardUntil) {
+					if policy.Enabled && state.observeVoice(voice, now.UnixMilli()) {
+						dirty = true
+					}
+					if voice.state == "incoming" && voice.incoming {
+						tryAnswer()
+					} else {
+						answerRequested, nextAnswer = false, time.Time{}
+					}
 				}
 			} else if !db.zte {
 				ring, err := readRingingCall(ctx, db.run)
@@ -356,20 +437,23 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 				results <- sendResult{policy, a.sendCallNotice(ctx, config, notice, loc)}
 			}(state.Pending[0])
 		}
-		a.calls.report(state, errors.Join(ringErr, logErr, pushErr, diskErr))
+		a.calls.report(state, errors.Join(stateErr, ringErr, logErr, pushErr, diskErr))
 
 		var tick <-chan time.Time
 		var dbChanges <-chan struct{}
-		if policy.Enabled {
+		if watching {
 			due := nextRing
-			if nextMissed.Before(due) {
-				due = nextMissed
-			}
-			if !dirty && !sending && len(state.Pending) > 0 && nextSend.Before(due) {
-				due = nextSend
+			if policy.Enabled {
+				if nextMissed.Before(due) {
+					due = nextMissed
+				}
+				if !dirty && !sending && len(state.Pending) > 0 && nextSend.Before(due) {
+					due = nextSend
+				}
+				dbChanges = changes
 			}
 			timer.Reset(max(20*time.Millisecond, time.Until(due)))
-			tick, dbChanges = timer.C, changes
+			tick = timer.C
 		}
 		select {
 		case <-ctx.Done():
@@ -391,5 +475,136 @@ func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan s
 			}
 		}
 		timer.Stop()
+	}
+}
+
+type incomingCall struct {
+	At        int64  `json:"at,omitempty"`
+	Connected int64  `json:"connected,omitempty"`
+	Number    string `json:"number,omitempty"`
+	Ended     bool   `json:"ended,omitempty"`
+	IdleSince int64  `json:"idleSince,omitempty"`
+}
+
+type incomingRecord struct {
+	id, at, duration, kind int64
+	number                 string
+}
+
+func (db deviceCallLog) incomingAfter(ctx context.Context, after int64, limit int) ([]incomingRecord, error) {
+	// Answered, unanswered, and rejected incoming calls all leave a final row.
+	raw, err := db.query(ctx, fmt.Sprintf("SELECT _id,COALESCE(date,0),COALESCE(duration,0),type,"+
+		"hex(CASE WHEN presentation=1 THEN number ELSE '' END) FROM calls "+
+		"WHERE type IN (1,3,5) AND _id>%d ORDER BY _id LIMIT %d;", after, limit))
+	if err != nil || raw == "" {
+		return nil, err
+	}
+	var records []incomingRecord
+	for row := range strings.SplitSeq(raw, "\n") {
+		f := strings.Split(strings.TrimSuffix(row, "\r"), "|")
+		if len(f) != 5 {
+			return nil, fmt.Errorf("来电记录格式无效")
+		}
+		var v [4]int64
+		for i, field := range f[:4] {
+			v[i], err = strconv.ParseInt(field, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("来电记录格式无效")
+			}
+		}
+		number, err := hex.DecodeString(f[4])
+		if err != nil || v[0] <= after {
+			return nil, fmt.Errorf("来电记录格式无效")
+		}
+		records = append(records, incomingRecord{v[0], v[1], max(v[2], 0), v[3], callNumber(string(number))})
+	}
+	return records, nil
+}
+
+func (d *callDelivery) observeVoice(voice modemVoiceCall, now int64) bool {
+	switch {
+	case voice.incoming && voice.state == "incoming":
+		waiting := d.Incoming.IdleSince != 0
+		d.Incoming.IdleSince = 0
+		return d.recordRing(ringingCall{active: true, number: voice.number}, now) || waiting
+	case voice.incoming && (voice.state == "active" || voice.state == "held"):
+		changed := false
+		if d.Incoming.At == 0 || d.Incoming.Ended {
+			changed = d.recordRing(ringingCall{active: true, number: voice.number}, now)
+		}
+		if d.Incoming.At != 0 && d.Incoming.Connected == 0 {
+			d.Incoming.Connected, d.Incoming.IdleSince = now, 0
+			return true
+		}
+		return changed
+	case voice.state == "idle":
+		changed := d.recordRing(ringingCall{}, now)
+		if d.Incoming.At == 0 || d.Incoming.Ended || len(d.Pending) >= maxCallNotices {
+			return changed
+		}
+		if now-d.Incoming.At > 30*60*1000 {
+			d.Incoming.Ended = true
+			return true
+		}
+		if d.Incoming.Connected != 0 {
+			d.Pending = append(d.Pending, callNotice{Complete: true, At: d.Incoming.At, Number: d.Incoming.Number,
+				Duration: max(0, (now-d.Incoming.Connected)/1000)})
+			d.Incoming.Ended = true
+			return true
+		}
+		// B14 can report ringing and then idle while omitting the Android call-log row.
+		if d.Incoming.IdleSince == 0 {
+			d.Incoming.IdleSince = now
+			return true
+		}
+		if now-d.Incoming.IdleSince >= 4000 {
+			missed := callNotice{Missed: true, At: d.Incoming.At, Number: d.Incoming.Number}
+			d.Pending = append(d.Pending, missed)
+			d.ObservedMissed = append(d.ObservedMissed, missed)
+			if len(d.ObservedMissed) > 50 {
+				d.ObservedMissed = d.ObservedMissed[len(d.ObservedMissed)-50:]
+			}
+			d.Incoming.Ended = true
+			return true
+		}
+		return changed
+	default:
+		return false
+	}
+}
+
+func sameIncomingCall(at int64, number string, row incomingRecord) bool {
+	delta := row.at - at
+	if at == 0 || delta < -15000 || delta > 15000 {
+		return false
+	}
+	if row.number == "" || number == "" || row.number == number {
+		return true
+	}
+	return len(row.number) >= 7 && len(number) >= 7 && (strings.HasSuffix(row.number, number) || strings.HasSuffix(number, row.number))
+}
+
+func (d *callDelivery) addIncomingRecord(row incomingRecord) {
+	for i, notice := range d.ObservedMissed {
+		if sameIncomingCall(notice.At, notice.Number, row) {
+			d.ObservedMissed = append(d.ObservedMissed[:i], d.ObservedMissed[i+1:]...)
+			if row.kind != 1 {
+				return
+			}
+			// A delayed receipt can confirm an answered call after the fallback.
+			d.Pending = append(d.Pending, callNotice{At: row.at, Number: row.number, Complete: true, Duration: row.duration})
+			return
+		}
+	}
+	matched := sameIncomingCall(d.Incoming.At, d.Incoming.Number, row)
+	if !matched {
+		d.Pending = append(d.Pending, callNotice{At: row.at, Number: row.number})
+	}
+	if !matched || !d.Incoming.Ended {
+		d.Pending = append(d.Pending, callNotice{At: row.at, Number: row.number, Complete: row.kind == 1,
+			Missed: row.kind != 1, Duration: row.duration})
+	}
+	if matched {
+		d.Incoming.Ended, d.Ringing = true, false
 	}
 }

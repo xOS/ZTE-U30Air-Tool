@@ -1,9 +1,15 @@
 package app
 
 import (
+	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -317,5 +323,113 @@ func TestZTEBandWriteAcceptsFirmwareAutomaticReadback(t *testing.T) {
 	result, err := z.writeBandSettings(t.Context(), object{"rat": "lte", "bands": []any{"1", "3", "41"}})
 	if err != nil || selection != "1,3,41" || len(result["lteLocked"].([]string)) != 0 || len(result["nrLocked"].([]string)) != 2 {
 		t.Fatalf("unexpected saved configuration %q: %v (%v)", selection, result, err)
+	}
+}
+
+func TestAPNViewUsesSelectedSIMWhenStockReturnsEmergency(t *testing.T) {
+	var calls int
+	ui := webUI{command: func(_ context.Context, tool string, args ...string) ([]byte, error) {
+		calls++
+		if tool != "/system/bin/content" {
+			t.Fatalf("unexpected APN tool %q", tool)
+		}
+		if slices.Contains(args, "content://telephony/siminfo") && slices.Contains(args, "sim_id=1") {
+			return []byte("Row: 0 _id=9\n"), nil
+		}
+		if slices.Contains(args, "content://telephony/carriers/sim_apn_list/filtered/subId/9") {
+			return []byte("Row: 0 _id=2340, name=CMNET, apn=cmnet, type=default,supl,xcap,rcs, mnc=00, user=, password=, proxy=NULL, port=NULL, authtype=-1, protocol=IPV4V6, bearer=0\n"), nil
+		}
+		t.Fatalf("unexpected provider query: %v", args)
+		return nil, nil
+	}}
+	stock := object{"simselect": 1, "c_apnname": "Emergency", "c_apn": "cmnet",
+		"apnlist": []any{object{"apnname": "Emergency", "type": "emergency"}}}
+	view := ui.apnView(context.Background(), stock)
+	rows := asList(view["apnlist"])
+	if calls != 2 || len(rows) != 1 || view["c_apnname"] != "CMNET" || view["c_apn"] != "cmnet" {
+		t.Fatalf("expected the active internet APN: %v", view)
+	}
+	row := asObject(rows[0])
+	if row["id"] != 2340 || row["type"] != "default,supl,xcap,rcs" || row["authtype"] != "0" || row["apn_agent"] != "" {
+		t.Fatalf("incorrect APN metadata: %v", row)
+	}
+	if stock["c_apnname"] != "Emergency" {
+		t.Fatal("the APN card changed the shared stock data")
+	}
+}
+
+func TestAPNViewKeepsWorkingStockProfiles(t *testing.T) {
+	ui := webUI{command: func(context.Context, string, ...string) ([]byte, error) {
+		t.Fatal("working stock profiles should not require a provider query")
+		return nil, nil
+	}}
+	stock := object{"c_apnname": "Custom", "c_apn": "custom", "apnlist": []any{
+		object{"apnname": "Custom", "apn": "custom", "type": "default,supl", "id": 123},
+		object{"apnname": "Emergency", "apn": "sos", "type": "emergency"},
+	}}
+	view := ui.apnView(context.Background(), stock)
+	rows := asList(view["apnlist"])
+	if len(rows) != 1 || asObject(rows[0])["id"] != 123 || view["c_apnname"] != "Custom" {
+		t.Fatalf("expected the original custom APN: %v", view)
+	}
+}
+
+func TestIMEICommands(t *testing.T) {
+	for _, command := range []string{"AT+CGSN", "AT+EGMR=?", "AT+EGMR=0,7", "AT+EGMR=0,10"} {
+		if !radioQuery.MatchString(command) {
+			t.Errorf("read command rejected: %s", command)
+		}
+	}
+	ui := &webUI{}
+	for _, command := range []string{`AT+EGMR=1,7,"123456789012345"`, `AT+EGMR=1,10,"123456789012345"`} {
+		if !radioIMEIWrite.MatchString(command) || radioQuery.MatchString(command) {
+			t.Fatal("write command was not classified separately")
+		}
+		if _, err := ui.atQuery(context.Background(), command, 1000, false); err == nil || err.Error() != "请在页面确认本次 IMEI 写入" {
+			t.Fatalf("write command reached the transport without confirmation: %v", err)
+		}
+	}
+	for _, command := range []string{`AT+EGMR=1,8,"123456789012345"`, `AT+EGMR=1,7,"1234567"`, `AT+EGMR=1,7,"123456789012345";AT`} {
+		if radioIMEIWrite.MatchString(command) {
+			t.Errorf("invalid write command accepted: %s", command)
+		}
+	}
+}
+
+func TestATOnlyQueriesAndUnixTransport(t *testing.T) {
+	if radioQuery.MatchString("AT+CFUN=0") || radioQuery.MatchString("AT\rAT+CSQ") {
+		t.Fatal("mutating or multiline query permitted")
+	}
+	// Darwin limits Unix socket path length, including the per-test directory.
+	shortDir, err := os.MkdirTemp("/tmp", "m3aat-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+	path := filepath.Join(shortDir, "at.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	done := make(chan string, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			done <- ""
+			return
+		}
+		defer conn.Close()
+		payload := make([]byte, 11)
+		_, _ = io.ReadFull(conn, payload)
+		_, _ = io.WriteString(conn, "\r\n+CSQ: 20,0\r\nOK\r\n")
+		done <- string(payload)
+	}()
+	result, err := exchangeAT(context.Background(), path, "AT+CSQ")
+	if err != nil || result != "+CSQ: 20,0\nOK" {
+		t.Fatalf("AT reply: %q %v", result, err)
+	}
+	if got := <-done; got != "\x00\x00\x00\x07AT+CSQ\r" {
+		t.Fatalf("AT bytes: %q", got)
 	}
 }

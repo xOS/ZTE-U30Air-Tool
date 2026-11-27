@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -131,5 +132,63 @@ func TestOriginalWasmPagination(t *testing.T) {
 	records := second["records"].([]object)
 	if len(records) != 1 || records[0]["body"] != "old inbox" {
 		t.Fatalf("wrong second page: %+v", records)
+	}
+}
+
+func TestADBUsesTLSWithoutChangingAuthentication(t *testing.T) {
+	values := map[string]string{"development_settings_enabled": "1", "adb_enabled": "1", "adb_wifi_enabled": "0", "adb_allowed_connection_time": "604800000"}
+	ui := &webUI{command: func(_ context.Context, tool string, args ...string) ([]byte, error) {
+		if tool == getpropPath {
+			return nil, nil
+		}
+		if tool != settingsPath {
+			t.Fatalf("unexpected command: %s %v", tool, args)
+		}
+		switch args[0] {
+		case "get":
+			return []byte(values[args[2]]), nil
+		case "put":
+			values[args[2]] = args[3]
+			return nil, nil
+		default:
+			return nil, fmt.Errorf("unexpected settings operation")
+		}
+	}}
+	if _, err := ui.adbSettings(context.Background(), object{"wireless": true, "port": 7777}, true); err == nil {
+		t.Fatal("unsafe legacy port accepted")
+	}
+	result, err := ui.adbSettings(context.Background(), object{"wireless": true, "port": 5555}, true)
+	if err != nil || result["tls"] != true || values["adb_wifi_enabled"] != "1" || values["adb_enabled"] != "1" {
+		t.Fatalf("TLS config: %v %v %v", result, values, err)
+	}
+	if _, err := ui.adbSettings(context.Background(), object{"compatibility": true}, true); err == nil {
+		t.Fatal("ADB auth weakening accepted")
+	}
+}
+
+func TestBarkCombinedAddress(t *testing.T) {
+	config := settings{Server: "https://example.net/bark", Key: "fixture-device"}
+	server, key, err := splitBarkURL(config.address())
+	if err != nil || server != config.Server || key != config.Key {
+		t.Fatalf("custom path did not round trip")
+	}
+	for _, invalid := range []string{"http://example.net/key", "https://example.net", "https://example.net/a%2Fb", "https://example.net/key?title=sample"} {
+		if _, _, err := splitBarkURL(invalid); err == nil {
+			t.Errorf("accepted invalid address %q", invalid)
+		}
+	}
+	server, key, err = splitBarkURL("")
+	if err != nil || server != defaultServer || key != "" {
+		t.Fatal("blank address did not clear the key")
+	}
+
+	a := &app{dir: t.TempDir(), config: config}
+	update := object{"barkURL": "https://other.example/bark/new-device", "interval": "15"}
+	if err := a.applySettings(update); err != nil || a.config.address() != update["barkURL"] {
+		t.Fatal("failed to save the combined address")
+	}
+	update["barkURL"] = ""
+	if err := a.applySettings(update); err != nil || a.config.Key != "" {
+		t.Fatal("failed to clear the combined address")
 	}
 }

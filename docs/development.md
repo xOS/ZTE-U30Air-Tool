@@ -1,6 +1,6 @@
 # 开发与验证
 
-- `internal/app/zte_*.go` 负责中兴原厂 HTTP 协议、Goform 字段映射、展锐 AT 与 Wi-Fi 上联。原有页面 API 在 `internal/app/webui.go`。
+- `internal/app/webui.go` 定义页面 API。原厂 HTTP 会话与 UFI 共享逻辑在 `zte_stock.go`。APN、AT、充电和热点分别在 `apn.go`、`at.go`、`charging.go` 和 `zte_hotspot.go` 中维护。
 - `internal/app/assets/web/` 与 `module/web/` 保留原项目界面资源。后端用页面已知字段回传中兴数据。
 - `internal/sms/` 用只读 SQLite 查询 Android 提供商的数据库，支持包含 WAL 的在用数据库。用户发出的已读和删除操作由现有 Android 内容提供商接口处理。
 - `module/` 为独立的 Magisk 安装模板。构建时从源码生成主程序，三份可选服务核心放在 `module/bin/`，整个目录由 Git 忽略。
