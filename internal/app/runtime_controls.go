@@ -30,6 +30,28 @@ func cpuPolicies() []string {
 	return policies
 }
 
+func cpuLimitPath(dir, bound string) string {
+	if statefile.ReadText(dir+"scaling_driver") == "sprd-cpufreq-v2" {
+		if path := dir + "high_level_" + bound + "_freq"; statefile.ReadText(path) != "" {
+			return path
+		}
+	}
+	return dir + "scaling_" + bound + "_freq"
+}
+
+func cpuBound(dir, bound string) int {
+	path := cpuLimitPath(dir, bound)
+	value, _ := strconv.Atoi(statefile.ReadText(path))
+	scaling, _ := strconv.Atoi(statefile.ReadText(dir + "scaling_" + bound + "_freq"))
+	if value <= 0 || scaling <= 0 {
+		return max(value, scaling)
+	}
+	if bound == "min" {
+		return max(value, scaling)
+	}
+	return min(value, scaling)
+}
+
 func runtimeControls() object {
 	policies := object{}
 	cores := object{}
@@ -39,7 +61,7 @@ func runtimeControls() object {
 		if current := statefile.ReadText(dir + "scaling_governor"); current != "" {
 			policies[policy] = object{"current": current, "choices": strings.Fields(statefile.ReadText(dir + "scaling_available_governors")), "cores": statefile.ReadText(dir + "related_cpus"),
 				"frequencies": strings.Fields(statefile.ReadText(dir + "scaling_available_frequencies")),
-				"min":         statefile.ReadText(dir + "scaling_min_freq"), "max": statefile.ReadText(dir + "scaling_max_freq"), "frequency": statefile.ReadText(dir + "scaling_cur_freq")}
+				"min":         strconv.Itoa(cpuBound(dir, "min")), "max": strconv.Itoa(cpuBound(dir, "max")), "frequency": statefile.ReadText(dir + "scaling_cur_freq")}
 		}
 	}
 	for n := 1; n < cpuCoreCount; n++ {
@@ -81,9 +103,8 @@ func (u *webUI) setRuntime(input object) (object, error) {
 		}
 		dir := cpuRoot + "cpufreq/" + target + "/"
 		frequency, err := strconv.Atoi(value)
-		minimum, minErr := strconv.Atoi(statefile.ReadText(dir + "scaling_min_freq"))
-		maximum, maxErr := strconv.Atoi(statefile.ReadText(dir + "scaling_max_freq"))
-		if err != nil || minErr != nil || maxErr != nil {
+		minimum, maximum := cpuBound(dir, "min"), cpuBound(dir, "max")
+		if err != nil || minimum <= 0 || maximum <= 0 {
 			break
 		}
 		for _, choice := range strings.Fields(statefile.ReadText(dir + "scaling_available_frequencies")) {
@@ -97,7 +118,7 @@ func (u *webUI) setRuntime(input object) (object, error) {
 				}
 			case "max-frequency":
 				if frequency >= minimum {
-					path = dir + "scaling_max_freq"
+					path = cpuLimitPath(dir, "max")
 				}
 			case "fixed-frequency":
 				if frequency >= minimum && frequency <= maximum && statefile.ReadText(dir+"scaling_governor") == "userspace" {

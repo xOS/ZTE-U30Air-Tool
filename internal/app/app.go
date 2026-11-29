@@ -21,24 +21,26 @@ type deliveryState struct {
 }
 
 type app struct {
-	mu                sync.Mutex
-	dir               string
-	db                sms.DB
-	client            *http.Client
-	config            settings
-	delivery          deliveryState
-	deliveryDirty     bool
-	status            string
-	wake              chan struct{}
-	batteryWake       chan struct{}
-	batteryMu         sync.Mutex
-	batteryCheckpoint batteryCheckpoint
-	batteryError      string
-	temperatureError  string
-	charge            chargeControl
-	calls             callAlertControl
-	clientAlertSent   int64
-	clientAlertError  string
+	mu                  sync.Mutex
+	forwardMu           sync.Mutex
+	dir                 string
+	db                  sms.DB
+	client              *http.Client
+	config              settings
+	delivery            deliveryState
+	deliveryDirty       bool
+	status              string
+	wake                chan struct{}
+	batteryWake         chan struct{}
+	batteryMu           sync.Mutex
+	batteryCheckpoint   batteryCheckpoint
+	batteryError        string
+	temperatureError    string
+	cpuTemperatureError string
+	charge              chargeControl
+	calls               callAlertControl
+	clientAlertSent     int64
+	clientAlertError    string
 }
 
 func (a *app) configPath() string   { return filepath.Join(a.dir, "config.json") }
@@ -63,6 +65,7 @@ func (a *app) saveLocked(config settings, clearKey bool) error {
 	config.AutoAnswer = a.config.AutoAnswer
 	config.AutoReject = a.config.AutoReject
 	config.ClientAlerts = a.config.ClientAlerts
+	config.Temperature = a.config.Temperature
 	if a.config.Key == "" && config.callPolicy().Enabled {
 		config.Calls = &callAlertPolicy{Enabled: true, Epoch: time.Now().UnixNano()}
 	}
@@ -110,6 +113,8 @@ func (a *app) commitSettingsLocked(config settings) error {
 
 // One cycle preserves order and only advances the cursor after Bark confirms delivery.
 func (a *app) process() (bool, bool, error) {
+	a.forwardMu.Lock()
+	defer a.forwardMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.config.Enabled {
@@ -126,13 +131,23 @@ func (a *app) process() (bool, bool, error) {
 		}
 		a.deliveryDirty = false
 	}
-	messages, err := a.db.After(a.delivery.Cursor)
+	cursor := a.delivery.Cursor
+	a.mu.Unlock()
+	messages, err := a.db.After(cursor)
+	a.mu.Lock()
 	if err != nil {
 		a.status = err.Error()
 		return true, false, err
 	}
 	for _, msg := range messages {
-		title := strings.TrimSpace(a.config.Device + " " + a.config.Prefix)
+		config := a.config
+		if !config.Enabled || config.Key == "" {
+			return false, false, nil
+		}
+		if msg.Date < a.delivery.Cursor.Date || (msg.Date == a.delivery.Cursor.Date && msg.ID <= a.delivery.Cursor.ID) {
+			continue
+		}
+		title := strings.TrimSpace(config.Device + " " + config.Prefix)
 		if title == "" {
 			title = "U30 Air 新短信"
 		}
@@ -143,12 +158,19 @@ func (a *app) process() (bool, bool, error) {
 		if body == "" {
 			body = "（空短信）"
 		}
-		if err := sendBark(a.client, a.config, title, body); err != nil {
-			a.status = err.Error()
-			return true, false, err
+		a.mu.Unlock()
+		err := sendBark(a.client, config, title, body)
+		a.mu.Lock()
+		if err != nil {
+			if a.config.Enabled && a.config.Key == config.Key && a.config.Server == config.Server {
+				a.status = err.Error()
+			}
+			return a.config.Enabled, false, err
 		}
 		next := a.delivery
-		next.Cursor = msg.Position
+		if msg.Date > next.Cursor.Date || (msg.Date == next.Cursor.Date && msg.ID > next.Cursor.ID) {
+			next.Cursor = msg.Position
+		}
 		next.Sent++
 		next.LastSuccess = time.Now().UnixMilli()
 		if err := statefile.SaveJSON(a.deliveryPath(), next); err != nil {
@@ -160,7 +182,9 @@ func (a *app) process() (bool, bool, error) {
 			return true, false, err
 		}
 		a.delivery = next
-		a.status = "最近一次短信推送成功"
+		if a.config.Enabled {
+			a.status = "最近一次短信推送成功"
+		}
 	}
 	if len(messages) == 0 && a.status != "最近一次短信推送成功" {
 		a.status = "正在等待新短信"

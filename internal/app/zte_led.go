@@ -79,13 +79,25 @@ type zteNetworkLED struct {
 	color, brightness, trigger, maximum string
 }
 
-func zteNetworkLEDGroups(b14 bool) (wifi, cellular []zteNetworkLED) {
-	gpio := func(name, color string) zteNetworkLED {
-		root := filepath.Join(ledRoot, name)
-		return zteNetworkLED{color, filepath.Join(root, "brightness"), filepath.Join(root, "trigger"), filepath.Join(root, "max_brightness")}
+func zteGPIOLED(name, color string) zteNetworkLED {
+	root := filepath.Join(ledRoot, name)
+	return zteNetworkLED{color, filepath.Join(root, "brightness"), filepath.Join(root, "trigger"), filepath.Join(root, "max_brightness")}
+}
+
+func zteAuxiliaryLEDs() []zteNetworkLED {
+	var lights []zteNetworkLED
+	for _, name := range []string{"net_green", "pwr_green", "keyboard-backlight", "mmc0::"} {
+		light := zteGPIOLED(name, "")
+		if zteNetworkLedSupported([]zteNetworkLED{light}) {
+			lights = append(lights, light)
+		}
 	}
-	wifi = []zteNetworkLED{gpio("wifi_blue", "blue"), gpio("wifi_white", "white")}
-	cellular = []zteNetworkLED{gpio("net_blue", "blue"), gpio("net_white", "white"), gpio("net_red", "red")}
+	return lights
+}
+
+func zteNetworkLEDGroups(b14 bool) (wifi, cellular []zteNetworkLED) {
+	wifi = []zteNetworkLED{zteGPIOLED("wifi_blue", "blue"), zteGPIOLED("wifi_white", "white")}
+	cellular = []zteNetworkLED{zteGPIOLED("net_blue", "blue"), zteGPIOLED("net_white", "white"), zteGPIOLED("net_red", "red")}
 	if b14 {
 		ldo := func(name, color string) zteNetworkLED {
 			return zteNetworkLED{color: color, brightness: filepath.Join("/sys/devices/platform/zte_ldo_leds", name)}
@@ -206,6 +218,19 @@ func zteNetworkLEDPolicy(policy networkLEDPolicy, input object) (networkLEDPolic
 func (c *networkIndicator) applyZTE(sample networkLEDSample, now time.Time) (bool, time.Duration) {
 	interval := time.Second
 	c.fault = ""
+	if !now.Before(c.previewUntil) {
+		c.previewGroup, c.previewColor = "", ""
+	}
+	extraErr := c.driveZTEGroup(c.zteAux, "", c.powerSaving)
+	if c.powerSaving && c.previewGroup == "" {
+		wifiErr := c.driveZTEGroup(c.zteWiFi, "", true)
+		cellErr := c.driveZTEGroup(c.zteCellular, "", true)
+		if wifiErr != nil || cellErr != nil || extraErr != nil {
+			c.fault = "省电灯光设置未应用，正在重试"
+		}
+		// Recheck the hardware at low frequency in case the firmware writes the same LEDs.
+		return true, 10 * time.Second
+	}
 	lit := func(on bool, hz float64) bool {
 		if !on || hz == 0 {
 			return on
@@ -229,14 +254,14 @@ func (c *networkIndicator) applyZTE(sample networkLEDSample, now time.Time) (boo
 	wifiColor, wifiEnabled := c.policy.WiFiColor, c.policy.WiFi
 	wifiOn := wifiEnabled && sample.wifiKnown && sample.wifiOn
 	cellEnabled, cellOn := c.policy.Cellular, c.policy.Cellular && radio != ""
-	if !now.Before(c.previewUntil) {
-		c.previewGroup, c.previewColor = "", ""
-	} else if c.previewGroup != "" {
+	if c.previewGroup != "" {
 		interval = min(interval, c.previewUntil.Sub(now))
 	}
 	switch {
 	case c.previewGroup == "wifi":
 		wifiColor, wifiEnabled = c.previewColor, true
+	case c.powerSaving:
+		wifiColor, wifiEnabled = "", true
 	case wifiOn && c.policy.WiFiMode == "alternate":
 		wifiColor = "white"
 		if sample.clients > 0 && lit(true, 1) {
@@ -248,6 +273,8 @@ func (c *networkIndicator) applyZTE(sample networkLEDSample, now time.Time) (boo
 	switch {
 	case c.previewGroup == "cellular":
 		color, cellEnabled = c.previewColor, true
+	case c.powerSaving:
+		color, cellEnabled = "", true
 	case cellEnabled && c.policy.CellMode == "alternate":
 		color = "white"
 		if lit(cellOn, cellHz) {
@@ -258,7 +285,7 @@ func (c *networkIndicator) applyZTE(sample networkLEDSample, now time.Time) (boo
 	}
 	wifi := c.driveZTEGroup(c.zteWiFi, wifiColor, wifiEnabled)
 	cell := c.driveZTEGroup(c.zteCellular, color, cellEnabled)
-	if wifi != nil || cell != nil {
+	if wifi != nil || cell != nil || extraErr != nil {
 		c.fault = "网络指示灯状态暂未应用"
 	}
 	return c.policy.WiFi || c.policy.Cellular || len(c.zteOriginal) != 0 || c.previewGroup != "", interval

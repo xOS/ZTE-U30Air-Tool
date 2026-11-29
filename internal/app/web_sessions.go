@@ -243,9 +243,6 @@ func (u *webUI) sessionPassword(ctx context.Context, token, proof string) (strin
 		if err != nil || u.stock.zte != nil && u.stock.zte.credentialRejected(password) {
 			return "", http.StatusUnauthorized, "请用当前原厂管理员密码重新登录"
 		}
-		if u.stock.zte != nil {
-			u.stock.zte.rememberCredential(password)
-		}
 		return password, 0, ""
 	}
 	u.sessionAuthMu.Lock()

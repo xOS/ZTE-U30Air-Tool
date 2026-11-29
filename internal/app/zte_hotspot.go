@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -273,7 +274,7 @@ func (z *zteAPI) readWiFiDetails(ctx context.Context) (object, error) {
 		"channel": stockInt(raw, "CurrentChannel", "Channel"), "width": zteWiFiWidth(raw), "mode": zteWiFiMode(raw)}
 	view["bandChoices"] = []int{1, 2}
 	if zteChannelPatchActive() {
-		view["channelChoices"] = []int{36, 149}
+		view["channelChoices"] = zteAllowed5GHz(ctx)
 	}
 	for target, field := range map[string]string{"hidden": "HideSSID", "isolate": "NoForwarding"} {
 		switch stockText(raw, field) {
@@ -318,7 +319,7 @@ func zteHostapdIsolation() (bool, bool) {
 
 const zteChannelFile = "/data/kano_ap_channel.cfg"
 
-// UFI-TOOLS' channel plugin targets the Wi-Fi framework already mounted by Magisk.
+// Fixed channels require a compatible Wi-Fi framework mounted by Magisk.
 func zteChannelPatchActive() bool {
 	const jar = "/com.android.wifi/javalib/service-wifi.jar"
 	live, err := os.Stat("/apex" + jar)
@@ -346,17 +347,49 @@ func zteRadioSettings(input object) (band, channel int, err error) {
 	}
 	switch stockText(input, "channel", "wifi_channel") {
 	case "", "0":
-	case "36":
-		channel = 36
-	case "149":
-		channel = 149
 	default:
-		return 0, 0, fmt.Errorf("当前 Wi-Fi 框架支持固定 5 GHz 信道 36 或 149")
+		channel, err = strconv.Atoi(stockText(input, "channel", "wifi_channel"))
+		if err != nil || channel < 32 || channel > 177 {
+			return 0, 0, fmt.Errorf("请选择设备支持的 5 GHz 信道")
+		}
 	}
 	if band == 1 && channel != 0 {
 		return 0, 0, fmt.Errorf("固定信道仅适用于 5 GHz 热点")
 	}
 	return band, channel, nil
+}
+
+func zteAllowed5GHz(ctx context.Context) []int {
+	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := systemCommand(probe, "/system/bin/dumpsys", "-t", "1", "wifi")
+	if err != nil {
+		return nil
+	}
+	return parseZTEAllowed5GHz(string(out))
+}
+
+func parseZTEAllowed5GHz(dump string) []int {
+	for line := range strings.SplitSeq(dump, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "mCurrentSoftApCapability:") {
+			continue
+		}
+		_, channels, _ := strings.Cut(line, "SupportedChannelListIn5g[")
+		channels, _, complete := strings.Cut(channels, "]")
+		if !complete {
+			return nil
+		}
+		var list []int
+		for _, value := range strings.Split(channels, ",") {
+			channel, err := strconv.Atoi(strings.TrimSpace(value))
+			if err == nil && channel >= 32 && channel <= 177 && !slices.Contains(list, channel) {
+				list = append(list, channel)
+			}
+		}
+		slices.Sort(list)
+		return list
+	}
+	return nil
 }
 
 func (z *zteAPI) setWiFiRadio(ctx context.Context, input object) (object, error) {
@@ -393,6 +426,9 @@ func (z *zteAPI) setWiFiRadio(ctx context.Context, input object) (object, error)
 	if channel != 0 {
 		if band != 2 || !zteChannelPatchActive() {
 			return nil, fmt.Errorf("固定信道需要已启用的 5 GHz Wi-Fi 框架补丁")
+		}
+		if allowed := zteAllowed5GHz(ctx); !slices.Contains(allowed, channel) {
+			return nil, fmt.Errorf("设备当前未报告此 5 GHz 信道可用")
 		}
 		previousFile, err = os.ReadFile(zteChannelFile)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {

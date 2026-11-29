@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"local/zte-u30air-tool/internal/sms"
 	"local/zte-u30air-tool/internal/statefile"
 )
 
@@ -27,9 +28,33 @@ func (u *webUI) trafficPage(ctx context.Context, password string) object {
 			cancel()
 			z.mu.Unlock()
 		}
+		if _, haveQuota := view["monthly_package_enable"]; !haveQuota && z.settingsDB != "" {
+			if raw, err := z.readNativeQuota(ctx); err == nil {
+				view = zteBase(raw)
+			}
+		}
 		z.addDailyQuota(view)
 	}
 	return object{"traffic": u.traffic.usage(ctx, u.runner(), view), "quotaAlerts": u.trafficGuard.view()}
+}
+
+func (z *zteAPI) readNativeQuota(ctx context.Context) (object, error) {
+	rows, err := sms.QueryReadOnly(ctx, z.settingsDB,
+		"SELECT key, value FROM setting WHERE key IN ('data_volume_limit_switch','data_volume_limit_unit','data_volume_limit_size');")
+	if err != nil {
+		return nil, fmt.Errorf("暂时无法读取中兴原厂流量限额")
+	}
+	raw := object{}
+	for row := range strings.SplitSeq(rows, "\n") {
+		key, value, ok := strings.Cut(row, "|")
+		if ok {
+			raw["flux_"+key] = value
+		}
+	}
+	if enabled := stockText(raw, "flux_data_volume_limit_switch"); enabled != "1" && enabled != "0" {
+		return nil, fmt.Errorf("中兴原厂未保存流量限额开关")
+	}
+	return raw, nil
 }
 
 type zteDailyQuota struct {

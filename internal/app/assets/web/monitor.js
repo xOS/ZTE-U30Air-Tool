@@ -61,7 +61,6 @@ function displayedBatteryState(battery, paused = battery.managedPause) {
   if (battery.powerConnected === false && battery.state === 'Discharging') return '电池供电';
   return batteryState[battery.state] || '状态暂不可读';
 }
-let barkURL;
 let password = '';
 let telemetry;
 let knownDevices = [];
@@ -75,6 +74,7 @@ let syncQueued = false;
 let speedRunning = false;
 let speedResult = '';
 let headerStatus;
+let powerSavingActive = false;
 let headerTimer;
 let headerRequest;
 const smsChanges = ['/v1/sms/read-all', '/v1/sms/delete-read'];
@@ -115,6 +115,11 @@ function finishSignOut() {
 }
 
 function checkSession(response) {
+  const saving = response.headers.get('X-ZTE-Power-Saving');
+  if (saving !== null && powerSavingActive !== (saving === 'true')) {
+    powerSavingActive = saving === 'true';
+    panel?.querySelector('[data-power-saving-card]')?.refreshPowerSaving?.();
+  }
   if (password !== sessionMarker || signingOut ||
       response.status !== 401 || response.headers.get('X-ZTE-Session') !== 'expired') return;
   signingOut = true;
@@ -195,7 +200,6 @@ window.fetch = async (input, options) => {
     if (password !== sessionMarker && typeof body.password === 'string' && body.password) password = body.password;
     if (['/v1/status', '/v1/settings', '/v1/test'].includes(url.pathname)) {
       const data = await response.clone().json();
-      if (typeof data.config?.barkURL === 'string') barkURL = data.config.barkURL;
       if (typeof data.config?.hasSecret === 'boolean') app.querySelector('#m3a-notifications')?.refreshArrivalBark?.(data.config.hasSecret);
     }
     if (url.pathname === '/v1/devices') {
@@ -214,7 +218,6 @@ window.fetch = async (input, options) => {
 
 function reset() {
   password = '';
-  barkURL = undefined;
   telemetry = undefined;
   knownDevices = [];
   clientIPv4 = undefined;
@@ -698,7 +701,7 @@ const navigationGroups = [
 const modules = {
   battery: {title:'电池与供电', label:'电池供电', sidebarLabel:'电池管理', group:'hardware'},
   hardware: {title:'硬件与系统', label:'硬件系统', group:'hardware'},
-  indicators: {title:'指示灯', sidebarLabel:'灯光配置', group:'hardware', icon:'indicators', after:'hardware', sidebarAfter:'battery'},
+  indicators: {title:'指示灯', label:'灯光配置', group:'hardware', icon:'indicators', after:'battery'},
   traffic: {title:'流量管理', group:'network', icon:'traffic', page:'network', after:'network'},
   'network-status': {title:'网络状态', group:'network', icon:'signal', after:'devices'},
   'network-settings': {title:'网络设置', group:'network-tools', icon:'settings', page:'more'},
@@ -890,9 +893,8 @@ function moduleShortcuts(container, style, names) {
       label.className = style === 'menu' ? 'more-label' : '';
       const sidebarLabel = style === 'sidebar' ? module.sidebarLabel : undefined;
       label.textContent = style === 'dock' ? '电池' : sidebarLabel || module.label || module.title;
-      if (sidebarLabel || (module.label && style !== 'dock')) button.setAttribute('aria-label', sidebarLabel || module.title);
       button.append(label);
-      const after = (style === 'sidebar' && module.sidebarAfter) || module.after;
+      const after = module.after;
       const previous = after && parent.querySelector('[data-module="' + after + '"], [data-action="nav:' + after + '"]');
       if (previous) previous.after(button);
       else parent.append(button);
@@ -993,8 +995,10 @@ function groupNavigation() {
 }
 
 function barkForm() {
+  if (!password) return;
   const url = app.querySelector('form[data-submit="save-forward"] #webhook');
   if (!url) return;
+  const form = url.form;
   const smsTitle = url.form.querySelector('.section-head h2');
   if (smsTitle && smsTitle.textContent !== 'Bark 地址与短信设置') smsTitle.textContent = 'Bark 地址与短信设置';
   const originalToggle = url.form.querySelector('#enabled')?.closest('label');
@@ -1005,10 +1009,6 @@ function barkForm() {
   if (url.placeholder !== 'https://api.day.app/你的设备密钥') {
     url.placeholder = 'https://api.day.app/你的设备密钥';
   }
-  if (barkURL !== undefined && url.value !== barkURL && url.dataset.dirty !== 'true' &&
-      document.activeElement !== url) {
-    url.value = barkURL;
-  }
   for (const id of ['secret', 'clear-secret']) {
     const field = app.querySelector('form[data-submit="save-forward"] #' + id)?.closest('label');
     if (field && field.style.display !== 'none') field.style.display = 'none';
@@ -1018,6 +1018,67 @@ function barkForm() {
   for (let i = 0; i < steps.length && i < help.length; i++) {
     if (help[i].textContent !== steps[i]) help[i].textContent = steps[i];
   }
+  if (form.dataset.barkSave) return;
+  const device = form.querySelector('#device');
+  const keyword = form.querySelector('#keyword');
+  const interval = form.querySelector('#interval');
+  const save = form.querySelector('button[type="submit"]');
+  if (!(device && keyword && interval && save)) return;
+  form.dataset.barkSave = 'true';
+  const output = document.createElement('output');
+  output.className = 'field-note';
+  output.setAttribute('aria-live', 'polite');
+  form.append(output);
+  const controls = [url, device, keyword, interval];
+  const lock = disabled => {
+    save.disabled = disabled;
+    for (const control of controls) {
+      control.disabled = disabled;
+      syncPickers.get(control)?.();
+    }
+  };
+  const apply = (config, force = false) => {
+    for (const [control, value] of [[url,config.barkURL],[device,config.device],[keyword,config.keyword],[interval,config.interval]]) {
+      syncValue(control, value, force);
+      syncPickers.get(control)?.();
+    }
+  };
+  let saving = false, revision = 0;
+  lock(true);
+  const read = registerRefresh(form, async () => {
+    const requested = revision;
+    try {
+      const {config} = await (await post('settings')).json();
+      if (!form.isConnected || saving || requested !== revision) return;
+      apply(config);
+      lock(false);
+    } catch (error) {
+      if (!saving && requested === revision && form.isConnected) setText(output, error.message);
+    }
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (saving || save.disabled) return;
+    saving = true;
+    revision++;
+    const values = {barkURL:url.value.trim(), device:device.value, keyword:keyword.value, interval:Number(interval.value)};
+    lock(true);
+    setText(output, '正在保存');
+    try {
+      const {config} = await (await post('settings', values)).json();
+      apply(config, true);
+      setText(output, '配置已保存');
+      const page = form.closest('#page-content');
+      if (page) refreshPageData(page);
+    } catch (error) {
+      setText(output, error.message);
+    } finally {
+      saving = false;
+      lock(false);
+    }
+  }, true);
+  void read();
 }
 
 function block(title, id, collapsible = false) {
@@ -1187,6 +1248,7 @@ function mount(page, mode) {
       status.className = settings.className = 'm3a-card-column';
       status.append(block('电池状态', 'battery'));
       settings.append(chargeSettings(), alerts);
+      if (zte) settings.prepend(powerSavingSettings());
       root.append(status, settings);
     }
     if (mode === 'hardware') {
@@ -1815,7 +1877,8 @@ async function sample() {
     const mobile = source.dataset.mode === 'mobile' && zte;
     const connection = source.dataset.mode === 'network-status' && zte;
     const response = await nativeFetch(overview ? '/v1/live' : traffic ? '/v1/traffic' : indicators ? '/v1/indicators/scheme' : mobile ? '/v1/mobile/radio' : '/v1/telemetry', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({password:auth, ...(connection ? {connection:true} : {})}),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({password:auth, ...(connection ? {connection:true} : {}),
+        ...(zte && source.dataset.mode === 'battery' ? {powerSaving:true} : {})}),
       signal: controller.signal,
     });
     if (auth !== password || source !== panel || !canSample()) return;
@@ -1824,6 +1887,7 @@ async function sample() {
       const data = await response.json();
       if (source !== panel) return;
       telemetry = data;
+      if (data.powerSaving) source.querySelector('[data-power-saving-card]')?.applyPowerSaving?.(data.powerSaving);
       render();
     } else {
       if (overview) liveText(telemetry, '状态查询失败，正在重试');
@@ -1833,7 +1897,8 @@ async function sample() {
   } finally {
     clearTimeout(timeout);
     pendingSample = undefined;
-    const usual = overview || ['traffic','indicators','mobile','network-status'].includes(source.dataset.mode) ? 4000 : 10000;
+    const quick = overview || ['traffic','indicators','mobile','network-status'].includes(source.dataset.mode);
+    const usual = quick ? (powerSavingActive ? 10000 : 4000) : 10000;
     const delay = overview && (telemetry?.refreshing || telemetry?.qosRefreshing) ? 500
       : source.dataset.mode === 'mobile' && telemetry?.refreshing ? 1200 : usual;
     setSampling(source === panel ? delay : 0);
@@ -2241,7 +2306,52 @@ function mountNotifications(page) {
   arrivals.append(switchRow('设备接入通知', arrivalControl), arrivalStatus);
   const batteryLink = actionButton('电量通知');
   batteryLink.dataset.jump = 'battery';
-  grid.append(card, calls, arrivals, batteryLink);
+  const temperature = (label, key, deviceKey) => {
+    const item = document.createElement('section');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.setAttribute('role', 'switch');
+    input.disabled = true;
+    const feedback = document.createElement('output');
+    feedback.setAttribute('aria-live', 'polite');
+    item.append(switchRow(label, input), feedback);
+    let saving = false, revision = 0;
+    const apply = data => {
+      const {enabled, configured, high, critical, lastSent, error} = data[deviceKey];
+      input.checked = enabled;
+      const state = !enabled ? '已关闭' : !configured ? '等待配置 Bark' :
+        error || (lastSent ? '最近发送 ' + new Date(lastSent).toLocaleString('zh-CN') : '已开启');
+      setText(feedback, `${high} °C 高温 / ${critical} °C 临界 · ${state}`);
+    };
+    const refresh = registerRefresh(item, async () => {
+      const requested = revision;
+      try {
+        const data = await (await post('temperature/alerts')).json();
+        if (!item.isConnected || saving || requested !== revision) return;
+        apply(data);
+        input.disabled = false;
+      } catch (error) {
+        if (!saving && requested === revision) setText(feedback, error.message);
+      }
+    });
+    input.addEventListener('change', async () => {
+      const enabled = input.checked;
+      revision++;
+      saving = input.disabled = true;
+      try {
+        apply(await (await post('temperature/alerts', {[key]:enabled})).json());
+      } catch (error) {
+        input.checked = !enabled;
+        setText(feedback, error.message);
+      } finally {
+        saving = input.disabled = false;
+      }
+    });
+    void refresh();
+    return item;
+  };
+  grid.append(card, calls, arrivals, temperature('CPU 温度通知', 'cpu', 'cpuTemperature'),
+    temperature('电池温度通知', 'battery', 'temperature'), batteryLink);
   block.append(blockTitle,grid);
   page.prepend(block);
   readCard(card, 'sms/forwarding', data => {
@@ -3094,8 +3204,10 @@ function mountZTEWiFiDetails(page, state) {
     isolation.type = 'checkbox';
     controls(content, [switchRow('广播 Wi-Fi 名称', broadcast),switchRow('客户端隔离', isolation)], async () => {
       if (broadcast.disabled) throw new Error('未能读取原厂广播状态');
-      await post('stock/set', {cmd:120,wifihide:broadcast.checked ? 0 : 1});
-      if (!isolation.disabled) await post('stock/set', {cmd:148,ap_isolate:isolation.checked ? 1 : 0});
+      const fields = {cmd:120,wifihide:broadcast.checked ? 0 : 1};
+      if (!isolation.disabled) fields.ap_isolate = isolation.checked ? 1 : 0;
+      await post('stock/set', fields);
+      await page.querySelector('form[data-submit="save-wifi"]')?.zteRefresh?.();
     });
     if (!state.isolationWritable) tip(content, typeof state.isolate === 'boolean'
       ? '客户端隔离显示热点当前设置。原厂接口尚未确认支持修改。' : '设备未报告客户端隔离状态。');
@@ -3550,7 +3662,17 @@ function mountZTEPhysicalKeys(page) {
 }
 
 function mountZTEDeviceSettings(page) {
-  if (page.querySelector('#advanced-system')) mountZTEPhysicalKeys(page);
+  const system = page.querySelector('#advanced-system');
+  if (system) {
+    mountZTEPhysicalKeys(page);
+    if (!page.querySelector('#zte-maintenance-policy')) {
+      const holder = document.createElement('div');
+      holder.id = 'zte-maintenance-policy';
+      holder.className = 'm3a-card-column';
+      holder.append(otaProtectionPanel(), rebootSchedulePanel());
+      system.after(holder);
+    }
+  }
   if (page.querySelector('#advanced-system')) {
     const content = zteSettingsCard(page, 'system', '设备与电源');
     if (content) {
@@ -3599,6 +3721,126 @@ function mountZTEDeviceSettings(page) {
       readCard(content, 'stock/query', state => setText(status, apply(state)), status, {cmd:403});
     }
   }
+}
+
+function otaProtectionPanel() {
+  const card = block('系统 OTA', 'ota-protection');
+  const rows = card.querySelector('.advanced-content');
+  const toggle = document.createElement('input');
+  toggle.type = 'checkbox';
+  toggle.setAttribute('role', 'switch');
+  toggle.disabled = true;
+  const feedback = document.createElement('output');
+  feedback.setAttribute('aria-live', 'polite');
+  rows.append(switchRow('禁止系统 OTA 更新', toggle), feedback);
+  let saving = false;
+  const show = data => {
+    toggle.checked = data.enabled;
+    toggle.disabled = false;
+    setText(feedback, data.error || (data.enabled ? (data.blocked ? '系统 OTA 已屏蔽' : '等待系统确认') : 'OTA 屏蔽已关闭'));
+  };
+  const refresh = readCard(card, 'device/ota', data => { if (!saving) show(data); }, feedback);
+  toggle.addEventListener('change', async () => {
+    const enabled = toggle.checked;
+    saving = toggle.disabled = true;
+    try {
+      show(await (await post('device/ota', {enabled})).json());
+      setTimeout(() => { if (card.isConnected) void refresh(); }, 1200);
+    } catch (error) {
+      toggle.checked = !enabled;
+      setText(feedback, error.message);
+    } finally { saving = toggle.disabled = false; }
+  });
+  return card;
+}
+
+function rebootSchedulePanel() {
+  const card = block('定时重启', 'reboot-schedule');
+  const rows = card.querySelector('.advanced-content');
+  const form = document.createElement('form');
+  const controls = document.createElement('fieldset');
+  controls.disabled = true;
+  const enabled = document.createElement('input');
+  enabled.type = 'checkbox';
+  enabled.setAttribute('role', 'switch');
+  const mode = document.createElement('select');
+  for (const [key, label] of [['once','指定日期和时间'],['month','每月'],['day','每天'],['hour','每小时'],['minute','每隔 N 分钟']]) {
+    mode.add(new Option(label, key));
+  }
+  const number = (min, max) => {
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = min;
+    input.max = max;
+    input.step = 1;
+    return input;
+  };
+  const dateTime = document.createElement('input');
+  dateTime.type = 'datetime-local';
+  const time = document.createElement('input');
+  time.type = 'time';
+  const day = number(1, 31), minute = number(0, 59), interval = number(1, 1440);
+  const fields = document.createElement('div');
+  fields.className = 'advanced-fields';
+  const options = [
+    [field('指定日期与时间', dateTime), dateTime, ['once']],
+    [field('每月第几日', day), day, ['month']],
+    [field('重启时间', time), time, ['month','day']],
+    [field('每小时第几分钟', minute), minute, ['hour']],
+    [field('间隔分钟数', interval), interval, ['minute']],
+  ];
+  fields.append(field('重启周期', themedSelect(mode, '请选择周期')), ...options.map(([node]) => node));
+  const save = actionButton('保存计划');
+  save.type = 'submit';
+  const feedback = document.createElement('output');
+  feedback.setAttribute('aria-live', 'polite');
+  const status = document.createElement('p');
+  status.className = 'field-note';
+  const actions = document.createElement('div');
+  actions.className = 'advanced-actions';
+  actions.append(save, feedback);
+  controls.append(switchRow('启用定时重启', enabled), fields, actions);
+  form.append(controls, status);
+  rows.append(form);
+  const showFields = () => {
+    for (const [node, input, visible] of options) {
+      node.hidden = !visible.includes(mode.value);
+      input.disabled = node.hidden;
+      input.required = enabled.checked && !node.hidden;
+    }
+  };
+  mode.addEventListener('change', showFields);
+  enabled.addEventListener('change', showFields);
+  const apply = (data, force = false) => {
+    const {rule} = data;
+    for (const [input, value] of [[enabled,rule.enabled],[mode,rule.mode || 'day'],[dateTime,rule.dateTime],
+      [time,rule.time || '03:00'],[day,rule.day || 1],[minute,rule.minute ?? 0],[interval,rule.interval || 60]]) {
+      syncValue(input, value, force);
+      syncPickers.get(input)?.();
+    }
+    showFields();
+    setText(status, [`设备时区 ${data.zone}`, data.nextAt ? `下次 ${data.nextAt}` : '', data.result,
+      data.lastAt ? `上次请求 ${data.lastAt}` : ''].filter(Boolean).join(' · '));
+  };
+  let saving = false;
+  readCard(card, 'device/reboot-schedule', data => {
+    if (saving) return;
+    apply(data);
+    controls.disabled = false;
+  }, feedback);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (saving) return;
+    const rule = {enabled:enabled.checked, mode:mode.value, dateTime:dateTime.value, time:time.value,
+      day:day.valueAsNumber, minute:minute.valueAsNumber, interval:interval.valueAsNumber};
+    saving = controls.disabled = true;
+    try {
+      apply(await (await post('device/reboot-schedule', rule)).json(), true);
+      setText(feedback, '计划已保存');
+    } catch (error) { setText(feedback, error.message); }
+    finally { saving = controls.disabled = false; }
+  });
+  return card;
 }
 
 function sshPanel() {
@@ -3799,7 +4041,7 @@ function openListPanels() {
   const sync = () => {
     setText(start, data?.running ? '已启动' : data?.processActive ? '启动中…' : '启动');
     start.classList.toggle('m3a-connected', data?.running === true);
-    start.disabled = busy || !data || !!data.processActive;
+    start.disabled = busy || !data || !!data.processActive || data.powerSaving === true;
     stop.disabled = busy || !data?.processActive;
     port.disabled = save.disabled = credentials.disabled = busy || !data;
     autoStart.disabled = busy || !data;
@@ -3835,7 +4077,7 @@ function openListPanels() {
       data = next;
       autoStart.checked = data.autoStart;
       setText(status, data.running ? 'OpenList 已启动 · 端口 ' + data.runningPort :
-        data.processActive ? 'OpenList 进程运行中，网页暂未就绪' : 'OpenList 已停止');
+        data.processActive ? 'OpenList 进程运行中，网页暂未就绪' : data.powerSaving ? 'OpenList 因省电暂停' : 'OpenList 已停止');
       open.hidden = !data.running;
       if (data.running) {
         const address = new URL(location.href);
@@ -4474,6 +4716,93 @@ function showCharging(output, data) {
   if (output.textContent !== message) output.textContent = message;
 }
 
+function powerSavingSettings() {
+  const card = block('省电模式', 'power-saving');
+  card.dataset.powerSavingCard = '';
+  const content = card.querySelector('.advanced-content');
+  const toggle = document.createElement('input');
+  toggle.type = 'checkbox';
+  toggle.setAttribute('role', 'switch');
+  toggle.disabled = true;
+  const system = document.createElement('input');
+  system.type = 'checkbox';
+  system.setAttribute('role', 'switch');
+  system.disabled = true;
+  const pause = document.createElement('input');
+  pause.type = 'checkbox';
+  pause.setAttribute('role', 'switch');
+  pause.disabled = true;
+  const appNames = {
+    'com.sprd.logmanager': '展锐日志管理',
+    'com.sprd.validationtools': '展锐验证工具',
+    'com.sprd.engineermode': '展锐工程模式',
+  };
+  const choices = new Map();
+  const appOptions = document.createElement('div');
+  appOptions.className = 'm3a-power-apps';
+  for (const [pkg, name] of Object.entries(appNames)) {
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.setAttribute('role', 'switch');
+    input.disabled = true;
+    choices.set(pkg, input);
+    appOptions.append(switchRow('限制' + name + '后台', input));
+  }
+  const status = document.createElement('p');
+  status.className = 'field-note';
+  status.setAttribute('aria-live', 'polite');
+  const result = document.createElement('p');
+  result.className = 'field-note';
+  content.append(switchRow('启用省电模式', toggle), status, switchRow('Android 系统省电', system),
+    switchRow('空闲时暂停本模块 OpenList', pause), appOptions, result);
+  tip(content, '省电期间熄灭常规指示灯，保留低电量和高温警示。');
+  tip(content, 'Wi-Fi 关闭后的后台扫描会暂停。单独开启 Android 系统省电时，Android 会应用自身的后台应用限制。');
+  let saving = false, current;
+  const controls = [toggle, system, pause, ...choices.values()];
+  const disable = value => controls.forEach(input => { input.disabled = value; });
+  const apply = data => {
+    current = data;
+    toggle.checked = data.enabled === true;
+    system.checked = data.system === true;
+    pause.checked = data.openList === true;
+    for (const [pkg, input] of choices) input.checked = (data.apps || []).includes(pkg);
+    powerSavingActive = data.active === true;
+    disable(false);
+    setText(status, data.enabled ? (data.active ? '电池供电 · 省电中' :
+      (data.externalPower ? '外部供电 · 暂停省电' : '等待确认电池供电')) : '省电模式已关闭');
+    const appStates = Object.entries(data.appStates || {}).map(([pkg, restricted]) => appNames[pkg] + (restricted ? '后台已限制' : '后台未受限'));
+    setText(result, [
+      data.active && (data.wifiScanState === '0' || data.wifiScanState === 'null') ? 'Wi-Fi 后台扫描已关闭' : '',
+      data.system && data.systemState === '1' ? 'Android 系统省电已开启' :
+        data.system && data.active ? '等待 Android 确认系统省电' : '',
+      data.openListState === 'busy' ? 'OpenList 有连接，暂缓暂停' : data.openListState === 'paused' ? 'OpenList 已暂停' :
+        data.openListState === 'stopped' ? '本模块的 OpenList 未运行' : '',
+      ...appStates,
+      data.error,
+      data.active ? data.lightsError : '',
+    ].filter(Boolean).join(' · '));
+  };
+  const refresh = readCard(card, 'battery/power-saving', data => { if (!saving) apply(data); }, status);
+  card.refreshPowerSaving = () => { if (!saving) void refresh(); };
+  card.applyPowerSaving = data => { if (!saving) apply(data); };
+  async function save() {
+    const apps = [...choices].filter(([, input]) => input.checked).map(([pkg]) => pkg);
+    saving = true;
+    disable(true);
+    try {
+      apply(await (await post('battery/power-saving', {enabled:toggle.checked, system:system.checked, openList:pause.checked, apps})).json());
+    } catch (error) {
+      if (current) apply(current);
+      setText(status, error.message);
+    } finally {
+      saving = false;
+      disable(false);
+    }
+  }
+  for (const control of controls) control.addEventListener('change', save);
+  return card;
+}
+
 function chargeSettings() {
   const card = block('电池充电管理', 'charge-settings');
   card.id = 'm3a-charge-settings';
@@ -4481,7 +4810,8 @@ function chargeSettings() {
   const form = document.createElement('form');
   const enabled = document.createElement('input');
   const notify = document.createElement('input');
-  enabled.type = notify.type = 'checkbox';
+  const factory = document.createElement('input');
+  enabled.type = notify.type = factory.type = 'checkbox';
   const resume = percentInput();
   const stop = percentInput();
   const fields = document.createElement('div');
@@ -4499,9 +4829,16 @@ function chargeSettings() {
   controls.className = 'charge-controls';
   const mainSwitch = switchRow('启用充电管理', enabled);
   const notice = switchRow('充电状态 Bark 通知', notify);
-  controls.append(mainSwitch, fields, notice, save);
+  const factorySwitch = switchRow('同步原厂插电保护区间', factory);
+  const factoryStatus = document.createElement('output');
+  factoryStatus.className = 'field-note';
+  factoryStatus.setAttribute('aria-live', 'polite');
+  controls.append(mainSwitch, fields);
+  if (zte) controls.append(factorySwitch, factoryStatus);
+  controls.append(notice, save);
   form.append(state, controls, feedback);
   section.append(form);
+  let factorySupported = false;
   const apply = (data, saved = false) => {
     showCharging(state, data);
     syncValue(enabled, data.policy.enabled, saved);
@@ -4509,19 +4846,29 @@ function chargeSettings() {
     notify.disabled = !enabled.checked;
     syncValue(resume, data.policy.resume, saved);
     syncValue(stop, data.policy.stop, saved);
+    factorySupported = !!data.factoryRange;
+    syncValue(factory, data.policy.syncFactory ?? false, saved);
+    factory.disabled = !enabled.checked || !factorySupported;
+    const range = data.factoryRange;
+    setText(factoryStatus, data.factoryError || (range ? `原厂当前区间 ${range.resume}%–${range.stop}%` : '原厂充电区间暂不可调'));
     controls.disabled = !data.supported;
   };
-  enabled.addEventListener('change', () => { notify.disabled = !enabled.checked; });
+  enabled.addEventListener('change', () => {
+    notify.disabled = !enabled.checked;
+    factory.disabled = !enabled.checked || !factorySupported;
+  });
   let saving = false;
-  readCard(card, 'battery/charging', data => { if (!saving) apply(data); }, feedback);
+  const refresh = readCard(card, 'battery/charging', data => { if (!saving) apply(data); }, feedback);
   form.addEventListener('submit', async event => {
     event.preventDefault();
     saving = true;
     const policy = { enabled: enabled.checked, notify: notify.checked, resume: resume.valueAsNumber, stop: stop.valueAsNumber };
+    if (zte) policy.syncFactory = factory.checked;
     controls.disabled = true;
     try {
       apply(await (await post('battery/charging', policy)).json(), true);
       feedback.textContent = '已保存';
+      if (zte) setTimeout(() => { if (card.isConnected) void refresh(); }, 800);
     } catch (error) {
       controls.disabled = false;
       feedback.textContent = error.message;
@@ -4704,8 +5051,9 @@ function networkIndicatorSettings() {
 function showBatteryIndicator(output, data) {
   if (Number(output.dataset.sampledAt || 0) > data.sampledAt) return;
   output.dataset.sampledAt = data.sampledAt;
-  const {supported, temperature, level, fault, factory, color, preview, percent} = data;
-  const state = !supported ? '电池灯驱动暂不可用' : fault || (factory ? '原厂控制 · 已保留自定义设置' :
+  const {supported, temperature, level, fault, color, preview, percent} = data;
+  const factory = data.factory && !data.powerSaving;
+  const state = !supported ? '电池灯驱动暂不可用' : fault || (level === 'saving-off' ? '省电熄灯' : factory ? '原厂控制 · 已保留自定义设置' :
     preview ? preview + ' · 正在试亮' : level === 'red' ? (color || '红灯') + ' · 严重高温' : level === 'orange' ? (color || '橙灯') + ' · 高温' :
     level === 'charge-flash' ? '蓝白交替 · 充电中' :
     level === 'charging' ? color + ' · 充电中' : level === 'full' ? color + ' · 已充满' :
@@ -4843,7 +5191,7 @@ function mountBatteryPolicy(page) {
     if (temperature) {
       const sent = temperature.lastSent ? '上次高温通知 ' + new Date(temperature.lastSent).toLocaleString() : '';
       setText(heat, ['温度通知 ' + temperature.high + ' °C 高温 / ' + temperature.critical + ' °C 临界',
-        temperature.configured ? temperature.error || sent : '等待配置 Bark'].filter(Boolean).join(' · '));
+        !temperature.enabled ? '已关闭' : temperature.configured ? temperature.error || sent : '等待配置 Bark'].filter(Boolean).join(' · '));
     }
   };
   form.append(switchRow('电量通知', switchInput), fields, save, output, heat);
@@ -4997,6 +5345,7 @@ function mountTailscale(page) {
   advertiseExit.type = 'checkbox';
   const configSave = actionButton('保持配置');
   configSave.type = 'submit';
+  configSave.disabled = true;
   const configFeedback = document.createElement('output');
   configFeedback.setAttribute('aria-live', 'polite');
   const updateButton = actionButton('检查更新');
@@ -5035,17 +5384,36 @@ function mountTailscale(page) {
   configActions.className = 'advanced-actions m3a-tail-config-actions';
   configActions.append(configSave, configFeedback);
   form.append(fields, toggles, configActions);
+  const settingsFields = [[hostname,'hostname'],[server,'loginServer'],[socks,'socksPort'],[exitNode,'exitNode'],
+    [advertiseRoutes,'advertiseRoutes'],[acceptDNS,'acceptDNS'],[acceptRoutes,'acceptRoutes'],
+    [exitLAN,'exitNodeAllowLAN'],[advertiseExit,'advertiseExitNode']];
+  let configLoaded = false, configSaving = false, configRevision = 0;
+  const applySettings = (settings, force = false) => {
+    for (const [input, key] of settingsFields) {
+      if (force || !edited.has(input)) syncValue(input, settings[key], force);
+    }
+    if (force) edited.clear();
+    configLoaded = true;
+    configSave.disabled = configSaving;
+  };
   form.addEventListener('submit', async event => {
     event.preventDefault();
     event.stopPropagation();
-    configSave.disabled = true;
+    if (!configLoaded || configSaving) return;
+    configRevision++;
+    configSaving = configSave.disabled = true;
+    for (const [input] of settingsFields) input.disabled = true;
     try {
-      await post('tailscale', { action: 'settings', hostname: hostname.value, loginServer: server.value, socksPort: socks.valueAsNumber,
+      const data = await (await post('tailscale', { action: 'settings', hostname: hostname.value, loginServer: server.value, socksPort: socks.valueAsNumber,
         acceptDNS: acceptDNS.checked, acceptRoutes: acceptRoutes.checked,exitNode:exitNode.value,exitNodeAllowLAN:exitLAN.checked,
-        advertiseRoutes:advertiseRoutes.value,advertiseExitNode:advertiseExit.checked });
+        advertiseRoutes:advertiseRoutes.value,advertiseExitNode:advertiseExit.checked })).json();
+      applySettings(data.settings, true);
       configFeedback.textContent = '配置已保存，重新连接内置核心后生效';
     } catch (error) { configFeedback.textContent = error.message; }
-    finally { configSave.disabled = false; }
+    finally {
+      configSaving = configSave.disabled = false;
+      for (const [input] of settingsFields) input.disabled = false;
+    }
   });
   const label = {
     Stopped: '已停止', NoState: '尚未连接', NeedsLogin: '等待授权', NeedsMachineAuth: '等待管理员批准',
@@ -5062,6 +5430,7 @@ function mountTailscale(page) {
   async function update(action = '', enabled) {
     if (loading || !card.isConnected) return;
     loading = true;
+    const revision = configRevision;
     clearTimeout(statusTimer);
     if (action === 'connect' || action === 'disconnect') statusAttempts = 0;
     for (const button of buttons) button.disabled = true;
@@ -5070,15 +5439,7 @@ function mountTailscale(page) {
     try {
       const data = await (await post('tailscale', action === 'autostart' ? {action, enabled} : {action})).json();
       backend = data.backend;
-      if (data.settings) {
-        for (const [field, key] of [[hostname,'hostname'],[server,'loginServer'],[socks,'socksPort'],[exitNode,'exitNode'],
-          [advertiseRoutes,'advertiseRoutes'],[acceptDNS,'acceptDNS'],[acceptRoutes,'acceptRoutes'],
-          [exitLAN,'exitNodeAllowLAN'],[advertiseExit,'advertiseExitNode']]) {
-          if (edited.has(field)) continue;
-          if (field.type === 'checkbox') field.checked = !!data.settings[key];
-          else field.value = data.settings[key] ?? '';
-        }
-      }
+      if (data.settings && !configSaving && revision === configRevision) applySettings(data.settings);
       if (data.update) showUpdate(data.update);
       const owned = data.source === 'ZTE-U30Air-Tool';
       savedAutoStart = !!data.autoStart;

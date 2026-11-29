@@ -39,8 +39,10 @@ type networkIndicator struct {
 	root                       string
 	zte                        *zteAPI
 	zteWiFi, zteCellular       []zteNetworkLED
+	zteAux                     []zteNetworkLED
 	supported                  bool
 	factory                    bool
+	powerSaving                bool
 	policy                     networkLEDPolicy
 	wake                       chan struct{}
 	original                   [3]string
@@ -148,7 +150,8 @@ func (c *networkIndicator) restoreLocked() {
 	if c.zte != nil {
 		wifi := c.driveZTEGroup(c.zteWiFi, "", false)
 		cell := c.driveZTEGroup(c.zteCellular, "", false)
-		if wifi != nil || cell != nil {
+		extra := c.driveZTEGroup(c.zteAux, "", false)
+		if wifi != nil || cell != nil || extra != nil {
 			c.fault = "网络指示灯暂未恢复"
 		}
 		return
@@ -265,7 +268,7 @@ func (c *networkIndicator) apply(sample networkLEDSample, now time.Time) (bool, 
 	if !c.supported {
 		return false, 0
 	}
-	if c.factory {
+	if c.factory && !(c.powerSaving && c.zte != nil) {
 		c.restoreLocked()
 		return c.original != [3]string{} || len(c.zteOriginal) != 0, time.Second
 	}
@@ -311,8 +314,9 @@ func (c *networkIndicator) run(ctx context.Context, command commandFunc) {
 	sample := networkLEDSample{clients: -1}
 	for ctx.Err() == nil {
 		c.mu.Lock()
-		wifi := c.supported && !c.factory && c.policy.WiFi
-		cellular := c.supported && !c.factory && c.policy.Cellular
+		sampling := c.supported && !c.factory && !c.powerSaving
+		wifi := sampling && c.policy.WiFi
+		cellular := sampling && c.policy.Cellular
 		c.mu.Unlock()
 		now := time.Now()
 		if wifi && !now.Before(wifiAt) {
@@ -361,12 +365,16 @@ func (c *networkIndicator) run(ctx context.Context, command commandFunc) {
 
 func (c *networkIndicator) statusLocked() object {
 	rate := c.status.traffic.rate
-	if c.factory || !c.policy.Cellular {
+	if c.factory || c.powerSaving || !c.policy.Cellular {
 		rate = 0
 	}
 	status := object{"policy": c.policy, "supported": c.supported, "clients": c.status.clients,
 		"radio": strings.ToUpper(c.status.uplink.rat), "rate": rate,
 		"blinkHz": cellularBlinkHz(rate), "fault": c.fault, "sampledAt": time.Now().UnixMilli(), "factory": c.factory}
+	if c.powerSaving && c.zte != nil {
+		status["powerSaving"] = true
+		status["clients"], status["radio"] = -1, ""
+	}
 	if c.zte != nil {
 		if c.status.wifiKnown {
 			status["hotspotOn"] = c.status.wifiOn
@@ -489,7 +497,9 @@ func (u *webUI) indicatorScheme(input object) (object, error) {
 			battery.factory, network.factory = !custom, !custom
 			if !custom {
 				battery.refreshLocked("")
-				network.restoreLocked()
+				if !network.powerSaving {
+					network.restoreLocked()
+				}
 			}
 			notifyIndicator(battery.wake)
 			notifyIndicator(network.wake)
@@ -497,7 +507,7 @@ func (u *webUI) indicatorScheme(input object) (object, error) {
 	}
 
 	fault := ""
-	if !scheme.custom && (battery.before != nil || battery.preview != [3]ledReading{} || network.original != [3]string{} || len(network.zteOriginal) != 0) {
+	if !scheme.custom && !network.powerSaving && (battery.before != nil || battery.preview != [3]ledReading{} || network.original != [3]string{} || len(network.zteOriginal) != 0) {
 		fault = "正在恢复原厂控制"
 	}
 	return object{"custom": scheme.custom, "supported": battery.supported || network.supported,

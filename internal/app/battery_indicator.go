@@ -18,6 +18,7 @@ import (
 const ledRoot = "/sys/class/leds"
 const batteryTempPath = "/sys/class/power_supply/battery/temp"
 const batteryFlashInterval = 800 * time.Millisecond
+const batterySavingOff = "saving-off"
 
 var batteryLEDChannels = [3]string{"red", "green", "blue"}
 
@@ -68,6 +69,9 @@ func (p batteryIndicatorPolicy) color(level string) string {
 	case "full":
 		return p.FullColor
 	case "low":
+		if p.LowColor == "" {
+			return "red"
+		}
 		return p.LowColor
 	case "mid":
 		return p.MidColor
@@ -89,10 +93,9 @@ type batteryIndicator struct {
 	maximum          [3]string
 	supported        bool
 	factory          bool
+	powerSaving      bool
 	before           *[3]ledReading
-	releasePeer      func()
 	preview          [3]ledReading
-	previewPeer      func()
 	previewUntil     time.Time
 	previewColor     string
 	level            string
@@ -192,10 +195,14 @@ func indicatorLevel(policy batteryIndicatorPolicy, reading any, previous string)
 	if !policy.Enabled || !ok || celsius < -30 || celsius > 100 {
 		return ""
 	}
-	if celsius >= float64(policy.Critical) || (previous == "red" && celsius > float64(policy.Critical-2)) {
+	return temperatureZone(celsius, previous, policy.High, policy.Critical)
+}
+
+func temperatureZone(celsius float64, previous string, high, critical int) string {
+	if celsius >= float64(critical) || (previous == "red" && celsius > float64(critical-2)) {
 		return "red"
 	}
-	if celsius >= float64(policy.High) || (previous != "" && celsius > float64(policy.High-2)) {
+	if celsius >= float64(high) || (previous != "" && celsius > float64(high-2)) {
 		return "orange"
 	}
 	return ""
@@ -248,10 +255,6 @@ func setIndicatorBrightness(path, value string) error {
 }
 
 func (c *batteryIndicator) restoreLocked() error {
-	if c.releasePeer != nil {
-		defer c.releasePeer()
-		c.releasePeer = nil
-	}
 	if c.before == nil {
 		return nil
 	}
@@ -269,10 +272,6 @@ func (c *batteryIndicator) restoreLocked() error {
 }
 
 func (c *batteryIndicator) restorePreviewLocked() error {
-	if c.previewPeer != nil {
-		defer c.previewPeer()
-		c.previewPeer = nil
-	}
 	var err error
 	for i, channel := range batteryLEDChannels {
 		old := c.preview[i]
@@ -302,19 +301,6 @@ func (c *batteryIndicator) previewBrightnessLocked(channel, value string) error 
 	if c.before != nil {
 		return fmt.Errorf("自定义状态正在使用电池灯，退出该状态后可试亮")
 	}
-	if isZTELed(c.root) && c.previewPeer == nil {
-		release, err := pauseUFIBatteryIndicator()
-		if err != nil {
-			return err
-		}
-		c.previewPeer = release
-		defer func() {
-			if c.preview == [3]ledReading{} {
-				release()
-				c.previewPeer = nil
-			}
-		}()
-	}
 	path := ledPath(c.root, channel, "brightness")
 	for i, name := range batteryLEDChannels {
 		if channel == name && c.preview[i].trigger == "" {
@@ -341,13 +327,6 @@ func (c *batteryIndicator) previewBrightnessLocked(channel, value string) error 
 func (c *batteryIndicator) applyLocked(next string) error {
 	if next == "" {
 		return c.restoreLocked()
-	}
-	if isZTELed(c.root) && c.releasePeer == nil {
-		release, err := pauseUFIBatteryIndicator()
-		if err != nil {
-			return err
-		}
-		c.releasePeer = release
 	}
 	if c.before == nil {
 		var snapshot [3]ledReading
@@ -429,14 +408,28 @@ func (c *batteryIndicator) applyLocked(next string) error {
 	return nil
 }
 
+func batterySavingLevel(thermal string, level any, lowMax int) string {
+	if thermal == "red" {
+		return thermal
+	}
+	if percent, ok := level.(float64); ok && percent >= 0 && percent <= float64(lowMax) {
+		return "low"
+	}
+	if thermal != "" {
+		return thermal
+	}
+	return batterySavingOff
+}
+
 func (c *batteryIndicator) refreshLocked(previous string) {
 	now := time.Now()
+	saving := c.powerSaving && isZTELed(c.root)
 	if previous == "" || now.UnixMilli()-c.sampledAt >= 3500 {
 		c.celsius = sysNumber(c.temp, 10)
 		if value, ok := c.celsius.(float64); ok && (value < -30 || value > 100) {
 			c.celsius = nil
 		}
-		if c.supported && !c.factory && isZTELed(c.root) {
+		if c.supported && (!c.factory || saving) && isZTELed(c.root) {
 			c.power = batteryStatus()
 		}
 		c.sampledAt = now.UnixMilli()
@@ -447,18 +440,29 @@ func (c *batteryIndicator) refreshLocked(previous string) {
 		return
 	}
 	var next string
-	if !c.factory {
+	if !c.factory || saving {
 		if previous == "" {
 			c.thermalLevel = ""
 		}
-		c.thermalLevel = indicatorLevel(c.policy, c.celsius, c.thermalLevel)
+		limits := c.policy
+		if saving && !limits.Enabled {
+			limits.Enabled, limits.High, limits.Critical = true, defaultBatteryIndicator.High, defaultBatteryIndicator.Critical
+		}
+		c.thermalLevel = indicatorLevel(limits, c.celsius, c.thermalLevel)
 		next = c.thermalLevel
 		if isZTELed(c.root) {
 			next = c.policy.lampLevel(c.thermalLevel, c.power)
 		}
+		if saving {
+			low := limits.LowMax
+			if !limits.CapacityLamp {
+				low = defaultBatteryIndicator.LowMax
+			}
+			next = batterySavingLevel(c.thermalLevel, c.power["percent"], low)
+		}
 	}
 	urgent := c.thermalLevel != "" || next == "low"
-	if !c.factory && !urgent && now.Before(c.previewUntil) {
+	if !c.factory && !saving && !urgent && now.Before(c.previewUntil) {
 		return
 	}
 	err := c.restorePreviewLocked()
@@ -481,7 +485,7 @@ func (c *batteryIndicator) statusLocked() object {
 		"level": c.level, "color": zteBatteryColorNames[c.policy.color(c.level)], "rgb": isZTELed(c.root),
 		"percent": c.power["percent"],
 		"preview": zteBatteryColorNames[c.previewColor],
-		"fault":   c.fault, "sampledAt": c.sampledAt, "factory": c.factory}
+		"fault":   c.fault, "sampledAt": c.sampledAt, "factory": c.factory, "powerSaving": c.powerSaving}
 }
 
 func (c *batteryIndicator) status() object {
@@ -604,8 +608,9 @@ func (c *batteryIndicator) run(ctx context.Context) {
 		active := c.before != nil
 		flashAt := c.flashAt
 		flashing := c.level == "charge-flash"
+		saving := c.powerSaving
 		previewUntil := c.previewUntil
-		monitor := c.supported && ((!c.factory && (c.policy.Enabled || (isZTELed(c.root) && (c.policy.CapacityLamp || c.policy.ChargeFlash)) || c.policy.ChargingColor != "" || c.policy.FullColor != "" || !previewUntil.IsZero())) || active ||
+		monitor := c.supported && (saving || (!c.factory && (c.policy.Enabled || (isZTELed(c.root) && (c.policy.CapacityLamp || c.policy.ChargeFlash)) || c.policy.ChargingColor != "" || c.policy.FullColor != "" || !previewUntil.IsZero())) || active ||
 			(c.factory && c.preview != [3]ledReading{}))
 		c.mu.Unlock()
 		if active && unwatch == nil {
@@ -626,6 +631,9 @@ func (c *batteryIndicator) run(ctx context.Context) {
 			}
 			if active && changed == nil {
 				interval = time.Second
+			}
+			if saving && !flashing {
+				interval = 4 * time.Second
 			}
 			if flashing {
 				interval = min(interval, max(20*time.Millisecond, time.Until(flashAt.Add(batteryFlashInterval))))

@@ -162,6 +162,32 @@ func TestChargingHysteresisAndPowerPath(t *testing.T) {
 	}
 }
 
+func TestZTEChargeRangeSyncRestoresOriginalValues(t *testing.T) {
+	dir := t.TempDir()
+	vote := zteChargeVote{parameters: dir, rangeBackup: filepath.Join(dir, "original.json")}
+	for file, value := range map[string]string{"policy_cap_min": "70", "policy_cap_max": "90"} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []struct{ requested, expected zteChargeRange }{
+		{zteChargeRange{93, 95}, zteChargeRange{93, 95}},
+		{zteChargeRange{97, 100}, zteChargeRange{97, 100}},
+		{zteChargeRange{93, 95}, zteChargeRange{93, 95}},
+		{zteChargeRange{}, zteChargeRange{70, 90}},
+	} {
+		if err := vote.syncRange(step.requested); err != nil {
+			t.Fatal(err)
+		}
+		if current, err := vote.readRange(); err != nil || current != step.expected {
+			t.Fatalf("factory range did not apply: got %+v, want %+v, err %v", current, step.expected, err)
+		}
+	}
+	if _, err := os.Stat(vote.rangeBackup); !os.IsNotExist(err) {
+		t.Fatalf("restored range still has a backup: %v", err)
+	}
+}
+
 func TestChargeNoticeRetriesUntilAcknowledged(t *testing.T) {
 	var wantFailure = true
 	var push object
@@ -287,5 +313,72 @@ func TestBatteryTemperatureNoticesEscalateAndRearm(t *testing.T) {
 	if len(titles) != 3 || !strings.Contains(titles[0], "高温") || !strings.Contains(titles[1], "临界") ||
 		!strings.Contains(titles[2], "高温") || current.TemperatureLastSent == 0 {
 		t.Fatalf("unexpected heat alerts: %v", titles)
+	}
+}
+
+func TestCPUTemperatureNoticesShareBarkButKeepIndependentState(t *testing.T) {
+	notices := make(chan map[string]string, 6)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var push map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&push); err != nil {
+			t.Error(err)
+		}
+		notices <- push
+		writeJSON(w, http.StatusOK, object{"code": 200})
+	}))
+	defer server.Close()
+
+	a := &app{client: server.Client()}
+	config := settings{Device: "测试设备", Server: server.URL}
+	state := batteryCheckpoint{TemperatureZone: "red", TemperatureLastSent: 1234}
+	if next, err := a.cpuTemperatureCycle(float64(80), config, state); err != nil || next != state || len(notices) != 0 {
+		t.Fatalf("CPU sent a notice without Bark configured: %+v %v", next, err)
+	}
+	config.Key = "fixture"
+	for _, reading := range []float64{58, 60, 61, 80, 81, 79, 78, 80, 77, 58, 60} {
+		var err error
+		state, err = a.cpuTemperatureCycle(reading, config, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(notices) != 4 || state.CPUTemperatureLastSent == 0 || state.TemperatureZone != "red" || state.TemperatureLastSent != 1234 {
+		t.Fatalf("CPU and battery state were mixed or a notice was repeated: count %d, state %+v", len(notices), state)
+	}
+	for _, threshold := range []string{"60", "80", "80", "60"} {
+		push := <-notices
+		if !strings.Contains(push["group"], "CPU 温度") || !strings.Contains(push["title"], "CPU") ||
+			!strings.Contains(push["body"], "告警阈值："+threshold+" °C") {
+			t.Errorf("unexpected CPU notification: %v", push)
+		}
+	}
+	if next, err := a.cpuTemperatureCycle(nil, config, state); err == nil || next != state {
+		t.Fatalf("invalid readings must preserve alert state: %+v %v", next, err)
+	}
+}
+
+func TestTemperatureSwitchesPersistSeparately(t *testing.T) {
+	a := &app{dir: t.TempDir(), config: settings{Server: defaultServer, Key: "fixture"}}
+	if err := a.saveTemperatureAlerts(object{"cpu": false}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.applySettings(object{"interval": 30}); err != nil {
+		t.Fatal(err)
+	}
+	var saved settings
+	if err := statefile.ReadJSON(a.configPath(), &saved); err != nil || temperatureEnabled(saved.Temperature.CPU) || !temperatureEnabled(saved.Temperature.Battery) {
+		t.Fatalf("separate CPU switch did not survive a Bark configuration write: %+v %v", saved.Temperature, err)
+	}
+	state := batteryCheckpoint{TemperatureZone: "red", CPUTemperatureZone: "red"}
+	next, err := a.cpuTemperatureCycle(float64(90), saved, state)
+	if err != nil || next.CPUTemperatureZone != "" || next.TemperatureZone != "red" {
+		t.Fatalf("disabled CPU policy changed battery state: %+v %v", next, err)
+	}
+	if err := a.saveTemperatureAlerts(object{"battery": false, "cpu": true}); err != nil {
+		t.Fatal(err)
+	}
+	next, err = a.temperatureCycle(object{"celsius": float64(55)}, a.config, defaultBatteryIndicator, state)
+	if err != nil || next.TemperatureZone != "" || next.CPUTemperatureZone != "red" {
+		t.Fatalf("disabled battery policy changed CPU state: %+v %v", next, err)
 	}
 }

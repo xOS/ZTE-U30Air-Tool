@@ -259,14 +259,17 @@ func TestZTERuntimeStatus(t *testing.T) {
 }
 
 func TestZTERadioSettings(t *testing.T) {
-	for _, input := range []object{{"band": 1, "channel": 149}, {"band": 2, "channel": 48}, {"band": 3}} {
+	for _, input := range []object{{"band": 1, "channel": 149}, {"band": 2, "channel": 180}, {"band": 3}} {
 		if _, _, err := zteRadioSettings(input); err == nil {
 			t.Fatalf("accepted unsupported Wi-Fi settings %v", input)
 		}
 	}
-	band, channel, err := zteRadioSettings(object{"band": "2", "channel": "36"})
-	if err != nil || band != 2 || channel != 36 {
+	band, channel, err := zteRadioSettings(object{"band": "2", "channel": "48"})
+	if err != nil || band != 2 || channel != 48 {
 		t.Fatalf("5 GHz channel selection returned band %d, channel %d, error %v", band, channel, err)
+	}
+	if got := parseZTEAllowed5GHz("mPreviousSoftApCapability: SupportedChannelListIn5g[177]\n mCurrentSoftApCapability: SupportedChannelListIn24g[1, 6] SupportedChannelListIn5g[149, 48, 36, 48, 180] SupportedChannelListIn6g[]"); !slices.Equal(got, []int{36, 48, 149}) {
+		t.Fatalf("incorrect driver channel list: %v", got)
 	}
 }
 

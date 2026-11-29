@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"local/zte-u30air-tool/internal/sms"
 	"local/zte-u30air-tool/internal/statefile"
@@ -190,5 +191,72 @@ func TestBarkCombinedAddress(t *testing.T) {
 	update["barkURL"] = ""
 	if err := a.applySettings(update); err != nil || a.config.Key != "" {
 		t.Fatal("failed to clear the combined address")
+	}
+}
+
+func TestSettingsRoutePersistsPartialValues(t *testing.T) {
+	dir := t.TempDir()
+	old := settings{Server: defaultServer, Key: "fixture", Device: "U30 Air", Prefix: "新短信", Interval: 30, AutoReject: true}
+	a := &app{dir: dir, config: old}
+	u := &webUI{app: a}
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8899/v1/settings", nil)
+	res := httptest.NewRecorder()
+	u.route(res, req, "", object{"device": "中兴测试", "interval": 60})
+	if res.Code != http.StatusOK {
+		t.Fatalf("saving a partial configuration failed: %d %s", res.Code, res.Body)
+	}
+	var saved settings
+	if err := statefile.ReadJSON(a.configPath(), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Device != "中兴测试" || saved.Interval != 60 || saved.Key != old.Key || saved.Prefix != old.Prefix || !saved.AutoReject {
+		t.Fatalf("partial save discarded or failed to update settings: %+v", saved)
+	}
+}
+
+func TestSavingSettingsDoesNotWaitForBarkDelivery(t *testing.T) {
+	sqlite, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 unavailable")
+	}
+	dir := t.TempDir()
+	database := filepath.Join(dir, "sms.db")
+	if out, err := exec.Command(sqlite, database, `CREATE TABLE sms (_id INTEGER PRIMARY KEY,date INTEGER,address TEXT,body TEXT,type INTEGER);
+INSERT INTO sms VALUES (5,100,'fixture','sms',1);`).CombinedOutput(); err != nil {
+		t.Fatalf("prepare SMS fixture: %s %v", out, err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	service := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		writeJSON(w, http.StatusOK, object{"code": 200})
+	}))
+	defer service.Close()
+	done := make(chan struct{})
+	defer func() { close(release); <-done }()
+	a := &app{dir: dir, db: sms.DB{Path: database, Tool: sqlite}, client: service.Client(),
+		config: settings{Enabled: true, Server: service.URL, Key: "fixture", Interval: 10}, delivery: deliveryState{Initialized: true}}
+	processed := make(chan error, 1)
+	go func() {
+		defer close(done)
+		_, _, err := a.process()
+		processed <- err
+	}()
+	select {
+	case <-started:
+	case err := <-processed:
+		t.Fatalf("message did not reach Bark: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("message did not reach Bark")
+	}
+	saved := make(chan error, 1)
+	go func() { saved <- a.applySettings(object{"interval": 60}) }()
+	select {
+	case err := <-saved:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("settings were blocked by the pending Bark response")
 	}
 }

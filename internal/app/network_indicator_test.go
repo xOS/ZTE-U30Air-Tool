@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,6 +38,143 @@ func TestNetworkLEDActiveRadio(t *testing.T) {
 				t.Fatalf("got %+v want %+v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestPowerSavingTurnsOffNetworkLightsAndResumesOnExternalPower(t *testing.T) {
+	dir := t.TempDir()
+	lamp := filepath.Join(dir, "wifi")
+	aux := filepath.Join(dir, "aux")
+	for _, path := range []string{lamp, aux} {
+		if err := os.WriteFile(path, []byte("1"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	network := &networkIndicator{
+		zte: &zteAPI{}, supported: true, factory: true, wake: make(chan struct{}, 1),
+		zteWiFi:     []zteNetworkLED{{color: "white", brightness: lamp}},
+		zteAux:      []zteNetworkLED{{brightness: aux}},
+		zteOriginal: map[string]ledReading{}, policy: zteDefaultNetworkLEDPolicy,
+	}
+	control := &powerSavingControl{options: powerSavingOptions{Enabled: true}, network: network}
+	unplugged := object{"present": true, "powerConnected": false}
+	networkSample := networkLEDSample{wifiKnown: true, wifiOn: true}
+	control.refresh(unplugged)
+	if !control.isActive() {
+		t.Fatal("battery supply did not activate power saving")
+	}
+	if _, delay := network.apply(networkSample, time.Now()); delay != 10*time.Second || statefile.ReadText(lamp) != "0" || statefile.ReadText(aux) != "0" {
+		t.Fatalf("network lamp not off or not in slow recheck mode, delay %v", delay)
+	}
+	unplugged["powerConnected"] = true
+	control.refresh(unplugged)
+	network.apply(networkSample, time.Now())
+	if control.isActive() || statefile.ReadText(lamp) != "1" || statefile.ReadText(aux) != "1" || network.policy != zteDefaultNetworkLEDPolicy {
+		t.Fatal("external power did not restore the existing light policy")
+	}
+	delete(unplugged, "powerConnected")
+	control.refresh(unplugged)
+	if control.isActive() {
+		t.Fatal("unknown power source enabled power saving")
+	}
+}
+
+func TestPowerSavingPreservesBatteryWarnings(t *testing.T) {
+	for _, test := range []struct {
+		thermal  string
+		pct      float64
+		expected string
+	}{
+		{"", 94, batterySavingOff}, {"", 20, "low"}, {"orange", 94, "orange"},
+		{"orange", 15, "low"}, {"red", 15, "red"},
+	} {
+		if got := batterySavingLevel(test.thermal, test.pct, 20); got != test.expected {
+			t.Errorf("unexpected lamp state %q for %+v", got, test)
+		}
+	}
+}
+
+func TestPowerSavingPreservesSystemSettings(t *testing.T) {
+	dir := t.TempDir()
+	if err := statefile.SaveJSON(filepath.Join(dir, "power-saving.json"), true); err != nil {
+		t.Fatal(err)
+	}
+	settings := map[string]string{lowPowerKey: "0", powerStickKey: "null", wifiScanKey: "1"}
+	run := func(_ context.Context, cmd string, args ...string) ([]byte, error) {
+		if cmd == "/system/bin/cmd" {
+			settings[lowPowerKey], settings[powerStickKey] = args[2], args[2]
+			return nil, nil
+		}
+		key := args[2]
+		switch args[0] {
+		case "get":
+			return []byte(settings[key]), nil
+		case "put":
+			settings[key] = args[3]
+		case "delete":
+			settings[key] = "null"
+		}
+		return nil, nil
+	}
+	p := newPowerSaving(dir, &networkIndicator{}, nil, nil, &sync.Mutex{}, run)
+	if !p.options.Enabled || p.options.OpenList || p.options.System || len(p.options.Apps) != 0 {
+		t.Fatalf("old switch did not migrate: %+v", p.options)
+	}
+	if err := p.updateScan(t.Context(), true); err != nil || settings[wifiScanKey] != "0" {
+		t.Fatalf("background scans were not disabled: %v", err)
+	}
+	if _, err := p.route(object{"system": true}); err != nil {
+		t.Fatalf("could not save independent Android switch: %v", err)
+	}
+	if err := p.updateSystem(t.Context(), true); err != nil || settings[lowPowerKey] != "1" {
+		t.Fatalf("Android did not enter system battery saver: %v", err)
+	}
+	p = newPowerSaving(dir, &networkIndicator{}, nil, nil, &sync.Mutex{}, run)
+	if !p.options.System {
+		t.Fatal("Android switch did not survive restart")
+	}
+	settings[lowPowerKey] = "0"
+	if err := p.updateSystem(t.Context(), false); err != nil || settings[powerStickKey] != "null" {
+		t.Fatalf("previous Android sticky setting not restored: %v", err)
+	}
+	if err := p.updateScan(t.Context(), false); err != nil || settings[wifiScanKey] != "1" {
+		t.Fatalf("previous scan setting not restored: %v", err)
+	}
+	settings[lowPowerKey], settings[powerStickKey] = "1", "1"
+	if err := p.updateSystem(t.Context(), true); err != nil || p.changes.System != nil {
+		t.Fatalf("previously enabled Android battery saver was claimed: %v", err)
+	}
+	if err := p.updateSystem(t.Context(), false); err != nil || settings[lowPowerKey] != "1" {
+		t.Fatalf("previously enabled Android battery saver was disabled: %v", err)
+	}
+
+}
+
+func TestPowerSavingRestrictsAndRestoresOnlySelectedApps(t *testing.T) {
+	dir := t.TempDir()
+	logs, tools, engineer := "com.sprd.logmanager", "com.sprd.validationtools", "com.sprd.engineermode"
+	modes := map[string]string{logs: "default", tools: "allow", engineer: "ignore"}
+	run := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		pkg := args[4]
+		if args[1] == "set" {
+			modes[pkg] = args[6]
+		}
+		if modes[pkg] == "default" {
+			return []byte("No operations.\nDefault mode: allow"), nil
+		}
+		return []byte(backgroundOp + ": " + modes[pkg] + "; time=0"), nil
+	}
+	p := newPowerSaving(dir, &networkIndicator{}, nil, nil, &sync.Mutex{}, run)
+	p.options.Apps = []string{logs, engineer}
+	if err := p.updateApps(t.Context(), true); err != nil || modes[logs] != "ignore" || modes[tools] != "allow" || len(p.changes.Apps) != 1 {
+		t.Fatalf("unexpected app selection or ownership: %v %v", modes, err)
+	}
+	p = newPowerSaving(dir, &networkIndicator{}, nil, nil, &sync.Mutex{}, run)
+	if err := p.updateApps(t.Context(), false); err != nil || modes[logs] != "default" || modes[engineer] != "ignore" {
+		t.Fatalf("original app permissions not restored: %v %v", modes, err)
+	}
+	if _, err := p.route(object{"apps": []any{"com.android.phone"}}); err == nil {
+		t.Fatal("accepted a package outside the optional application list")
 	}
 }
 

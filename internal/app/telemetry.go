@@ -118,9 +118,6 @@ func (u *webUI) liveStatus(ctx context.Context, password string) object {
 }
 
 func (u *webUI) liveHostStatus(m *liveMonitor, current, previous map[string]cpuSample, now time.Time) object {
-	if m.cpuTempPath == "" {
-		m.cpuTempPath = thermalPath()
-	}
 	var online any
 	if current["cpu"].total > 0 {
 		online = len(current) - 1
@@ -139,7 +136,7 @@ func (u *webUI) liveHostStatus(m *liveMonitor, current, previous map[string]cpuS
 		"cpuCores":   liveCoreUsages(current, previous),
 		"cpuOnline":  online,
 		"cpuClocks":  clocks,
-		"cpuCelsius": sysNumber(m.cpuTempPath, 1000),
+		"cpuCelsius": readCPUTemperature(&m.cpuTempPath),
 		"memory":     memoryStatus(),
 		"storage":    storageStatus(),
 		"battery":    u.app.batteryLiveStatus(),
@@ -363,6 +360,21 @@ func systemLoad() []float64 {
 		load[i] = value
 	}
 	return load
+}
+
+func readCPUTemperature(path *string) any {
+	if *path == "" {
+		*path = thermalPath()
+	}
+	if *path == "" {
+		return nil
+	}
+	celsius, ok := sysNumber(*path, 1000).(float64)
+	if !ok || !(celsius > 0 && celsius <= 150) {
+		*path = ""
+		return nil
+	}
+	return celsius
 }
 
 func sysNumber(path string, divisor float64) any {

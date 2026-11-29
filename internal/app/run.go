@@ -100,11 +100,17 @@ func Run() {
 	if *web == "" {
 		*web = filepath.Join(filepath.Dir(filepath.Dir(executable)), "web")
 	}
-	stockClient := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	stockTransport := http.DefaultTransport.(*http.Transport).Clone()
+	stockTransport.Proxy = nil
+	stockClient := &http.Client{Timeout: 10 * time.Second, Transport: stockTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	stockURL := strings.TrimRight(*stock, "/")
 	ui := &webUI{app: a, assets: *web, stock: stockAPI{base: *stock, client: stockClient, zte: &zteAPI{base: stockURL, client: stockClient,
-		useUFI: zteB14 && stockURL == "http://127.0.0.1:8080", dailyQuotaPath: filepath.Join(*dir, "daily-quota.json"),
-		aclLabelsPath: filepath.Join(*dir, "wifi-acl-labels.json")}}}
+		dailyQuotaPath: filepath.Join(*dir, "daily-quota.json"),
+		aclLabelsPath:  filepath.Join(*dir, "wifi-acl-labels.json")}}}
+	if zteB14 && stockURL == "http://127.0.0.1:8080" {
+		ui.stock.zte.settingsDB = "/data/user/0/com.zte.web/databases/web_settings.db"
+		ui.stock.zte.localGateway = hotspotGateway
+	}
 	ui.sessions.path = filepath.Join(*dir, "web-sessions.json")
 	ui.sessions.seal = true
 	for _, line := range strings.Split(statefile.ReadText(filepath.Join(filepath.Dir(*web), "module.prop")), "\n") {
@@ -124,6 +130,9 @@ func Run() {
 	ui.physicalKeys = powerkey.New(filepath.Join(*dir, "physical-keys.json"))
 	ui.networkLED.zte = ui.stock.zte
 	ui.networkLED.zteWiFi, ui.networkLED.zteCellular = zteNetworkLEDGroups(zteB14)
+	if zteB14 {
+		ui.networkLED.zteAux = zteAuxiliaryLEDs()
+	}
 	ui.networkLED.initialize(*dir)
 	ui.initializeIndicatorScheme(*dir)
 	ui.wifiUplink = wifi.New(filepath.Join(*dir, "wifi-uplink.json"))
@@ -164,7 +173,13 @@ func Run() {
 		}()
 	}
 	go a.worker(smsCtx, dbwatch.Watch(smsCtx, a.db.Path))
+	var powerWorker sync.WaitGroup
 	if runtime.GOOS == "android" {
+		ui.ota, ui.rebootSchedule = initDevicePolicy(*dir, readDeviceTimeZone(smsCtx, ui.runner()))
+		ui.powerSaving = newPowerSaving(*dir, &ui.networkLED, &ui.batteryLED, &ui.openList, &ui.controlMu, ui.runner())
+		go ui.ota.run(smsCtx, ui.runner())
+		go ui.rebootSchedule.run(smsCtx, ui.runner())
+		powerWorker.Go(func() { ui.powerSaving.run(smsCtx) })
 		go ui.preloadInternetAPNs(smsCtx)
 		go ui.runQuotaGuard(smsCtx)
 		calls := deviceCallLog{path: defaultCallDB, sqlite: *tool, run: ui.runner(), zte: true,
@@ -211,6 +226,7 @@ func Run() {
 		log.Print(err)
 	}
 	cancelSMS()
+	powerWorker.Wait()
 	cancelIndicator()
 	cancelKey()
 	keyWorker.Wait()

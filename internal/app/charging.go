@@ -3,9 +3,11 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,10 +17,11 @@ import (
 )
 
 type chargePolicy struct {
-	Enabled bool `json:"enabled"`
-	Notify  bool `json:"notify"`
-	Resume  int  `json:"resume"`
-	Stop    int  `json:"stop"`
+	Enabled     bool `json:"enabled"`
+	Notify      bool `json:"notify"`
+	Resume      int  `json:"resume"`
+	Stop        int  `json:"stop"`
+	SyncFactory bool `json:"syncFactory,omitempty"`
 }
 
 var defaultChargePolicy = chargePolicy{Notify: true, Resume: 60, Stop: 80}
@@ -35,6 +38,7 @@ type chargeControl struct {
 	held          bool
 	state         string
 	fault         string
+	factoryError  string
 	noticeError   string
 	pending       *chargeNotice
 	sampledState  string
@@ -258,7 +262,23 @@ func (a *app) saveChargePolicy(input object) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	next := a.config
-	next.Charging = chargePolicy{Enabled: enabled, Notify: notify, Resume: resume, Stop: stop}
+	syncFactory := next.Charging.SyncFactory
+	if raw, changed := input["syncFactory"]; changed {
+		var ok bool
+		syncFactory, ok = raw.(bool)
+		if !ok {
+			return fmt.Errorf("原厂充电区间同步开关值无效")
+		}
+	}
+	if enabled && syncFactory {
+		if c.zte == nil {
+			return fmt.Errorf("设备未提供可调的原厂充电区间")
+		}
+		if _, err := c.zte.readRange(); err != nil {
+			return err
+		}
+	}
+	next.Charging = chargePolicy{Enabled: enabled, Notify: notify, Resume: resume, Stop: stop, SyncFactory: syncFactory}
 	if err := statefile.SaveJSON(a.configPath(), next); err != nil {
 		return fmt.Errorf("无法保存充电管理设置")
 	}
@@ -283,8 +303,15 @@ func (a *app) chargingStatus(status object) object {
 	a.mu.Unlock()
 	_, _, supported := c.command()
 	c.withDriverState(status)
-	return object{"policy": policy, "supported": supported, "paused": c.managedPause(status),
+	view := object{"policy": policy, "supported": supported, "paused": c.managedPause(status),
 		"state": c.chargeState(status), "barkReady": barkReady, "error": c.fault, "noticeError": c.noticeError}
+	if c.zte != nil {
+		if current, err := c.zte.readRange(); err == nil {
+			view["factoryRange"] = current
+		}
+		view["factoryError"] = c.factoryError
+	}
+	return view
 }
 
 func (a *app) chargeWorker(stop <-chan struct{}, done chan<- struct{}) {
@@ -295,6 +322,16 @@ func (a *app) chargeWorker(stop <-chan struct{}, done chan<- struct{}) {
 		a.mu.Lock()
 		policy := a.config.Charging
 		a.mu.Unlock()
+		c.factoryError = ""
+		if c.zte != nil {
+			var target zteChargeRange
+			if policy.Enabled && policy.SyncFactory {
+				target = zteChargeRange{Resume: policy.Resume, Stop: policy.Stop}
+			}
+			if err := c.zte.syncRange(target); err != nil {
+				c.factoryError = err.Error()
+			}
+		}
 		active := policy.Enabled || c.held
 		interval := 15 * time.Second
 		if active {
@@ -383,9 +420,12 @@ func (a *app) sendChargeNotice(config settings) error {
 const zteChargeControl = "/sys/class/power_supply/interface/charge_control_limit"
 const ztePowerPath = "/sys/firmware/devicetree/base/charger_policy_service/policy,have-power-path"
 const zteChargeStatusFile = "pmic-votable/FCC/status"
+const zteChargeParameters = "/sys/module/zte_misc/parameters"
 
 type zteChargeVote struct {
-	statusFile string
+	statusFile  string
+	parameters  string
+	rangeBackup string
 }
 
 func newZTEChargeVote(dir string) (*zteChargeVote, func()) {
@@ -393,8 +433,10 @@ func newZTEChargeVote(dir string) (*zteChargeVote, func()) {
 		return nil, func() {}
 	}
 	shared := filepath.Join("/sys/kernel/debug", zteChargeStatusFile)
+	vote := &zteChargeVote{statusFile: shared, parameters: zteChargeParameters,
+		rangeBackup: filepath.Join(dir, "charge-factory-range.json")}
 	if _, ok := zteReadChargeVote(statefile.ReadText(shared)); ok {
-		return &zteChargeVote{statusFile: shared}, func() {}
+		return vote, func() {}
 	}
 	// The vote is not readable through sysfs. A read-only debugfs mount under the
 	// root-only module state lets us verify our vote without changing other votes.
@@ -407,19 +449,104 @@ func newZTEChargeVote(dir string) (*zteChargeVote, func()) {
 		return nil, func() {}
 	}
 	file := filepath.Join(point, zteChargeStatusFile)
+	vote.statusFile = file
 	if _, ok := zteReadChargeVote(statefile.ReadText(file)); ok {
-		return &zteChargeVote{statusFile: file}, func() {}
+		return vote, func() {}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if _, err := systemCommand(ctx, "/system/bin/mount", "-t", "debugfs", "-o", "ro,nosuid,nodev,noexec", "debugfs", point); err != nil {
 		return nil, func() {}
 	}
-	return &zteChargeVote{statusFile: file}, func() {
+	return vote, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_, _ = systemCommand(ctx, "/system/bin/umount", point)
 	}
+}
+
+type zteChargeRange struct {
+	Resume int `json:"resume"`
+	Stop   int `json:"stop"`
+}
+
+func (r zteChargeRange) valid() bool { return r.Resume >= 1 && r.Resume < r.Stop && r.Stop <= 100 }
+
+func (z *zteChargeVote) readRange() (zteChargeRange, error) {
+	min, minErr := strconv.Atoi(strings.TrimSpace(statefile.ReadText(filepath.Join(z.parameters, "policy_cap_min"))))
+	max, maxErr := strconv.Atoi(strings.TrimSpace(statefile.ReadText(filepath.Join(z.parameters, "policy_cap_max"))))
+	rangeNow := zteChargeRange{Resume: min, Stop: max}
+	if minErr != nil || maxErr != nil || !rangeNow.valid() {
+		return zteChargeRange{}, fmt.Errorf("暂无法读取中兴原厂充电区间")
+	}
+	return rangeNow, nil
+}
+
+func (z *zteChargeVote) writeRange(before, after zteChargeRange) error {
+	min, max := "policy_cap_min", "policy_cap_max"
+	fields := []struct {
+		name           string
+		previous, next int
+	}{{min, before.Resume, after.Resume}, {max, before.Stop, after.Stop}}
+	if after.Resume >= before.Stop {
+		fields[0], fields[1] = fields[1], fields[0]
+	}
+	for _, field := range fields {
+		if field.previous == field.next {
+			continue
+		}
+		file, err := os.OpenFile(filepath.Join(z.parameters, field.name), os.O_WRONLY|os.O_TRUNC, 0)
+		if err != nil {
+			return fmt.Errorf("无法写入中兴原厂充电区间：%w", err)
+		}
+		_, err = fmt.Fprintln(file, field.next)
+		closeErr := file.Close()
+		if err != nil || closeErr != nil {
+			return fmt.Errorf("无法写入中兴原厂充电区间：%w", errors.Join(err, closeErr))
+		}
+		// Some vendor parameters accept a write without applying it.
+		if statefile.ReadText(filepath.Join(z.parameters, field.name)) != strconv.Itoa(field.next) {
+			return fmt.Errorf("中兴原厂驱动未确认充电区间")
+		}
+	}
+	return nil
+}
+
+func (z *zteChargeVote) syncRange(target zteChargeRange) error {
+	var original zteChargeRange
+	if err := statefile.ReadJSON(z.rangeBackup, &original); err != nil || (original != (zteChargeRange{}) && !original.valid()) {
+		return fmt.Errorf("无法读取原厂充电区间备份")
+	}
+	managed := target.valid()
+	if !managed {
+		if !original.valid() {
+			return nil
+		}
+		target = original
+	}
+	current, err := z.readRange()
+	if err != nil {
+		return err
+	}
+	if current != target {
+		if !original.valid() {
+			if err := statefile.SaveJSON(z.rangeBackup, current); err != nil {
+				return fmt.Errorf("无法备份原厂充电区间")
+			}
+		}
+		if err := z.writeRange(current, target); err != nil {
+			if partial, readErr := z.readRange(); readErr == nil {
+				return errors.Join(err, z.writeRange(partial, current))
+			}
+			return err
+		}
+	}
+	if !managed {
+		if err := os.Remove(z.rangeBackup); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("无法清理原厂充电区间备份")
+		}
+	}
+	return nil
 }
 
 func zteReadChargeVote(raw string) (bool, bool) {

@@ -70,28 +70,7 @@ func (q *quotaGuard) view() object {
 }
 
 func (u *webUI) observeQuota(ctx context.Context) (quotaObservation, error) {
-	z := u.stock.zte
-	u.mu.Lock()
-	password := u.factoryPassword
-	u.mu.Unlock()
-	if password == "" && z.useUFI {
-		if access := ufiCredentials(z.client); access != nil {
-			password = access.password
-		}
-	}
-	if password == "" {
-		return quotaObservation{}, fmt.Errorf("等待原厂管理授权")
-	}
-	if !z.mu.TryLock() {
-		return quotaObservation{}, fmt.Errorf("原厂接口忙，稍后重试")
-	}
-	raw, err := func() (object, error) {
-		defer z.mu.Unlock()
-		if err := z.authenticate(ctx, password); err != nil {
-			return nil, err
-		}
-		return z.read(ctx, zteMonthlyFields+",flux_monthly_rx_bytes,flux_monthly_tx_bytes,monthly_rx_bytes,monthly_tx_bytes")
-	}()
+	raw, err := u.readQuotaSettings(ctx)
 	if err != nil {
 		return quotaObservation{}, err
 	}
@@ -120,6 +99,27 @@ func (u *webUI) observeQuota(ctx context.Context) (quotaObservation, error) {
 	}
 	view.month = time.Now().In(location).Format("2006-01")
 	return view, nil
+}
+
+func (u *webUI) readQuotaSettings(ctx context.Context) (object, error) {
+	z := u.stock.zte
+	if z.settingsDB != "" {
+		return z.readNativeQuota(ctx)
+	}
+	u.mu.Lock()
+	password := u.factoryPassword
+	u.mu.Unlock()
+	if password == "" {
+		return nil, fmt.Errorf("等待原厂管理授权")
+	}
+	if !z.mu.TryLock() {
+		return nil, fmt.Errorf("原厂接口忙，稍后重试")
+	}
+	defer z.mu.Unlock()
+	if err := z.authenticate(ctx, password); err != nil {
+		return nil, err
+	}
+	return z.read(ctx, zteMonthlyFields+",flux_monthly_rx_bytes,flux_monthly_tx_bytes,monthly_rx_bytes,monthly_tx_bytes")
 }
 
 func deliverQuotaNotices(s *quotaCheckpoint, send func(int) error, save func() error) error {

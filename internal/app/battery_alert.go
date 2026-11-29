@@ -16,14 +16,52 @@ type batteryPolicy struct {
 	High    int  `json:"high"`
 }
 
+const (
+	cpuHighTemperature     = 60
+	cpuCriticalTemperature = 80
+)
+
 var defaultBatteryPolicy = batteryPolicy{Low: 20, High: 100}
 
+type temperatureAlertPolicy struct {
+	CPU     *bool `json:"cpu,omitempty"`
+	Battery *bool `json:"battery,omitempty"`
+}
+
+func temperatureEnabled(value *bool) bool { return value == nil || *value }
+
+func (a *app) saveTemperatureAlerts(input object) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	next := a.config
+	for _, field := range []struct {
+		key     string
+		setting **bool
+	}{{"cpu", &next.Temperature.CPU}, {"battery", &next.Temperature.Battery}} {
+		if raw, present := input[field.key]; present {
+			value, ok := raw.(bool)
+			if !ok {
+				return fmt.Errorf("温度通知开关值无效")
+			}
+			*field.setting = &value
+		}
+	}
+	if err := statefile.SaveJSON(a.configPath(), next); err != nil {
+		return fmt.Errorf("无法保存温度通知设置")
+	}
+	a.config = next
+	a.wakeBattery()
+	return nil
+}
+
 type batteryCheckpoint struct {
-	Policy              batteryPolicy `json:"policy"`
-	Zone                string        `json:"zone"`
-	LastSent            int64         `json:"lastSent,omitempty"`
-	TemperatureZone     string        `json:"temperatureZone,omitempty"`
-	TemperatureLastSent int64         `json:"temperatureLastSent,omitempty"`
+	Policy                 batteryPolicy `json:"policy"`
+	Zone                   string        `json:"zone"`
+	LastSent               int64         `json:"lastSent,omitempty"`
+	TemperatureZone        string        `json:"temperatureZone,omitempty"`
+	TemperatureLastSent    int64         `json:"temperatureLastSent,omitempty"`
+	CPUTemperatureZone     string        `json:"cpuTemperatureZone,omitempty"`
+	CPUTemperatureLastSent int64         `json:"cpuTemperatureLastSent,omitempty"`
 }
 
 func batteryZone(percent float64, policy batteryPolicy) string {
@@ -72,13 +110,16 @@ func (a *app) saveBatteryPolicy(input object) error {
 func (a *app) batteryAlertStatus(thermal batteryIndicatorPolicy) object {
 	a.mu.Lock()
 	policy := a.config.Battery
+	alarm := a.config.Temperature
 	configured := a.config.Key != ""
 	a.mu.Unlock()
 	a.batteryMu.Lock()
 	defer a.batteryMu.Unlock()
 	return object{"policy": policy, "lastSent": a.batteryCheckpoint.LastSent, "error": a.batteryError,
-		"temperature": object{"configured": configured, "high": thermal.High, "critical": thermal.Critical,
-			"lastSent": a.batteryCheckpoint.TemperatureLastSent, "error": a.temperatureError}}
+		"temperature": object{"configured": configured, "enabled": temperatureEnabled(alarm.Battery), "high": thermal.High, "critical": thermal.Critical,
+			"lastSent": a.batteryCheckpoint.TemperatureLastSent, "error": a.temperatureError},
+		"cpuTemperature": object{"configured": configured, "enabled": temperatureEnabled(alarm.CPU), "high": cpuHighTemperature, "critical": cpuCriticalTemperature,
+			"lastSent": a.batteryCheckpoint.CPUTemperatureLastSent, "error": a.cpuTemperatureError}}
 }
 
 func batteryAlertBody(status object, level float64, zone string, policy batteryPolicy) string {
@@ -156,6 +197,10 @@ func (a *app) batteryCycle(status object, config settings, previous batteryCheck
 }
 
 func (a *app) temperatureCycle(status object, config settings, policy batteryIndicatorPolicy, current batteryCheckpoint) (batteryCheckpoint, error) {
+	if !temperatureEnabled(config.Temperature.Battery) {
+		current.TemperatureZone = ""
+		return current, nil
+	}
 	if config.Key == "" {
 		return current, nil
 	}
@@ -183,9 +228,38 @@ func (a *app) temperatureCycle(status object, config settings, policy batteryInd
 	return current, nil
 }
 
+func (a *app) cpuTemperatureCycle(reading any, config settings, current batteryCheckpoint) (batteryCheckpoint, error) {
+	if !temperatureEnabled(config.Temperature.CPU) {
+		current.CPUTemperatureZone = ""
+		return current, nil
+	}
+	if config.Key == "" {
+		return current, nil
+	}
+	celsius, ok := reading.(float64)
+	if !ok || !(celsius > 0 && celsius <= 150) {
+		return current, fmt.Errorf("暂无法读取 CPU 温度")
+	}
+	zone := temperatureZone(celsius, current.CPUTemperatureZone, cpuHighTemperature, cpuCriticalTemperature)
+	if zone != current.CPUTemperatureZone && (zone == "red" || (zone == "orange" && current.CPUTemperatureZone == "")) {
+		title, limit := "CPU 高温", cpuHighTemperature
+		if zone == "red" {
+			title, limit = "CPU 温度达到临界值", cpuCriticalTemperature
+		}
+		body := fmt.Sprintf("当前 CPU 温度：%.1f °C\n告警阈值：%d °C", celsius, limit)
+		if err := sendBarkGroup(a.client, config, config.Device+" · "+title, body, "ZTE-U30Air-Tool CPU 温度"); err != nil {
+			return current, err
+		}
+		current.CPUTemperatureLastSent = time.Now().UnixMilli()
+	}
+	current.CPUTemperatureZone = zone
+	return current, nil
+}
+
 func (a *app) batteryWorker(thermal func() batteryIndicatorPolicy) {
 	current := a.batteryCheckpoint
 	var dirty bool
+	var cpuPath string
 	for {
 		a.mu.Lock()
 		config := a.config
@@ -194,8 +268,13 @@ func (a *app) batteryWorker(thermal func() batteryIndicatorPolicy) {
 		if config.Battery.Enabled || config.Key != "" {
 			status = batteryStatus()
 		}
+		var cpuReading any
+		if config.Key != "" && temperatureEnabled(config.Temperature.CPU) {
+			cpuReading = readCPUTemperature(&cpuPath)
+		}
 		next, err := a.batteryCycle(status, config, current)
 		next, temperatureErr := a.temperatureCycle(status, config, thermal(), next)
+		next, cpuTemperatureErr := a.cpuTemperatureCycle(cpuReading, config, next)
 		if current != next || dirty {
 			dirty = statefile.SaveJSON(a.batteryPath(), next) != nil
 			if dirty && err == nil {
@@ -212,6 +291,10 @@ func (a *app) batteryWorker(thermal func() batteryIndicatorPolicy) {
 		}
 		if temperatureErr != nil {
 			a.temperatureError = temperatureErr.Error()
+		}
+		a.cpuTemperatureError = ""
+		if cpuTemperatureErr != nil {
+			a.cpuTemperatureError = cpuTemperatureErr.Error()
 		}
 		a.batteryMu.Unlock()
 		noticeErr := a.sendChargeNotice(config)

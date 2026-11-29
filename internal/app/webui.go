@@ -55,6 +55,9 @@ type webUI struct {
 	deletePreview   deletePreview
 	command         commandFunc
 	maintenance     maintenanceState
+	ota             *otaControl
+	rebootSchedule  *rebootControl
+	powerSaving     *powerSavingControl
 	zteLogMu        sync.Mutex
 	zteLogStarted   time.Time
 	tailscale       services.Tailscale
@@ -280,6 +283,9 @@ func (u *webUI) static(w http.ResponseWriter, r *http.Request) {
 }
 
 func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, input object) {
+	if u.powerSaving != nil {
+		w.Header().Set("X-ZTE-Power-Saving", strconv.FormatBool(u.powerSaving.isActive()))
+	}
 	var data object
 	var err error
 	switch r.URL.Path {
@@ -338,6 +344,10 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		} else {
 			data = u.telemetry(r.Context(), password)
 		}
+		if input["powerSaving"] == true && u.powerSaving != nil {
+			data = maps.Clone(data)
+			data["powerSaving"], _ = u.powerSaving.route(nil)
+		}
 	case "/v1/traffic":
 		data = u.trafficPage(r.Context(), password)
 	case "/v1/runtime":
@@ -371,6 +381,18 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		} else {
 			data, err = u.stock.zte.deviceSettings(r.Context(), password, input)
 		}
+	case "/v1/device/ota":
+		if u.ota == nil {
+			err = fmt.Errorf("当前平台未提供 OTA 控制")
+		} else {
+			data, err = u.ota.route(r.Context(), u.runner(), input)
+		}
+	case "/v1/device/reboot-schedule":
+		if u.rebootSchedule == nil {
+			err = fmt.Errorf("当前平台未提供定时重启")
+		} else {
+			data, err = u.rebootSchedule.route(input)
+		}
 	case "/v1/hosts":
 		data, err = u.hosts.route(r.Context(), input)
 	case "/v1/sms/forwarding":
@@ -385,6 +407,13 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 	case "/v1/battery/alerts":
 		if _, ok := input["enabled"]; ok {
 			err = u.app.saveBatteryPolicy(input)
+		}
+		data = u.app.batteryAlertStatus(u.batteryLED.policySnapshot())
+	case "/v1/temperature/alerts":
+		_, cpu := input["cpu"]
+		_, battery := input["battery"]
+		if cpu || battery {
+			err = u.app.saveTemperatureAlerts(input)
 		}
 		data = u.app.batteryAlertStatus(u.batteryLED.policySnapshot())
 	case "/v1/devices/alerts":
@@ -456,15 +485,22 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			err = u.app.saveChargePolicy(input)
 		}
 		data = u.app.chargingStatus(batteryStatus())
+	case "/v1/battery/power-saving":
+		if u.powerSaving == nil {
+			err = fmt.Errorf("当前平台未提供省电模式")
+		} else {
+			data, err = u.powerSaving.route(input)
+			if err == nil {
+				w.Header().Set("X-ZTE-Power-Saving", strconv.FormatBool(data["active"] == true))
+			}
+		}
 	case "/v1/battery/indicator":
 		data, err = u.batteryLED.route(input)
 		if err == nil && input["enabled"] != nil {
 			u.app.wakeBattery()
 		}
 	case "/v1/settings":
-		if _, changed := input["enabled"]; changed {
-			err = u.app.applySettings(input)
-		}
+		err = u.app.applySettings(input)
 		data = u.app.forwardStatus()
 	case "/v1/test":
 		u.app.mu.Lock()
@@ -828,36 +864,64 @@ func (u *webUI) physicalKeySettings(input object) (object, error) {
 }
 
 func (a *app) applySettings(input object) error {
+	changed := false
+	for _, key := range []string{"barkURL", "webhook", "secret", "clearSecret", "enabled", "device", "keyword", "interval"} {
+		if _, ok := input[key]; ok {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return nil
+	}
 	a.mu.Lock()
-	old := a.config
-	a.mu.Unlock()
-	server := strings.TrimSpace(jsonvalue.Text(input["webhook"]))
-	if server == "" {
-		server = old.Server
+	defer a.mu.Unlock()
+	next := a.config
+	if endpoint := strings.TrimSpace(jsonvalue.Text(input["webhook"])); endpoint != "" {
+		next.Server = endpoint
 	}
 	clear, _ := input["clearSecret"].(bool)
-	key := strings.TrimSpace(jsonvalue.Text(input["secret"]))
-	if address, ok := input["barkURL"].(string); ok {
-		var err error
-		server, key, err = splitBarkURL(address)
+	if key := strings.TrimSpace(jsonvalue.Text(input["secret"])); key != "" || clear {
+		next.Key = key
+	}
+	if raw, present := input["barkURL"]; present {
+		address, ok := raw.(string)
+		if !ok {
+			return fmt.Errorf("请输入有效的 Bark 地址")
+		}
+		server, key, err := splitBarkURL(address)
 		if err != nil {
 			return err
 		}
+		next.Server, next.Key = server, key
 		clear = key == ""
 	}
-	enabled, _ := input["enabled"].(bool)
-	config := settings{Server: server, Key: key, Enabled: enabled,
-		Device: strings.TrimSpace(jsonvalue.Text(input["device"])), Prefix: strings.TrimSpace(jsonvalue.Text(input["keyword"])), Interval: stockInt(input, "interval")}
-	if config.Device == "" {
-		config.Device = "U30 Air"
+	if raw, present := input["enabled"]; present {
+		value, ok := raw.(bool)
+		if !ok {
+			return fmt.Errorf("短信转发开关值无效")
+		}
+		next.Enabled = value
 	}
-	if config.Prefix == "" {
-		config.Prefix = "新短信"
+	if raw, present := input["device"]; present {
+		next.Device = strings.TrimSpace(jsonvalue.Text(raw))
+		if next.Device == "" {
+			next.Device = "U30 Air"
+		}
 	}
-	if config.Interval < 10 || config.Interval > 300 {
-		return fmt.Errorf("检查间隔应为 10–300 秒")
+	if raw, present := input["keyword"]; present {
+		next.Prefix = strings.TrimSpace(jsonvalue.Text(raw))
+		if next.Prefix == "" {
+			next.Prefix = "新短信"
+		}
 	}
-	return a.save(config, clear)
+	if _, present := input["interval"]; present {
+		next.Interval = stockInt(input, "interval")
+		if next.Interval < 10 || next.Interval > 300 {
+			return fmt.Errorf("检查间隔应为 10–300 秒")
+		}
+	}
+	return a.saveLocked(next, clear)
 }
 
 func (a *app) clearQueue() error {

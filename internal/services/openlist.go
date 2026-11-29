@@ -49,13 +49,14 @@ type openListProcess struct {
 
 // OpenList manages the bundled server and its persisted configuration.
 type OpenList struct {
-	dir        string
-	binDir     string
-	mu         sync.Mutex
-	message    string
-	updateMu   sync.Mutex
-	updating   bool
-	updateText string
+	dir         string
+	binDir      string
+	mu          sync.Mutex
+	message     string
+	updateMu    sync.Mutex
+	updating    bool
+	updateText  string
+	powerSaving bool
 }
 
 // NewOpenList constructs the OpenList manager for the given state and binary directories.
@@ -327,12 +328,92 @@ func (o *OpenList) stop(p openListProcess) error {
 	return nil
 }
 
+func (o *OpenList) powerResumePath() string {
+	return filepath.Join(o.dir, "power-resume.json")
+}
+
+func openListBusy(port int) bool {
+	for _, table := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		data, err := os.ReadFile(table)
+		if err != nil {
+			return true
+		}
+		for line := range strings.SplitSeq(string(data), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 4 || fields[3] != "01" {
+				continue
+			}
+			_, local, _ := strings.Cut(fields[1], ":")
+			if number, _ := strconv.ParseInt(local, 16, 32); int(number) == port {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SetPowerSaving pauses an idle bundled service and resumes only a service it paused.
+func (o *OpenList) SetPowerSaving(ctx context.Context, enabled bool) (string, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.powerSaving = enabled
+	path := o.powerResumePath()
+	var resumeBoot string
+	if err := statefile.ReadJSON(path, &resumeBoot); err != nil {
+		return "", fmt.Errorf("无法读取 OpenList 恢复记录")
+	}
+	if !enabled && resumeBoot == "" {
+		return "", nil
+	}
+	boot := statefile.ReadText("/proc/sys/kernel/random/boot_id")
+	if boot == "" {
+		return "", fmt.Errorf("无法确认 OpenList 当前开机状态")
+	}
+	if resumeBoot != "" && resumeBoot != boot {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		resumeBoot = ""
+	}
+	if enabled {
+		process := o.process()
+		if process.PID == 0 {
+			if resumeBoot == boot {
+				return "paused", nil
+			}
+			return "stopped", nil
+		}
+		if openListBusy(process.Port) {
+			return "busy", nil
+		}
+		if resumeBoot == "" {
+			if err := statefile.SaveJSON(path, boot); err != nil {
+				return "", fmt.Errorf("无法保存 OpenList 恢复记录")
+			}
+		}
+		return "paused", o.stop(process)
+	}
+	if resumeBoot == boot {
+		cfg, err := o.settings()
+		if err != nil {
+			return "", err
+		}
+		if err := o.start(ctx, cfg); err != nil {
+			return "", err
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+	return "", nil
+}
+
 // Restore starts OpenList when its startup preference is enabled.
 func (o *OpenList) Restore() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	cfg, err := o.settings()
-	if err == nil && cfg.AutoStart && o.process().PID == 0 {
+	if err == nil && cfg.AutoStart && !o.powerSaving && o.process().PID == 0 {
 		err = o.start(context.Background(), cfg)
 	}
 	if err != nil {
@@ -351,9 +432,17 @@ func (o *OpenList) Route(ctx context.Context, input map[string]any) (map[string]
 	switch action := jsonvalue.Text(input["action"]); action {
 	case "":
 	case "start":
+		if o.powerSaving && o.process().PID == 0 {
+			return nil, fmt.Errorf("省电模式正在暂停 OpenList")
+		}
 		err = o.start(ctx, cfg)
 	case "stop":
 		err = o.stop(o.process())
+		if err == nil {
+			if removeErr := os.Remove(o.powerResumePath()); removeErr != nil && !os.IsNotExist(removeErr) {
+				err = fmt.Errorf("无法取消 OpenList 自动恢复")
+			}
+		}
 	case "autostart", "settings":
 		if action == "autostart" {
 			enabled, ok := input["enabled"].(bool)
@@ -392,5 +481,5 @@ func (o *OpenList) Route(ctx context.Context, input map[string]any) (map[string]
 	_, version := o.core()
 	return map[string]any{"running": p.PID != 0 && openListReady(ctx, p.Port), "processActive": p.PID != 0,
 		"port": cfg.Port, "runningPort": p.Port, "version": version, "runningVersion": p.Version,
-		"autoStart": cfg.AutoStart, "update": o.updateStatus(), "message": o.message}, nil
+		"autoStart": cfg.AutoStart, "powerSaving": o.powerSaving && p.PID == 0, "update": o.updateStatus(), "message": o.message}, nil
 }
