@@ -345,6 +345,9 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		data, err = u.openList.Route(r.Context(), input)
 	case "/v1/network/tuning":
 		data, err = u.networkTuning.Route(r.Context(), input)
+		if data != nil {
+			data["repeaterActive"] = u.repeater.live.Load() != nil
+		}
 	case "/v1/network/dns":
 		data, err = u.dns.route(r.Context(), u.runner(), input)
 	case "/v1/network/firewall":

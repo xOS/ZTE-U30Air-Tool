@@ -1,15 +1,87 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestZTEZeroQuotaDisablesBothPeriods(t *testing.T) {
+	for _, value := range []any{"", "invalid", -1, 0.5, 104857601} {
+		if _, err := zteQuotaInput(object{"daily_package": value, "daily_package_enable": "1"}, "daily"); err == nil {
+			t.Fatalf("invalid quota value was accepted: %v", value)
+		}
+	}
+	// The vendor can retain its previous size after the limit switch is disabled.
+	switchValue, size := "1", "2_1024"
+	factory := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+			return
+		}
+		var reply object
+		switch {
+		case r.Form.Get("goformId") == "DATA_LIMIT_SETTING":
+			switchValue = r.Form.Get("flux_data_volume_limit_switch")
+			if value := r.Form.Get("flux_data_volume_limit_size"); value != "" {
+				size = value
+			}
+			reply = object{"result": "success"}
+		case r.Form.Get("cmd") == zteMonthlyFields:
+			reply = object{"flux_data_volume_limit_switch": switchValue,
+				"flux_data_volume_limit_unit": "data", "flux_data_volume_limit_size": size}
+		case r.Form.Get("cmd") == "wa_inner_version,cr_version":
+			reply = object{"wa_inner_version": "web", "cr_version": "modem"}
+		case r.Form.Get("cmd") == "RD":
+			reply = object{"RD": "challenge"}
+		default:
+			t.Error("unexpected firmware operation")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(reply)
+	}))
+	defer factory.Close()
+	z := &zteAPI{base: factory.URL, client: factory.Client(), dailyQuotaPath: filepath.Join(t.TempDir(), "daily.json")}
+	for _, mib := range []int{0, 1024} {
+		wantSwitch := "1"
+		if mib == 0 {
+			wantSwitch = "0"
+		}
+		daily, dailyErr := z.setDailyQuota(object{"daily_package_enable": "1", "daily_package": mib})
+		monthly, monthlyErr := z.setMonthlyQuota(t.Context(), object{"monthly_package_enable": "1", "monthly_package": mib})
+		if dailyErr != nil || monthlyErr != nil || stockText(daily, "daily_package_enable") != wantSwitch ||
+			stockText(monthly, "monthly_package_enable") != wantSwitch || monthly["monthly_package"] != mib {
+			t.Fatalf("unexpected quota confirmation: %v (%v), %v (%v)", daily, dailyErr, monthly, monthlyErr)
+		}
+		raw, err := z.read(t.Context(), zteMonthlyFields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := zteBase(raw)
+		z.addDailyQuota(base)
+		usage := trafficUsage(base)
+		for _, period := range []string{"daily", "monthly"} {
+			if mib == 0 && (nested(usage, period+".unlimited") != true || nested(usage, period+".limitMB") != nil) {
+				t.Fatalf("%s zero quota still active: %v", period, usage)
+			}
+			if mib > 0 && nested(usage, period+".limitMB") != float64(mib) {
+				t.Fatalf("%s positive quota was not restored: %v", period, usage)
+			}
+		}
+	}
+	if base := zteBase(object{"flux_data_volume_limit_switch": "1", "flux_data_volume_limit_unit": "data",
+		"flux_data_volume_limit_size": "0.00_1024"}); base["monthly_package_enable"] != "0" {
+		t.Fatalf("a reported zero quota would still activate the quota guard: %v", base)
+	}
+}
 
 func TestQuotaNoticesAcrossThresholdsAndRestart(t *testing.T) {
 	var state quotaCheckpoint

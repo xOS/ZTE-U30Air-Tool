@@ -212,7 +212,7 @@ func TestTrafficDoesNotUseLegacyOrSentinelCountersForCalendarUsage(t *testing.T)
 		"monthly_package":        "0",
 	})
 	if nested(status, "monthly.usedMB") != nil || nested(status, "daily.usedMB") != nil ||
-		nested(status, "monthly.limitMB") != nil || status["totalMB"] != nil {
+		nested(status, "monthly.limitMB") != nil || nested(status, "monthly.unlimited") != true || status["totalMB"] != nil {
 		t.Fatalf("invalid or differently scoped counters were shown as calendar usage: %v", status)
 	}
 }

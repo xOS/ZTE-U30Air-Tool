@@ -76,11 +76,12 @@ func (u *webUI) observeQuota(ctx context.Context) (quotaObservation, error) {
 	}
 	var view quotaObservation
 	location := time.Local
-	switch stockText(raw, "flux_data_volume_limit_switch") {
+	base := zteBase(raw)
+	switch stockText(base, "monthly_package_enable") {
 	case "0":
 		// A confirmed disabled quota can release a block owned by this tool.
 	case "1":
-		usage := u.traffic.usage(ctx, u.runner(), zteBase(raw))
+		usage := u.traffic.usage(ctx, u.runner(), base)
 		view.limit, _ = nested(usage, "monthly.limitMB").(float64)
 		used, ok := nested(usage, "monthly.usedMB").(float64)
 		if view.limit <= 0 || !ok || used < 0 {

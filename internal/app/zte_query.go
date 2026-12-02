@@ -177,8 +177,11 @@ func zteBase(raw object) object {
 		view["internet_conn"] = "1"
 	}
 	if stockText(raw, "flux_data_volume_limit_unit") == "data" {
-		if size := zteQuotaMiB(stockText(raw, "flux_data_volume_limit_size")); size > 0 {
+		if size, valid := zteQuotaMiB(stockText(raw, "flux_data_volume_limit_size")); valid {
 			view["monthly_package"] = size
+			if size == 0 && stockText(view, "monthly_package_enable") == "1" {
+				view["monthly_package_enable"] = "0"
+			}
 		}
 	}
 	if volume := zteTrafficMB(raw, "flux_monthly_rx_bytes", "flux_monthly_tx_bytes"); volume != nil {

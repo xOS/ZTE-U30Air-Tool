@@ -31,6 +31,17 @@ layout.textContent = `
 .zte-band-groups fieldset{min-inline-size:0;margin:0;padding:10px 12px;border:1px solid var(--outline-variant);border-radius:12px}
 .zte-band-choices{display:flex;flex-wrap:wrap;gap:7px}
 #app .zte-band-choices .button{min-width:0;width:auto;min-height:34px;padding:4px 12px}
+.zte-save-feedback{display:block;min-inline-size:0;max-inline-size:100%;overflow-wrap:anywhere}
+.zte-save-result{display:inline-block;box-sizing:border-box;max-inline-size:100%;padding:7px 11px;border-radius:10px;font-size:13px;font-weight:650;line-height:1.55;white-space:normal;overflow-wrap:anywhere}
+.zte-save-result[data-state="pending"]{background:#eaf3ff;color:#164e91}
+.zte-save-result[data-state="success"]{background:#dcf8e8;color:#126339}
+.zte-save-result[data-state="error"]{background:#ffebeb;color:#a52129}
+.zte-save-result[data-state="pending"]::before{content:'…';margin-inline-end:7px}
+.zte-save-result[data-state="success"]::before{content:'✓';margin-inline-end:7px}
+.zte-save-result[data-state="error"]::before{content:'!';margin-inline-end:7px}
+form > .zte-save-feedback{grid-column:1 / -1}
+#advanced-traffic .zte-traffic-limit-fields{grid-template-columns:minmax(0,1fr);gap:10px}
+#advanced-traffic .zte-traffic-limit-fields fieldset{align-items:center;margin-bottom:10px}
 `;
 document.head.append(layout);
 const nativeFetch = window.fetch.bind(window);
@@ -82,6 +93,7 @@ let smsSending = false, smsFeedback = '';
 const adminStorageKey = 'm2a_admin';
 const sessionMarker = 'zte-browser-session';
 let signingOut = false;
+let nativeSave;
 
 function rememberSession() {
   password = sessionMarker;
@@ -159,8 +171,21 @@ window.fetch = async (input, options) => {
   const observedRequest = observed.includes(url.pathname);
   const sessionRequest = password === sessionMarker && url.pathname.startsWith('/v1/') &&
     url.pathname !== '/v1/maintenance/upload';
-  if (url.origin !== location.origin || (!observedRequest && !sessionRequest)) return nativeFetch(input, options);
+  const nativeWrite = url.origin === location.origin && nativeSave?.path === url.pathname && nativeSave.form.isConnected;
+  if (url.origin !== location.origin || (!observedRequest && !sessionRequest && !nativeWrite)) return nativeFetch(input, options);
   let request = new Request(input, options);
+  let feedback;
+  if (nativeWrite && request.method === 'POST') {
+    const {form} = nativeSave;
+    nativeSave = undefined;
+    feedback = form.querySelector(':scope > .zte-save-feedback');
+    if (!feedback) {
+      feedback = document.createElement('output');
+      feedback.className = 'zte-save-feedback';
+      form.append(feedback);
+    }
+    showSaveResult(feedback, 'pending');
+  }
   const body = await request.clone().json().catch(() => null);
   if (body && url.pathname === '/v1/settings' && typeof body.webhook === 'string' &&
       document.querySelector('form[data-submit="save-forward"]')) {
@@ -190,8 +215,22 @@ window.fetch = async (input, options) => {
     body.password = sessionMarker;
     request = new Request(request, { credentials: 'same-origin', body: JSON.stringify(body) });
   }
-  const response = await nativeFetch(request);
+  let response;
+  try {
+    response = await nativeFetch(request);
+  } catch (error) {
+    if (feedback) showSaveResult(feedback, 'error', error);
+    throw error;
+  }
   checkSession(response);
+  if (feedback) {
+    const result = await response.clone().json().catch(() => null);
+    if (response.ok && result && acceptedWrite(result)) {
+      showSaveResult(feedback, 'success', result.message);
+    } else {
+      showSaveResult(feedback, 'error', result?.error || result?.message || result?.msg || '设备未确认写入');
+    }
+  }
   if (response.ok && body && observedRequest) {
     if (url.pathname === '/v1/login' && (await response.clone().json()).session) rememberSession();
     if (password !== sessionMarker && typeof body.password === 'string' && body.password) password = body.password;
@@ -502,6 +541,7 @@ function mountZTESMSParameters(page) {
   form.replaceChildren(fields, actions);
   async function load(input = {}) {
     save.disabled = refresh.disabled = fields.disabled = true;
+    if (input.action) showSaveResult(output, 'pending');
     if (!center.value && !output.textContent) setText(output, '正在读取基带设置');
     try {
       const data = await (await post('sms/parameters', input)).json();
@@ -513,9 +553,16 @@ function mountZTESMSParameters(page) {
       validity.select.disabled = !data.validity;
       syncPickers.get(validity.select)?.();
       save.disabled = false;
-      output.textContent = input.action ? '已回读短信参数' : report.disabled ? '基带未报告送达报告状态' : '';
-    } catch (error) { output.textContent = error.message; }
-    finally { refresh.disabled = fields.disabled = false; }
+      if (input.action) showSaveResult(output, 'success', '短信参数已通过回读');
+      else if (!output.querySelector('.zte-save-result')) setText(output, report.disabled ? '基带未报告送达报告状态' : '');
+    } catch (error) {
+      if (input.action) showSaveResult(output, 'error', error);
+      else setText(output, error.message);
+    }
+    finally {
+      if (input.action) save.disabled = false;
+      refresh.disabled = fields.disabled = false;
+    }
   }
   form.addEventListener('submit', event => {
     event.preventDefault();
@@ -799,20 +846,12 @@ function glyph(name, content = glyphContent(name)) {
     '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     content + '</svg>';
 }
-const settingViews = {
-  lan: '局域网',
-  security: '网络安全',
-  dns: 'DNS',
-  enhancement: '网络增强',
-  diagnostics: '网络诊断',
-};
-
 function moduleLocation(url = new URL(location.href)) {
   const name = url.searchParams.get('module');
   const view = url.searchParams.get('view');
-  if (name === 'diagnostics') return {name:'network-settings', view:'diagnostics'};
-  if (name === 'network-tuning') return {name:'network-settings', view:'enhancement'};
-  if (name === 'network-settings') return {name, view:Object.hasOwn(settingViews, view) ? view : 'lan'};
+  if (['network-settings', 'diagnostics', 'network-tuning'].includes(name)) {
+    return {name:'network-settings', view:''};
+  }
   if (name === 'network-status' || (!Object.hasOwn(modules, name) && url.hash === '#network')) {
     return {name:'network-status', view:zte || view === 'mobile' || (!view && url.hash === '#network') ? 'mobile' : ''};
   }
@@ -856,7 +895,6 @@ function normalizeModuleURL() {
 }
 
 function openModule(name, view = '') {
-  if (name === 'network-settings' && !view) view = 'lan';
   if (zte && name === 'network-status') view = 'mobile';
   const route = modulePage(name, view);
   const url = moduleURL(name, view);
@@ -1064,15 +1102,15 @@ function barkForm() {
     revision++;
     const values = {barkURL:url.value.trim(), device:device.value, keyword:keyword.value, interval:Number(interval.value)};
     lock(true);
-    setText(output, '正在保存');
+    showSaveResult(output, 'pending');
     try {
       const {config} = await (await post('settings', values)).json();
       apply(config, true);
-      setText(output, '配置已保存');
+      showSaveResult(output, 'success');
       const page = form.closest('#page-content');
       if (page) refreshPageData(page);
     } catch (error) {
-      setText(output, error.message);
+      showSaveResult(output, 'error', error);
     } finally {
       saving = false;
       lock(false);
@@ -1306,6 +1344,24 @@ function actionButton(label) {
   return button;
 }
 
+function showSaveResult(output, state, detail = '') {
+  const label = {pending:'正在保存', success:'保存成功', error:'保存失败'}[state];
+  const message = detail instanceof Error ?
+    (['TimeoutError','AbortError'].includes(detail.name) ? '设备响应超时，请刷新核对结果后再试' : detail.message) : detail;
+  const result = output.firstElementChild?.classList.contains('zte-save-result') ?
+    output.firstElementChild : document.createElement('span');
+  result.className = 'zte-save-result';
+  result.dataset.state = state;
+  output.setAttribute('aria-live', 'polite');
+  output.setAttribute('aria-atomic', 'true');
+  setText(result, typeof message === 'string' && message && message !== label ? label + ' · ' + message : label);
+  if (result.parentElement !== output) output.replaceChildren(result);
+}
+
+function acceptedWrite(result) {
+  return result.ok !== false && (result.code == null || Number(result.code) === 200);
+}
+
 async function post(path, fields = {}, timeout = 18000) {
   if (!password) throw new Error('请先登录');
   const response = await nativeFetch('/v1/' + path, {
@@ -1316,6 +1372,10 @@ async function post(path, fields = {}, timeout = 18000) {
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
     throw new Error(result.error || result.message || '设备操作失败');
+  }
+  if (path === 'stock/set') {
+    const result = await response.clone().json();
+    if (!acceptedWrite(result)) throw new Error(result.error || result.message || result.msg || '设备未确认写入');
   }
   return response;
 }
@@ -1347,17 +1407,18 @@ function controlRow(list, {label, options, kind, target}) {
   button.addEventListener('click', async () => {
     if (!select.reportValidity() || select.value === '' || select.value === String(current)) return;
     button.disabled = true;
+    showSaveResult(result, 'pending');
     try {
       const value = select.value;
       await post('runtime/set', {kind, target, value});
       current = value;
       syncValue(select, value, true);
-      setText(result, '已应用');
+      showSaveResult(result, 'success', '设置已应用');
       if (kind === 'governor' || kind.endsWith('-frequency')) await list.refreshControls();
     } catch (error) {
       select.value = String(current);
       syncPickers.get(select)?.();
-      result.textContent = error.message;
+      showSaveResult(result, 'error', error);
     } finally {
       button.disabled = false;
     }
@@ -1894,6 +1955,9 @@ function render() {
     renderWfcOperator(carrier, telemetry.wifiCalling?.operator, telemetry.wifiCalling);
   }
   renderTraffic(panel.querySelector('[data-monitor-rows="traffic"]'), telemetry.traffic, telemetry.quotaAlerts);
+  if (panel.dataset.mode === 'traffic') {
+    panel.parentElement.querySelector('#advanced-traffic > .advanced-content')?.updateTrafficLimits?.(telemetry.traffic);
+  }
   const liveCharge = panel.querySelector('#zte-charge-settings output.charge-state');
   if (liveCharge && charging) showCharging(liveCharge, charging);
   const indicator = panel.querySelector('[data-battery-indicator-status]');
@@ -2136,9 +2200,8 @@ function mountZTEWiredADB(page) {
 
 const mainSettings = ['wifi-radio', 'wifi-security', 'mobile', 'apn', 'lan', 'system', 'information'];
 const initializedSettings = new WeakSet();
-let changingSettingsView = false;
 
-function syncSettingsPage(page, {name, view}) {
+function syncSettingsPage(page, name) {
   if (page.querySelector('#wifi-password')) {
     page.dataset.zteSettings = 'wifi';
     return;
@@ -2151,65 +2214,20 @@ function syncSettingsPage(page, {name, view}) {
   }
   const network = name === 'network-settings';
   page.dataset.zteSettings = network ? 'network' : 'device';
-  const zte = document.documentElement.dataset.deviceFirmware === 'zte-u30air';
-  const nativeTabs = {
-    lan:tabs.querySelector('[data-action="adv:group:局域网"]'),
-    security:zte ? null : tabs.querySelector('[data-action="adv:group:网络安全"]'),
-    system,
-  };
-  if (zte) tabs.querySelector('[data-action="adv:group:网络安全"]')?.remove();
-  const target = nativeTabs[network ? view : 'system'];
+  // Keep the native LAN editor mounted so its existing form and readback still work.
+  const target = network ? tabs.querySelector('[data-action="adv:group:局域网"]') : system;
   if (target && !target.classList.contains('active')) {
-    target.hidden = false;
-    changingSettingsView = true;
     target.click();
-    changingSettingsView = false;
   }
-  for (const [key, button] of Object.entries(nativeTabs)) {
-    if (!button) continue;
-    button.hidden = network === (key === 'system');
-    button.setAttribute('aria-pressed', String(button === target));
-  }
-  const extensions = {dns:dnsSettingsPanel, enhancement:networkTuningPanel, diagnostics:speedPanel};
-  if (zte) extensions.security = firewallPanel;
-  for (const key of Object.keys(extensions)) {
-    let button = tabs.querySelector('[data-view="' + key + '"]');
-    if (!button && network) {
-      button = actionButton(settingViews[key]);
-      button.className = 'segment';
-      button.dataset.module = 'network-settings';
-      button.dataset.view = key;
-      tabs.append(button);
-    }
-    if (!button) continue;
-    button.hidden = !network;
-    const selected = network && view === key;
-    button.classList.toggle('active', selected);
-    button.setAttribute('aria-pressed', String(selected));
-  }
-  tabs.dataset.networkSettingsView = network ? view : '';
-  tabs.hidden = !network;
-  if (network) tabs.setAttribute('aria-label', '网络设置');
-
-  const stack = page.querySelector(':scope > .advanced-stack');
-  if (stack) stack.hidden = network && !target;
+  tabs.hidden = true;
   let panels = page.querySelector(':scope > .zte-network-settings-panels');
-  if (network && !target) {
-    if (!panels) {
-      panels = document.createElement('div');
-      panels.className = 'zte-module-layout zte-network-settings-panels';
-      page.append(panels);
-    }
-    if (!panels.querySelector('[data-settings-panel="' + view + '"]')) {
-      const card = extensions[view]();
-      card.dataset.settingsPanel = view;
-      panels.append(card);
-    }
+  if (network && !panels) {
+    panels = document.createElement('div');
+    panels.className = 'zte-module-layout zte-network-settings-panels';
+    panels.append(networkTuningPanel(), dnsSettingsPanel(), firewallPanel(), speedPanel());
+    page.append(panels);
   }
-  if (panels) {
-    panels.hidden = !network || !!target;
-    for (const card of panels.children) card.hidden = card.dataset.settingsPanel !== view;
-  }
+  if (panels) panels.hidden = !network;
   const heading = app.querySelector('.page-heading h1');
   const title = network ? modules[name].title : '设备设置';
   if (heading && heading.textContent !== title) heading.textContent = title;
@@ -2225,7 +2243,7 @@ function sync() {
   if (page) {
     const route = moduleLocation();
     const selected = route.name;
-    syncSettingsPage(page, route);
+    syncSettingsPage(page, selected);
     for (const details of page.querySelectorAll('.sms-card > details[id^="message-"]')) syncSMSCard(details);
     if (page.querySelector('form[data-submit="save-forward"]')) mountNotifications(page);
     mountTailscale(page);
@@ -2278,6 +2296,7 @@ function sync() {
       }
       if (mode === 'traffic') {
         const limits = page.querySelector(':scope > .advanced-stack > #advanced-traffic');
+        if (zte && page.querySelector('#advanced-traffic')) mountZTETrafficLimits(page);
         if (limits && !initializedSettings.has(limits)) {
           initializedSettings.add(limits);
           limits.open = true;
@@ -3104,13 +3123,13 @@ function hostMappingsPanel() {
     event.preventDefault();
     event.stopPropagation();
     saving = fields.disabled = true;
-    result.textContent = '';
+    showSaveResult(result, 'pending');
     try {
       const data = await (await post('hosts', {action:'save', revision, records:values()})).json();
       populate(data, true);
-      result.textContent = data.active ? '映射已保存' : '映射已保存，等待热点 DNS 加载';
+      showSaveResult(result, 'success', data.active ? '' : '等待热点 DNS 加载');
     } catch (error) {
-      result.textContent = error.message;
+      showSaveResult(result, 'error', error);
     } finally {
       saving = fields.disabled = false;
     }
@@ -3227,17 +3246,17 @@ function bindZTEWiFiForm(page) {
     event.preventDefault();
     event.stopImmediatePropagation();
     save.disabled = true;
-    feedback.textContent = '正在应用热点设置';
+    showSaveResult(feedback, 'pending');
     try {
       await post('stock/set', { cmd:102, wifi_name:name.value, wifi_pwd:key.value,
         encryption:encryption.value, ap_max_clients:clients.valueAsNumber });
       edited.clear();
       await load();
-      feedback.textContent = '热点设置已保存并通过回读';
+      showSaveResult(feedback, 'success', '热点设置已通过回读');
       void page.querySelector('#zte-wifi-qr')?.refreshQR();
       void dataRefreshers.get(page.querySelector('#zte-wifi-repeater'))?.();
     } catch (error) {
-      feedback.textContent = error.message;
+      showSaveResult(feedback, 'error', error);
     } finally {
       save.disabled = false;
     }
@@ -3267,8 +3286,9 @@ function mountZTEWiFiDetails(page, state) {
     form.replaceChildren(fields, actions);
     save.addEventListener('click', async () => {
       save.disabled = true;
-      try { await submit(); feedback.textContent = '已保存并回读'; }
-      catch (error) { feedback.textContent = error.message; }
+      showSaveResult(feedback, 'pending');
+      try { await submit(); showSaveResult(feedback, 'success', '设置已通过回读'); }
+      catch (error) { showSaveResult(feedback, 'error', error); }
       finally { save.disabled = false; }
     });
     return {actions, save, feedback};
@@ -3484,6 +3504,7 @@ function mountZTEAccessControl(page) {
   const update = async (input = {}) => {
     if (busy) return;
     busy = true;
+    if (input.action) showSaveResult(feedback, 'pending');
     for (const button of [apply, add, ...entries.querySelectorAll('button')]) button.disabled = true;
     try {
       const view = await (await post('wifi/access', input)).json();
@@ -3500,9 +3521,10 @@ function mountZTEAccessControl(page) {
           row.append(label, remove);
           return row;
       }, (row, entry) => setText(row.firstElementChild, [entry.title, entry.name, entry.mac].filter(Boolean).join(' · ')));
-      feedback.textContent = input.action ? '中兴已确认名单生效' : '';
+      if (input.action) showSaveResult(feedback, 'success', '设备已确认名单生效');
     } catch (error) {
-      feedback.textContent = error.message;
+      if (input.action) showSaveResult(feedback, 'error', error);
+      else if (!feedback.querySelector('.zte-save-result')) setText(feedback, error.message);
     } finally {
       busy = false;
       for (const button of [apply, add, ...entries.querySelectorAll('button')]) button.disabled = false;
@@ -3514,7 +3536,7 @@ function mountZTEAccessControl(page) {
 }
 
 function applyZTEControlLimits(page) {
-  for (const id of ['firewall','filter-ip','filter-domain','dmz','ports','diagnosis','maintenance','firmware-capabilities']) {
+  for (const id of ['ddns','firewall','filter-ip','filter-domain','dmz','ports','diagnosis','maintenance','firmware-capabilities']) {
     page.querySelector('#advanced-' + id)?.remove();
   }
   page.querySelector('[data-action="adv:reset"]')?.remove();
@@ -3559,14 +3581,21 @@ function zteSettingActions(content) {
   const status = document.createElement('output');
   status.setAttribute('aria-live', 'polite');
   content.append(actions, status);
-  const action = (label, submit) => {
+  const action = (label, submit, saves = false) => {
     const button = actionButton(label);
     button.disabled = true;
     actions.append(button);
     button.addEventListener('click', async () => {
       button.disabled = true;
-      try { status.textContent = (await submit()) || ''; }
-      catch (error) { status.textContent = error.message; }
+      if (saves) showSaveResult(status, 'pending');
+      try {
+        const message = await submit();
+        if (saves && message) showSaveResult(status, 'success', message);
+        else setText(status, message || '');
+      } catch (error) {
+        if (saves) showSaveResult(status, 'error', error);
+        else setText(status, error.message);
+      }
       finally { button.disabled = button.dataset.unavailable === 'true'; }
     });
     return button;
@@ -3576,6 +3605,96 @@ function zteSettingActions(content) {
     button.disabled = !enabled;
   };
   return {action, status, available};
+}
+
+function mountZTETrafficLimits(page) {
+  const content = zteSettingsCard(page, 'traffic', '流量限额');
+  if (!content) return;
+  content.classList.add('zte-traffic-limit-fields');
+  const form = document.createElement('form');
+  const fields = document.createElement('fieldset');
+  fields.className = 'advanced-fields';
+  const actions = document.createElement('div');
+  actions.className = 'advanced-actions';
+  const save = actionButton('保存设置');
+  save.type = 'submit';
+  save.disabled = true;
+  const feedback = document.createElement('output');
+  const periods = [['daily', '每日', 216], ['monthly', '每月', 217]].map(([key, label, cmd]) => {
+    const enabled = document.createElement('input');
+    enabled.type = 'checkbox';
+    enabled.disabled = true;
+    const amount = document.createElement('input');
+    amount.type = 'number';
+    amount.min = '0';
+    amount.max = '104857600';
+    amount.step = '1';
+    amount.required = true;
+    amount.disabled = true;
+    const name = label + '限额';
+    fields.append(switchRow(name, enabled), field(label + '额度（MiB）', amount));
+    return {key, name, cmd, enabled, amount, saved:undefined};
+  });
+  actions.append(save, feedback);
+  form.append(fields, actions);
+  content.append(form);
+  tip(content, '填写 0 表示不限额。设置正数并开启限额后生效。');
+  let saving = false;
+  const reflect = (period, mib, force = false) => {
+    period.saved = mib;
+    period.enabled.disabled = period.amount.disabled = false;
+    syncValue(period.enabled, mib > 0, force);
+    syncValue(period.amount, mib, force);
+  };
+  content.updateTrafficLimits = traffic => {
+    if (saving) return;
+    for (const period of periods) {
+      const state = traffic?.[period.key];
+      if (state?.unlimited === true) reflect(period, 0);
+      else if (state?.limitMB > 0) reflect(period, Math.ceil(state.limitMB));
+    }
+    save.disabled = periods.every(period => period.saved === undefined);
+  };
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (saving) return;
+    const changes = periods.filter(period => period.saved !== undefined).map(period => ({
+      period, mib:period.enabled.checked ? period.amount.valueAsNumber : 0,
+    }));
+    const pending = changes.filter(({period, mib}) => mib !== period.saved);
+    if (!pending.length) {
+      for (const {period, mib} of changes) reflect(period, mib, true);
+      showSaveResult(feedback, 'success', '配置已是最新');
+      return;
+    }
+    saving = fields.disabled = save.disabled = true;
+    showSaveResult(feedback, 'pending');
+    const saved = [];
+    try {
+      for (const {period, mib} of pending) {
+        try {
+          const data = await (await post('stock/set', {cmd:period.cmd,
+            [period.key + '_package_enable']:mib > 0 ? '1' : '0', [period.key + '_package']:mib})).json();
+          const confirmed = data[period.key + '_package'];
+          if (confirmed !== mib) throw new Error('设备未确认新限额');
+          reflect(period, confirmed, true);
+          saved.push(period.name);
+        } catch (error) {
+          const partial = saved.length ? saved.join('、') + '已保存，' : '';
+          throw new Error(partial + period.name + ' · ' + error.message, {cause:error});
+        }
+      }
+      for (const {period, mib} of changes) reflect(period, mib, true);
+      showSaveResult(feedback, 'success', pending.map(({period, mib}) =>
+        period.name + (mib === 0 ? '已设为不限额' : '已更新')).join('，'));
+    } catch (error) {
+      showSaveResult(feedback, 'error', error);
+    } finally {
+      pendingSample?.abort();
+      saving = fields.disabled = save.disabled = false;
+    }
+  });
 }
 
 const zteProfileInventory = new Map();
@@ -3761,10 +3880,11 @@ function mountZTEMobileSettings(page) {
     }, '已下载 Profile'));
     const update = (operation, label) => action(label, async () => {
       if (operation === 'delete' && !window.confirm('永久移除选中的 eSIM Profile？')) return '';
-      const message = await edit(operation, {iccid:list.value, nickname:name.value, confirmed:operation === 'delete'}, label + '成功');
+      const message = await edit(operation, {iccid:list.value, nickname:name.value, confirmed:operation === 'delete'},
+        operation === 'nickname' ? '名称已更新' : label + '成功');
       if (message && (operation === 'enable' || operation === 'disable')) void refreshWfc();
       return message;
-    });
+    }, operation === 'nickname');
     const enable = update('enable','切换配置');
     const disable = update('disable','停用配置');
     const rename = update('nickname','保存名称');
@@ -3895,10 +4015,9 @@ function mountZTEMobileSettings(page) {
     const {action,status,available} = zteSettingActions(bands);
     status.textContent = '正在读取设备支持的频段';
     const apply = action('立即应用', async () => {
-      status.textContent = '正在刷新蜂窝协议栈';
       await request('apply-bands');
-      return '已应用配置，蜂窝协议栈已恢复';
-    });
+      return '蜂窝协议栈已恢复';
+    }, true);
     const groups = [['lte','4G LTE','B'],['nr','5G NR','n']].map(([key,title,prefix]) => {
       const group = document.createElement('fieldset');
       const heading = document.createElement('legend');
@@ -3907,7 +4026,8 @@ function mountZTEMobileSettings(page) {
       const save = actionButton(key === 'lte' ? '保存 4G' : '保存 5G');
       const controls = document.createElement('div');
       controls.className = 'advanced-actions';
-      controls.append(save);
+      const feedback = document.createElement('output');
+      controls.append(save, feedback);
       const empty = document.createElement('p');
       empty.className = 'hint';
       empty.textContent = '固件未返回此制式的可选频段。';
@@ -3925,15 +4045,16 @@ function mountZTEMobileSettings(page) {
         event.stopPropagation();
         const chosen = selection();
         if (!chosen.length) {
-          setText(status, '请至少选择一个频段');
+          showSaveResult(feedback, 'error', '请至少选择一个频段');
           return;
         }
         group.disabled = true;
+        showSaveResult(feedback, 'pending');
         try {
           await request('save-bands', {rat:key,bands:chosen});
           saved = chosen.join(',');
-          setText(status, title + ' 频段已保存并回读');
-        } catch (error) { setText(status, error.message); }
+          showSaveResult(feedback, 'success', title + ' 频段已通过回读');
+        } catch (error) { showSaveResult(feedback, 'error', error); }
         finally { group.disabled = false; }
       });
       return state => {
@@ -4018,12 +4139,12 @@ function mountZTEMobileSettings(page) {
       if (!channel.value || !pci.value) throw new Error('请填写 ARFCN 和 PCI');
       const result = await (await post('stock/set',{cmd:175,lock:1,rat:rat.value,arfcn:channel.value,cellid:pci.value})).json();
       render(result, true);
-      return '原厂已保存锁定条目';
-    });
+      return '原厂已确认锁定条目';
+    }, true);
     const unlock = action('解除锁定', async () => {
       render(await (await post('stock/set',{cmd:175,lock:0})).json(), true);
       return '已清除原厂锁定条目';
-    });
+    }, true);
     readCard(cells, 'mobile/settings', state => { render(state); lock.disabled = unlock.disabled = false; }, status, {action:'cells'});
   }
   const pin = zteSettingsCard(page, 'pin', 'SIM PIN');
@@ -4055,7 +4176,7 @@ function mountZTEMobileSettings(page) {
       return render(await request(type,data));
     };
     const toggle = action('设置保护', () => submit(current.state === 'PIN_REQUIRED' ? 'pin-unlock' : current.enabled ? 'pin-disable' : 'pin-enable'));
-    const change = action('修改 PIN', () => submit('pin-change'));
+    const change = action('修改 PIN', () => submit('pin-change'), true);
     readCard(pin, 'mobile/settings', render, status, {action:'pin'});
   }
   const operator = zteSettingsCard(page, 'operator', '运营商选择');
@@ -4147,13 +4268,14 @@ function mountZTEPhysicalKeys(page) {
     syncPickers.get(select)?.();
     try {
       apply(await (await post('device/keys', {blockSIMSwitch:blockSIM.checked, secondary:select.value})).json(), true);
-      return save.disabled ? '物理按键控制未启用' : '已保存';
+      if (save.dataset.unavailable === 'true') throw new Error('物理按键控制未启用');
+      return '物理按键设置已应用';
     } finally {
       saving = false;
       if (save.dataset.unavailable !== 'true') blockSIM.disabled = select.disabled = false;
       syncPickers.get(select)?.();
     }
-  });
+  }, true);
   readCard(content, 'device/keys', data => {
     if (!saving) {
       apply(data);
@@ -4198,11 +4320,10 @@ function mountZTEDeviceSettings(page) {
         updateProtocol();
       };
       const save = action('应用模式', async () => {
-        status.textContent = '正在切换 USB 模式';
         const state = await (await post('usb',{action:'apply',mode:mode.value,protocol:protocol.value})).json();
         show(state, true);
         return state.link === false ? '模式已切换，等待有线链路' : 'USB 模式已生效';
-      });
+      }, true);
       readCard(usb, 'usb', data => {
         show(data);
         available(save, Boolean(data.mode));
@@ -4237,7 +4358,7 @@ function mountZTEDeviceSettings(page) {
         syncValue(mode, data.performance, saved);
         syncPickers.get(mode)?.();
       };
-      const save = action('应用模式', async () => { show(await request({action:'performance',value:mode.value}), true); return '原厂已确认模式'; });
+      const save = action('应用模式', async () => { show(await request({action:'performance',value:mode.value}), true); return '原厂已确认模式'; }, true);
       readCard(content, 'device/settings', data => {show(data);available(save, Boolean(data.performance));}, status);
     }
   }
@@ -4385,10 +4506,11 @@ function rebootSchedulePanel() {
     const rule = {enabled:enabled.checked, mode:mode.value, dateTime:dateTime.value, time:time.value,
       day:day.valueAsNumber, minute:minute.valueAsNumber, interval:interval.valueAsNumber};
     saving = controls.disabled = true;
+    showSaveResult(feedback, 'pending');
     try {
       apply(await (await post('device/reboot-schedule', rule)).json(), true);
-      setText(feedback, '计划已保存');
-    } catch (error) { setText(feedback, error.message); }
+      showSaveResult(feedback, 'success', '定时重启计划已更新');
+    } catch (error) { showSaveResult(feedback, 'error', error); }
     finally { saving = controls.disabled = false; }
   });
   return card;
@@ -4476,7 +4598,8 @@ function sshPanel() {
     const populate = !ready || action === 'save';
     if (action || populate) {
       busy = true;
-      feedback.textContent = '';
+      if (action === 'save') showSaveResult(feedback, 'pending');
+      else if (action) setText(feedback, '');
       sync();
     }
     try {
@@ -4501,7 +4624,8 @@ function sshPanel() {
         clearPassword.checked = false;
         clear.hidden = !data.passwordSet;
       }
-      if (action || populate || data.message) feedback.textContent = data.message || (action === 'save' ? 'SSH 配置已保存' : '');
+      if (action === 'save') showSaveResult(feedback, 'success', data.message);
+      else if (action || populate) setText(feedback, data.message || '');
     } catch (err) {
       if (id !== requestID) return;
       if (!ready || !action) {
@@ -4509,7 +4633,8 @@ function sshPanel() {
         running = false;
         connection.hidden = true;
       }
-      feedback.textContent = err.message;
+      if (action === 'save') showSaveResult(feedback, 'error', err);
+      else if (action || !feedback.querySelector('.zte-save-result')) setText(feedback, err.message);
     } finally {
       if (id === requestID) {
         busy = false;
@@ -4613,7 +4738,8 @@ function openListPanels() {
     const id = ++requestID;
     if (action) {
       busy = true;
-      feedback.textContent = '';
+      if (action === 'settings') showSaveResult(feedback, 'pending');
+      else setText(feedback, '');
       sync();
     }
     try {
@@ -4641,14 +4767,15 @@ function openListPanels() {
       setText(version, '已安装 v' + data.version + (data.runningVersion && data.runningVersion !== data.version ?
         ' · 运行中 v' + data.runningVersion : ''));
       setText(progress, data.update?.message || '更新来源 OpenList 官方稳定版');
-      if (data.message) feedback.textContent = data.message;
-      else if (action === 'settings') feedback.textContent = data.processActive && data.port !== data.runningPort ?
-        '端口已保存，停止后重新启动时应用' : '端口已保存';
+      if (action === 'settings') showSaveResult(feedback, 'success', data.message ||
+        (data.processActive && data.port !== data.runningPort ? '重新启动 OpenList 后应用新端口' : '端口已更新'));
+      else if (data.message && (action || !feedback.querySelector('.zte-save-result'))) setText(feedback, data.message);
     } catch (error) {
       if (id !== requestID) return;
       if (action === 'autostart') autoStart.checked = !!data?.autoStart;
       if (!data) status.textContent = 'OpenList 状态暂不可读';
-      feedback.textContent = error.message;
+      if (action === 'settings') showSaveResult(feedback, 'error', error);
+      else if (action || !feedback.querySelector('.zte-save-result')) setText(feedback, error.message);
     } finally {
       if (id === requestID) {
         busy = false;
@@ -4679,7 +4806,7 @@ function openListPanels() {
 
 function dnsSettingsPanel() {
   const layout = document.createElement('div');
-  layout.className = 'zte-module-layout';
+  layout.className = 'zte-network-dns-panels';
   const panels = {};
   for (const [key, title, label, placeholder, description] of [
     ['hotspot', '热点 DNS', '上游服务器', '例如 223.5.5.5, 2400:3200::1',
@@ -4756,13 +4883,13 @@ function dnsSettingsPanel() {
 
     async function update(values) {
       saving = fields.disabled = true;
-      result.textContent = '';
+      showSaveResult(result, 'pending');
       try {
         const data = await (await post('network/dns', values)).json();
         render(data[key], true);
-        if (values.action) result.textContent = '已保存';
+        showSaveResult(result, 'success');
       } catch (error) {
-        result.textContent = error.message;
+        showSaveResult(result, 'error', error);
       } finally {
         saving = fields.disabled = false;
       }
@@ -4948,13 +5075,16 @@ function firewallPanel() {
     const saved = !!values.action;
     if (saved || !ready) body.disabled = true;
     saving = saved;
-    if (saved) setText(feedback, '');
+    if (saved) showSaveResult(feedback, 'pending');
     try {
       const data = await (await post('network/firewall',values,29000)).json();
       if (!saving || saved) render(data, saved);
       ready = true;
-      if (values.action) feedback.textContent = '已保存并应用';
-    } catch (error) { feedback.textContent = error.message; }
+      if (saved) showSaveResult(feedback, 'success', data.error || '规则已应用');
+    } catch (error) {
+      if (saved) showSaveResult(feedback, 'error', error);
+      else if (!feedback.querySelector('.zte-save-result')) setText(feedback, error.message);
+    }
     finally {
       if (saved) saving = false;
       if (!saving) body.disabled = false;
@@ -4975,9 +5105,31 @@ function firewallPanel() {
 function networkTuningPanel() {
   const card = block('网络增强', 'network-tuning');
   const content = card.querySelector('.advanced-content');
-  const offload = document.createElement('p');
-  offload.className = 'field-note';
-  offload.textContent = '正在读取内核与转发状态';
+  const offload = document.createElement('dl');
+  offload.className = 'zte-tuning-status';
+  const statusItem = title => {
+    const row = document.createElement('div');
+    const label = document.createElement('dt');
+    const value = document.createElement('dd');
+    label.textContent = title;
+    value.textContent = '读取中';
+    row.append(label, value);
+    offload.append(row);
+    return value;
+  };
+  const bpf = statusItem('Android BPF 转发');
+  const hardware = statusItem('Android 硬件卸载');
+  const bpfSwitch = document.createElement('input');
+  bpfSwitch.type = 'checkbox';
+  bpfSwitch.disabled = true;
+  bpfSwitch.setAttribute('role', 'switch');
+  const bpfSettings = document.createElement('div');
+  bpfSettings.hidden = true;
+  const bpfHint = document.createElement('p');
+  bpfHint.className = 'field-note';
+  bpfHint.hidden = true;
+  const bpfResult = document.createElement('output');
+  bpfSettings.append(switchRow('开机启用 BPF', bpfSwitch), bpfHint, bpfResult);
   const form = document.createElement('form');
   const fields = document.createElement('fieldset');
   fields.className = 'advanced-fields';
@@ -4994,22 +5146,17 @@ function networkTuningPanel() {
   save.type = 'submit';
   const message = document.createElement('output');
   message.setAttribute('aria-live', 'polite');
-  const pickers = document.createElement('div');
-  pickers.className = 'zte-tuning-options';
-  pickers.append(field('TCP 拥塞算法', algorithmPicker), field('TCP ECN', ecnPicker));
-  const switches = document.createElement('div');
-  switches.className = 'zte-tuning-switches';
-  switches.append(switchRow('TCP Fast Open 服务端', fastOpen), switchRow('开机自启', autoStart));
   const options = document.createElement('div');
   options.className = 'zte-tuning-fields';
-  options.append(pickers, switches);
+  options.append(field('TCP 拥塞算法', algorithmPicker), field('TCP ECN', ecnPicker),
+    switchRow('TCP Fast Open 服务端', fastOpen), switchRow('开机自启', autoStart));
   const actions = document.createElement('div');
   actions.className = 'advanced-actions';
   actions.append(save, message);
   fields.append(options, actions);
   form.append(fields);
-  content.append(offload, form);
-  tip(content, '应用后会保存当前选择，开机自动恢复。TCP 设置作用于本机新建的连接。');
+  content.append(offload, bpfSettings, form);
+  tip(content, '开启开机自启后，设备启动时会重新应用已保存的设置。TCP 设置作用于本机新建的连接。');
   let current, updating = false;
   function display(data, saved) {
     current = data;
@@ -5024,23 +5171,44 @@ function networkTuningPanel() {
     syncValue(fastOpen, data.fastOpenServer === true, saved);
     syncValue(autoStart, data.autoStart !== false, saved);
     save.disabled = !algorithms.options.length && data.ecn === undefined && fastOpen.disabled;
-    const labels = value => value === true ? '已启用' : value === false ? '未启用' : '暂不可读';
-    offload.textContent = '热点 BPF 转发 ' + labels(data.bpfOffload) + ' · 硬件卸载 ' + labels(data.hardwareOffload);
+    setText(bpf, data.bpfOffload === true ? '已加载' : data.bpfOffload === false ? '未加载' : '暂不可读');
+    setText(hardware, data.hardwareOffload === true ? '已启动' : data.hardwareOffload === false ? '未启动' : '暂不可读');
+    bpfSettings.hidden = typeof data.bpfConfigured !== 'boolean';
+    bpfSwitch.checked = data.bpfConfigured === true;
+    const pending = !bpfSettings.hidden && typeof data.bpfOffload === 'boolean' && data.bpfConfigured !== data.bpfOffload;
+    const detail = [pending ? '设置将在设备重启后加载' : '',
+      data.repeaterActive ? '当前 Wi-Fi 中继使用独立软件转发，此开关用于 Android 原生热点' : ''].filter(Boolean).join('。');
+    bpfHint.hidden = !detail;
+    setText(bpfHint, detail);
   }
   async function update(values = {}) {
     if (updating) return;
     updating = true;
+    bpfSwitch.disabled = true;
+    const result = values.action === 'bpf' ? bpfResult : message;
     if (values.action || !current) fields.disabled = true;
+    if (values.action) showSaveResult(result, 'pending');
     try {
       const data = await (await post('network/tuning', values)).json();
-      display(data, !!values.action);
-      message.textContent = data.startupError || (values.action ? (data.autoStart ? '已应用，开机将恢复' : '已应用，开机自启已关闭') : '');
+      display(data, values.action === 'apply');
+      if (values.action === 'bpf') {
+        showSaveResult(result, 'success', values.enabled ? '已设为开机启用 BPF' : '已关闭 BPF 开机启用');
+      } else if (values.action === 'apply') {
+        if (data.startupError) showSaveResult(message, 'error', '设置已应用，但' + data.startupError);
+        else showSaveResult(message, 'success', data.autoStart ? '开机自启已开启' : '开机自启已关闭');
+      } else if (!message.querySelector('.zte-save-result')) setText(message, data.startupError || '');
     } catch (err) {
-      if (!current) offload.textContent = '内核状态暂不可读';
-      message.textContent = err.message;
+      if (!current) {
+        setText(bpf, '暂不可读');
+        setText(hardware, '暂不可读');
+      }
+      if (values.action === 'bpf') bpfSwitch.checked = current?.bpfConfigured === true;
+      if (values.action) showSaveResult(result, 'error', err);
+      else if (!message.querySelector('.zte-save-result')) setText(message, err.message);
     } finally {
       updating = false;
       fields.disabled = !current;
+      bpfSwitch.disabled = bpfSettings.hidden;
     }
   }
   form.addEventListener('submit', event => {
@@ -5053,6 +5221,7 @@ function networkTuningPanel() {
     if (current.fastOpenServer !== undefined) pending.fastOpenServer = fastOpen.checked;
     void update(pending);
   });
+  bpfSwitch.addEventListener('change', () => void update({action:'bpf',enabled:bpfSwitch.checked}));
   void registerRefresh(card, () => update())();
   return card;
 }
@@ -5131,6 +5300,7 @@ function mountZTERepeater(page) {
   const {passwordBox, passphrase, reveal, showPassword} = wifiPasswordField('wifi-repeater-password', '热点密码');
   passphrase.maxLength = 63;
   const save = actionButton('保存设置');
+  const feedback = document.createElement('output');
   const customFields = document.createElement('div');
   customFields.className = 'zte-repeater-fields';
   const inputs = {};
@@ -5154,7 +5324,7 @@ function mountZTERepeater(page) {
   }
   const hint = document.createElement('p');
   hint.className = 'field-note';
-  info.append(ssid, chips, modeField, customFields, passwordBox, save, hint);
+  info.append(ssid, chips, modeField, customFields, passwordBox, save, feedback, hint);
   rows.append(switchRow('启用中继', toggle), status, info);
   uplink.before(card);
 
@@ -5245,17 +5415,17 @@ function mountZTERepeater(page) {
   save.addEventListener('click', async () => {
     busy = true;
     sync();
-    setText(status, '正在保存中继设置');
+    showSaveResult(feedback, 'pending');
     const fields = {action:'save', mode:mode.value};
     if (isCustom()) Object.assign(fields, editedFields(), {passphrase:passphrase.value});
     else if (hotspot().compatible) fields.passphrase = passphrase.value;
     try {
       show(await (await post('wifi/repeater', fields, 82000)).json(), true);
       showPassword(false);
-      setText(status, state.mode === 'hotspot' && state.pendingSync ? '已保存，下次从控制台开启普通热点时同步' :
-        state.enabled ? '设置已保存，中继已运行' : '中继设置已保存');
+      showSaveResult(feedback, 'success', state.mode === 'hotspot' && state.pendingSync ? '下次从控制台开启普通热点时同步' :
+        state.enabled ? '中继已运行' : '');
     } catch (error) {
-      setText(status, error.message);
+      showSaveResult(feedback, 'error', error);
     } finally {
       busy = false;
       sync();
@@ -5652,13 +5822,14 @@ function chargeSettings() {
     const policy = { enabled: enabled.checked, notify: notify.checked, resume: resume.valueAsNumber, stop: stop.valueAsNumber };
     if (zte) policy.syncFactory = factory.checked;
     controls.disabled = true;
+    showSaveResult(feedback, 'pending');
     try {
       apply(await (await post('battery/charging', policy)).json(), true);
-      feedback.textContent = '已保存';
+      showSaveResult(feedback, 'success');
       if (zte) setTimeout(() => { if (card.isConnected) void refresh(); }, 800);
     } catch (error) {
       controls.disabled = false;
-      feedback.textContent = error.message;
+      showSaveResult(feedback, 'error', error);
     } finally { saving = false; }
   });
   return card;
@@ -5831,15 +6002,15 @@ function networkIndicatorSettings() {
     saving = true;
     event.stopPropagation();
     fields.disabled = true;
-    feedback.textContent = '';
+    showSaveResult(feedback, 'pending');
     try {
       const values = {wifi:wifi.checked, cellular:cellular.checked};
       for (const [key,{select}] of Object.entries(pickers)) values[key] = select.value;
       apply(await (await post('network/indicators', values)).json(), true);
-      feedback.textContent = '已保存';
+      showSaveResult(feedback, 'success');
     } catch (error) {
       fields.disabled = false;
-      feedback.textContent = error.message;
+      showSaveResult(feedback, 'error', error);
     } finally { saving = false; }
   });
   return card;
@@ -5944,17 +6115,17 @@ function batteryIndicatorSettings() {
     event.preventDefault();
     saving = true;
     controls.disabled = true;
-    feedback.textContent = '';
+    showSaveResult(feedback, 'pending');
     try {
       const policy = {enabled:enabled.checked, high:high.valueAsNumber, critical:critical.valueAsNumber};
       if (zte) Object.assign(policy, {capacityLamp:capacityLamp.checked, chargeFlash:chargeFlash.checked,
         lowMax:lowMax.valueAsNumber, midMax:midMax.valueAsNumber});
       for (const [key,{select}] of Object.entries(pickers)) policy[key] = select.value;
       apply(await (await post('battery/indicator', policy)).json(), true);
-      feedback.textContent = '已保存';
+      showSaveResult(feedback, 'success');
     } catch (error) {
       controls.disabled = false;
-      feedback.textContent = error.message;
+      showSaveResult(feedback, 'error', error);
     } finally { saving = false; }
   });
   return card;
@@ -5977,6 +6148,7 @@ function mountBatteryPolicy(page) {
   save.disabled = true;
   const output = document.createElement('output');
   output.setAttribute('aria-live', 'polite');
+  const feedback = document.createElement('output');
   const heat = document.createElement('p');
   heat.className = 'field-note';
   const apply = ({ policy, lastSent, error, temperature }, saved = false) => {
@@ -5991,20 +6163,21 @@ function mountBatteryPolicy(page) {
         !temperature.enabled ? '已关闭' : temperature.configured ? temperature.error || sent : '等待配置 Bark'].filter(Boolean).join(' · '));
     }
   };
-  form.append(switchRow('电量通知', switchInput), fields, save, output, heat);
+  form.append(switchRow('电量通知', switchInput), fields, save, feedback, output, heat);
   page.append(form);
   let saving = false;
   form.addEventListener('submit', async (event) => {
     saving = true;
     event.preventDefault();
     save.disabled = true;
+    showSaveResult(feedback, 'pending');
     try {
       apply(await (await post('battery/alerts', {
         enabled: switchInput.checked, low: low.valueAsNumber, high: high.valueAsNumber,
       })).json(), true);
-      if (!output.textContent) output.textContent = '已保存';
+      showSaveResult(feedback, 'success');
     } catch (error) {
-      output.textContent = error.message;
+      showSaveResult(feedback, 'error', error);
     } finally {
       saving = false;
       save.disabled = false;
@@ -6200,13 +6373,14 @@ function mountTailscale(page) {
     configRevision++;
     configSaving = configSave.disabled = true;
     for (const [input] of settingsFields) input.disabled = true;
+    showSaveResult(configFeedback, 'pending');
     try {
       const data = await (await post('tailscale', { action: 'settings', hostname: hostname.value, loginServer: server.value, socksPort: socks.valueAsNumber,
         acceptDNS: acceptDNS.checked, acceptRoutes: acceptRoutes.checked,exitNode:exitNode.value,exitNodeAllowLAN:exitLAN.checked,
         advertiseRoutes:advertiseRoutes.value,advertiseExitNode:advertiseExit.checked })).json();
       applySettings(data.settings, true);
-      configFeedback.textContent = '配置已保存，重新连接内置核心后生效';
-    } catch (error) { configFeedback.textContent = error.message; }
+      showSaveResult(configFeedback, 'success', '重新连接内置核心后生效');
+    } catch (error) { showSaveResult(configFeedback, 'error', error); }
     finally {
       configSaving = configSave.disabled = false;
       for (const [input] of settingsFields) input.disabled = false;
@@ -6571,6 +6745,7 @@ function mountClientEditors(page) {
       const fixedIP = canReserve ? ip.value.trim() : current.fixedIP || '';
       const ipChanged = fixedIP !== (current.fixedIP || '');
       save.disabled = true;
+      showSaveResult(result, 'pending');
       try {
         const data = await (await post('devices/config',{mac:current.mac,name:name.value,fixedIP})).json();
         current.alias = data.preference.name || '';
@@ -6580,12 +6755,12 @@ function mountClientEditors(page) {
         const original = name.placeholder;
         const title = card.querySelector('h3');
         if (title && (current.alias || original)) title.textContent = current.alias || original;
-        result.textContent = canReserve && (ipChanged || current.fixedIP)
+        showSaveResult(result, 'success', canReserve && (ipChanged || current.fixedIP)
           ? reservationMessages[data.reservationsStatus] || (current.fixedIP === ip.placeholder
-            ? '客户端已使用固定 IP' : '已保存，等待客户端续租')
-          : '设备名称已保存';
+            ? '客户端已使用固定 IP' : '等待客户端续租')
+          : '设备名称已更新');
       } catch(error) {
-        result.textContent = error.message;
+        showSaveResult(result, 'error', error);
       } finally { save.disabled = false; }
     });
     details.append(summary,form);
@@ -6667,7 +6842,7 @@ app.addEventListener('click', event => {
   if (page && event.target.closest('.page-heading .refresh, .page-heading [data-action="refresh"]')) {
     const mode = panel?.isConnected && panel.dataset.mode;
     if (['overview', 'battery', 'hardware', 'indicators', 'ssh', 'openlist', 'hosts', 'calls'].includes(mode) ||
-        page.querySelector('#zte-tailscale, .zte-network-settings-panels:not([hidden])')) {
+        page.querySelector('#zte-tailscale')) {
       event.preventDefault();
       event.stopImmediatePropagation();
     }
@@ -6691,10 +6866,6 @@ app.addEventListener('click', event => {
     else openModule(route, custom.dataset.view);
     return;
   }
-  const settings = event.target.closest('[data-action="adv:group:局域网"], [data-action="adv:group:网络安全"]');
-  if (settings && !changingSettingsView && moduleRoute() === 'network-settings') {
-    openModule('network-settings', settings.dataset.action.endsWith('局域网') ? 'lan' : 'security');
-  }
   const native = event.target.closest('[data-action^="nav:"]');
   if (native && moduleRoute()) {
     event.preventDefault();
@@ -6708,6 +6879,21 @@ app.addEventListener('click', event => {
   }
 }, true);
 app.addEventListener('change', scheduleSync);
+app.addEventListener('submit', event => {
+  const form = event.target;
+  if (form.matches('[data-bark-save], [data-zte-save], [data-zte-sms-parameters]')) return;
+  const action = form.dataset.submit;
+  const path = action === 'adb:save' ? '/v1/adbd/settings'
+    : action === 'save-forward' ? '/v1/settings'
+    : action === 'et:save' || action === 'et:save-raw' ? '/v1/tail-net/settings'
+    : action === 'save-wifi' || /^adv:save:(?!ussd$)/.test(action) ? '/v1/stock/set' : '';
+  if (!path) return;
+  const submission = nativeSave = {form, path};
+  // Native forms may ask for confirmation before issuing the request.
+  queueMicrotask(() => setTimeout(() => {
+    if (nativeSave === submission) nativeSave = undefined;
+  }, 1500));
+}, true);
 app.addEventListener('toggle', event => {
   const details = event.target;
   if (!details.matches?.('.sms-card > details[id^="message-"]')) return;

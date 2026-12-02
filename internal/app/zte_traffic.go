@@ -62,17 +62,17 @@ type zteDailyQuota struct {
 	MiB     int    `json:"mib"`
 }
 
-func zteQuotaMiB(value string) float64 {
+func zteQuotaMiB(value string) (float64, bool) {
 	number, unit, ok := strings.Cut(value, "_")
 	if !ok || (unit != "1" && unit != "1024" && unit != "1048576") {
-		return 0
+		return 0, false
 	}
 	size, err := strconv.ParseFloat(number, 64)
 	scale, _ := strconv.ParseFloat(unit, 64)
 	if err != nil || !(size >= 0 && size <= 1e7) {
-		return 0
+		return 0, false
 	}
-	return size * scale
+	return size * scale, true
 }
 
 func zteQuotaNative(mib int) string {
@@ -86,12 +86,15 @@ func zteQuotaNative(mib int) string {
 }
 
 func zteQuotaInput(fields object, period string) (zteDailyQuota, error) {
-	quota := zteDailyQuota{Enabled: stockText(fields, period+"_package_enable"), MiB: stockInt(fields, period+"_package")}
-	if (quota.Enabled != "0" && quota.Enabled != "1") || quota.MiB < 0 || quota.MiB > 104857600 ||
-		(quota.Enabled == "1" && quota.MiB == 0) {
-		return zteDailyQuota{}, fmt.Errorf("启用流量额度时，请输入有效的 MiB 数值")
+	enabled := stockText(fields, period+"_package_enable")
+	mib, err := strconv.Atoi(stockText(fields, period+"_package"))
+	if (enabled != "0" && enabled != "1") || err != nil || mib < 0 || mib > 104857600 {
+		return zteDailyQuota{}, fmt.Errorf("请输入 0–104857600 之间的 MiB 整数，0 表示不限额")
 	}
-	return quota, nil
+	if enabled == "0" || mib == 0 {
+		return zteDailyQuota{Enabled: "0"}, nil
+	}
+	return zteDailyQuota{Enabled: "1", MiB: mib}, nil
 }
 
 func (z *zteAPI) setDailyQuota(fields object) (object, error) {
@@ -136,11 +139,13 @@ func (z *zteAPI) setMonthlyQuota(ctx context.Context, fields object) (object, er
 	}
 	if !zteWait(ctx, 3*time.Second, func(ctx context.Context) bool {
 		readback, err := z.read(ctx, zteMonthlyFields)
+		size, valid := zteQuotaMiB(stockText(readback, "flux_data_volume_limit_size"))
 		return err == nil && stockText(readback, "flux_data_volume_limit_switch") == quota.Enabled &&
-			(quota.Enabled == "0" || zteQuotaMiB(stockText(readback, "flux_data_volume_limit_size")) == float64(quota.MiB))
+			(quota.Enabled == "0" || (valid && stockText(readback, "flux_data_volume_limit_unit") == "data" && size == float64(quota.MiB)))
 	}) {
 		return nil, fmt.Errorf("中兴未确认新流量额度已生效")
 	}
+	reply["monthly_package_enable"], reply["monthly_package"] = quota.Enabled, quota.MiB
 	return reply, nil
 }
 

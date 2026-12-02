@@ -235,8 +235,12 @@ func trafficUsage(raw object) object {
 		}
 		switch jsonvalue.Text(raw[keys[2]+"_enable"]) {
 		case "1":
-			if limit, ok := volume(keys[2]); ok && limit > 0 {
-				period["limitMB"] = limit
+			if limit, ok := volume(keys[2]); ok {
+				if limit == 0 {
+					period["unlimited"] = true
+				} else {
+					period["limitMB"] = limit
+				}
 			}
 		case "0":
 			period["unlimited"] = true

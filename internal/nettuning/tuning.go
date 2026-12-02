@@ -17,21 +17,58 @@ import (
 )
 
 const tcpSys = "/proc/sys/net/ipv4/tcp_"
+const androidBPFKey = "override_tether_enable_bpf_offload"
 
 // TCP_FASTOPEN_SERVER and TCP_FASTOPEN_SERVER_ENABLE.
 const fastOpenServer = 0x2 | 0x400
 
 // Tuning applies changes and keeps their startup preferences in sync.
 type Tuning struct {
-	mu    sync.Mutex
-	path  string
-	read  func(string) string
-	write func(string, string) error
+	mu            sync.Mutex
+	path          string
+	read          func(string) string
+	write         func(string, string) error
+	androidConfig func(context.Context, string, ...string) ([]byte, error)
 }
 
 // New prepares the TCP settings manager using the service's kernel access.
-func New(path string, read func(string) string, write func(string, string) error) Tuning {
-	return Tuning{path: path, read: read, write: write}
+func New(path string, read func(string) string, write func(string, string) error,
+	androidConfig func(context.Context, string, ...string) ([]byte, error),
+) Tuning {
+	return Tuning{path: path, read: read, write: write, androidConfig: androidConfig}
+}
+
+func (n *Tuning) readBPFPreference(ctx context.Context) (bool, error) {
+	if n.androidConfig == nil {
+		return false, fmt.Errorf("当前固件未提供可验证的 BPF 开关")
+	}
+	output, err := n.androidConfig(ctx, "/system/bin/device_config", "get", "connectivity", androidBPFKey)
+	if err == nil {
+		switch strings.TrimSpace(string(output)) {
+		case "true":
+			return true, nil
+		case "false", "null": // Without an override B14 uses its vendor default of off.
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("无法读取 Android BPF 启动设置")
+}
+
+func (n *Tuning) setBPFPreference(ctx context.Context, enabled bool) error {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	current, err := n.readBPFPreference(ctx)
+	if err != nil || current == enabled {
+		return err
+	}
+	if _, err := n.androidConfig(ctx, "/system/bin/device_config", "put", "connectivity", androidBPFKey,
+		strconv.FormatBool(enabled)); err != nil {
+		return fmt.Errorf("无法写入 Android BPF 启动设置")
+	}
+	if saved, err := n.readBPFPreference(ctx); err != nil || saved != enabled {
+		return fmt.Errorf("Android 未确认 BPF 启动设置，请刷新核对")
+	}
+	return nil
 }
 
 func (n *Tuning) status(ctx context.Context) map[string]any {
@@ -51,6 +88,9 @@ func (n *Tuning) status(ctx context.Context) map[string]any {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	if enabled, err := n.readBPFPreference(ctx); err == nil {
+		out["bpfConfigured"] = enabled
+	}
 	if dump, err := exec.CommandContext(ctx, "/system/bin/dumpsys", "tethering").Output(); err == nil {
 		for line := range strings.SplitSeq(string(dump), "\n") {
 			switch strings.TrimSpace(line) {
@@ -73,14 +113,22 @@ func (n *Tuning) Route(ctx context.Context, input map[string]any) (map[string]an
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	action := jsonvalue.Text(input["action"])
-	if action == "" {
-		return n.status(ctx), nil
-	}
-	if action != "apply" {
+	switch action {
+	case "":
+	case "apply":
+		if err := n.apply(input, true); err != nil {
+			return nil, err
+		}
+	case "bpf":
+		enabled, ok := input["enabled"].(bool)
+		if !ok {
+			return nil, fmt.Errorf("BPF 开关值无效")
+		}
+		if err := n.setBPFPreference(ctx, enabled); err != nil {
+			return nil, err
+		}
+	default:
 		return nil, fmt.Errorf("未知的网络增强操作")
-	}
-	if err := n.apply(input, true); err != nil {
-		return nil, err
 	}
 	return n.status(ctx), nil
 }

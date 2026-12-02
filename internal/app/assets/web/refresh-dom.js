@@ -229,7 +229,9 @@ export function updateNativeHTML(target, html) {
   expandSettingsCards(view);
   const sameView = before && routes.get(root) === route && (target !== root ||
     Boolean(before.querySelector('#page-content')) === Boolean(view.querySelector('#page-content')));
-  if (sameView) {
+  // The native busy state replaces the button's children directly. Its explicit
+  // restore must rebuild those children even when the saved template is unchanged.
+  if (sameView && !target.matches('button[data-busy-html]')) {
     if (before.isEqualNode(view)) return;
     if (target.dataset.refreshContent !== 'custom') patchChildren(target, before, view);
   } else {

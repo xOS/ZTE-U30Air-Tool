@@ -2216,7 +2216,7 @@ aside > #zte-wifi-qr {
   --glyph-bg: var(--glyph-blue-bg);
 }
 .zte-module-layout:is([data-mode="ssh"], [data-mode="openlist"], [data-mode="mobile"],
-  [data-mode="traffic"], .zte-network-settings-panels) { grid-template-columns: minmax(0, 1fr); }
+  [data-mode="traffic"]) { grid-template-columns: minmax(0, 1fr); }
 .zte-network-status-tabs { grid-column: 1 / -1; margin: 0; }
 #zte-device-monitor:is([data-mode="mobile"], [data-mode="traffic"]) + .advanced-stack { margin-top: 12px; }
 #zte-device-monitor[data-mode="mobile"] + .advanced-stack > #advanced-traffic,
@@ -2231,18 +2231,40 @@ aside > #zte-wifi-qr {
 :is([data-monitor-rows="ssh-service"], [data-monitor-rows="openlist-service"]) .advanced-actions { margin-top: 0; }
 [data-monitor-rows="openlist-service"] .field-note { overflow-wrap: anywhere; }
 [data-monitor-rows="network-tuning"] .advanced-fields { display: block; }
-[data-monitor-rows="network-tuning"] .zte-tuning-fields {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
-  gap: 12px 20px;
+[data-monitor-rows="network-tuning"] {
+  container: zte-network-tuning / inline-size;
+  grid-template-columns: minmax(0, 1fr);
 }
-[data-monitor-rows="network-tuning"] :is(.zte-tuning-options, .zte-tuning-switches) {
+[data-monitor-rows="network-tuning"] :is(.zte-tuning-status, .zte-tuning-fields) {
   display: grid;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px 14px;
+  margin: 0;
+}
+@container zte-network-tuning (min-width: 294px) {
+  [data-monitor-rows="network-tuning"] :is(.zte-tuning-status, .zte-tuning-fields) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.zte-tuning-status > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 8px;
   min-width: 0;
+  font-size: 12px;
 }
+.zte-tuning-status dt { color: var(--muted); }
+.zte-tuning-status dd { margin: 0; font-weight: 600; }
 [data-monitor-rows="network-tuning"] :is(.field, .zte-switch-row h3) { margin: 0; }
-[data-monitor-rows="network-tuning"] .zte-switch-row { min-height: 42px; }
+[data-monitor-rows="network-tuning"] .zte-switch-row {
+  min-width: 0;
+  min-height: 42px;
+  gap: 8px;
+}
+[data-monitor-rows="network-tuning"] .zte-switch-row h3 {
+  font-size: 13px;
+  line-height: 1.4;
+}
 [data-monitor-rows="network-tuning"] .advanced-actions { margin-top: 12px; }
 
 #app [data-monitor-rows="openlist-service"] .zte-tail-autostart {
@@ -2283,7 +2305,7 @@ aside > #zte-wifi-qr {
 }
 
 @media (max-width: 430px) {
-  #app nav.segmented:is([data-network-settings-view], .zte-call-tabs) > .segment { font-size: 13px; padding-inline: 3px; }
+  #app nav.segmented.zte-call-tabs > .segment { font-size: 13px; padding-inline: 3px; }
 }
 
 #app:not(:has(.zte-live-dashboard)) .page-heading h1 + p,
@@ -2617,6 +2639,25 @@ aside > #zte-wifi-qr {
   gap: var(--settings-gap);
 }
 [data-zte-settings] :is(.panel, .field, .password-field) { min-width: 0; }
+[data-zte-settings="network"] {
+  align-items: stretch;
+}
+[data-zte-settings="network"] > .advanced-stack,
+[data-zte-settings="network"] .zte-network-settings-panels:not([hidden]),
+[data-zte-settings="network"] .zte-network-dns-panels {
+  display: contents;
+}
+[data-zte-settings="network"] :is(.advanced-stack, .zte-network-settings-panels, .zte-network-dns-panels) > .panel {
+  margin: 0;
+}
+[data-zte-settings="network"] .zte-network-settings-panels > :has(> :is([data-monitor-rows="kernel-firewall"], [data-monitor-rows="speed"])) {
+  grid-column: 1 / -1;
+}
+@media (min-width: 960px) {
+  [data-zte-settings="network"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
 [data-zte-settings] :is(.advanced-panel, .zte-module-panel) > .zte-section-title {
   min-height: 44px;
   margin: 0;

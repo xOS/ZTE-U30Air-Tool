@@ -153,7 +153,11 @@ func Run() {
 	ui.simDataPath = filepath.Join(*dir, "sim-data.json")
 	ui.lpacPath = filepath.Join(filepath.Dir(executable), "lpac")
 	ui.volte.path = filepath.Join(*dir, "volte.json")
-	ui.networkTuning = nettuning.New(filepath.Join(*dir, "network-tuning.json"), statefile.ReadText, writeKernelSetting)
+	var androidTuningConfig commandFunc
+	if zteB14 {
+		androidTuningConfig = systemCommand
+	}
+	ui.networkTuning = nettuning.New(filepath.Join(*dir, "network-tuning.json"), statefile.ReadText, writeKernelSetting, androidTuningConfig)
 	ui.ssh = sshserver.New(*dir, "/system/bin/sh")
 	ui.openList = services.NewOpenList(filepath.Join(*dir, "openlist"), filepath.Dir(executable))
 	server := &http.Server{

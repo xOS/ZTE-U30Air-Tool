@@ -101,3 +101,40 @@ func TestNetworkTuningRollsBackUncommittedSettings(t *testing.T) {
 		t.Fatalf("kernel settings were not rolled back: %v", kernel)
 	}
 }
+
+func TestBPFStartupPreferenceIsIndependentOfTCP(t *testing.T) {
+	value := "null"
+	writes := 0
+	path := filepath.Join(t.TempDir(), "network-tuning.json")
+	if err := statefile.SaveJSON(path, map[string]any{"autoStart": false}); err != nil {
+		t.Fatal(err)
+	}
+	n := New(path, func(string) string { return "" },
+		func(string, string) error { t.Fatal("BPF settings changed a TCP knob"); return nil },
+		func(_ context.Context, command string, args ...string) ([]byte, error) {
+			if command != "/system/bin/device_config" || len(args) < 3 ||
+				args[1] != "connectivity" || args[2] != androidBPFKey {
+				t.Fatalf("unexpected Android configuration command: %s %v", command, args)
+			}
+			switch args[0] {
+			case "get":
+				return []byte(value), nil
+			case "put":
+				value = args[3]
+				writes++
+				return nil, nil
+			default:
+				t.Fatalf("unexpected Android configuration operation: %s", args[0])
+				return nil, nil
+			}
+		})
+	for _, enabled := range []bool{true, false, false} {
+		status, err := n.Route(t.Context(), map[string]any{"action": "bpf", "enabled": enabled})
+		if err != nil || status["bpfConfigured"] != enabled || status["autoStart"] != false {
+			t.Fatalf("unexpected BPF or TCP startup state: %v (%v)", status, err)
+		}
+	}
+	if writes != 2 || value != "false" {
+		t.Fatalf("unexpected number of writes or final value: %d, %q", writes, value)
+	}
+}
