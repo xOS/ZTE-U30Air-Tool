@@ -5285,6 +5285,10 @@ function mountZTERepeater(page) {
   toggle.type = 'checkbox';
   toggle.setAttribute('role', 'switch');
   toggle.disabled = true;
+  const autoStart = document.createElement('input');
+  autoStart.type = 'checkbox';
+  autoStart.setAttribute('role', 'switch');
+  autoStart.disabled = true;
   const status = document.createElement('output');
   status.setAttribute('aria-live','polite');
   status.className = 'field-note';
@@ -5325,12 +5329,13 @@ function mountZTERepeater(page) {
   const hint = document.createElement('p');
   hint.className = 'field-note';
   info.append(ssid, chips, modeField, customFields, passwordBox, save, feedback, hint);
-  rows.append(switchRow('启用中继', toggle), status, info);
+  rows.append(switchRow('启用中继', toggle), switchRow('开机自启', autoStart), status, info);
   uplink.before(card);
 
   let busy = false;
   let state;
   let editing = false;
+  let startupTimer;
   const editedFields = () => Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, input.value]));
   const isCustom = () => mode.value === 'custom';
   const hotspot = () => state.hotspot || {};
@@ -5358,6 +5363,7 @@ function mountZTERepeater(page) {
       if (label) setText(label, mode.selectedOptions[0]?.textContent);
     }
     toggle.disabled = busy || !state || (state.enabled !== true && (!upstream || !state.compatible));
+    autoStart.disabled = !canEdit || (!state.autoStart && !state.compatible);
     customFields.hidden = !isCustom();
     for (const input of Object.values(inputs)) input.disabled = !canEdit;
     passwordBox.hidden = !editablePassword;
@@ -5373,18 +5379,24 @@ function mountZTERepeater(page) {
     state = page.zteRepeaterState = data;
     card.hidden = data.available === false;
     toggle.checked = data.enabled === true;
+    autoStart.checked = data.autoStart === true;
     if (!editing || submitted) {
       editing = false;
       mode.value = data.mode || 'hotspot';
       loadFields();
     }
-    setText(status, data.error || (data.mode === 'hotspot' && data.pendingSync ? '新密码将在下次从控制台开启普通热点时同步' :
-      data.enabled ? '中继已运行' : data.compatible ? '连接上联后可开启中继。' : '沿用模式需要热点启用 WPA2 或 WPA2/WPA3 混合加密。'));
+    setText(status, data.enabled ? data.pendingSync ? '中继已运行 · 新密码将在下次开启普通热点时同步' : '中继已运行'
+      : data.autoStartWaiting ? data.error || '等待上联 Wi-Fi 就绪后启动'
+      : data.error || (data.compatible ? '连接上联后可开启中继。' : '沿用模式需要热点启用 WPA2 或 WPA2/WPA3 混合加密。'));
     setText(ssid, data.enabled ? data.ssid || '' : '');
     ssid.hidden = !data.enabled;
     syncWiFiChips(chips, repeaterMeasurements(data));
     sync();
     page.syncZTERadioActions?.();
+    clearTimeout(startupTimer);
+    if (data.autoStartWaiting && card.isConnected) {
+      startupTimer = setTimeout(() => { if (card.isConnected && !document.hidden) void read(); }, 5000);
+    }
   };
   const read = readCard(card, 'wifi/repeater', data => { if (!busy) show(data); }, status);
   mode.addEventListener('change', () => {
@@ -5395,6 +5407,22 @@ function mountZTERepeater(page) {
   for (const input of [passphrase, ...Object.values(inputs)]) {
     input.addEventListener('input', () => { editing = true; sync(); });
   }
+  autoStart.addEventListener('change', async () => {
+    const enabled = autoStart.checked;
+    busy = true;
+    sync();
+    showSaveResult(feedback, 'pending');
+    try {
+      show(await (await post('wifi/repeater', {action:'autostart', enabled})).json());
+      showSaveResult(feedback, 'success', enabled ? '中继开机自启已开启' : '中继开机自启已关闭');
+    } catch (error) {
+      autoStart.checked = state?.autoStart === true;
+      showSaveResult(feedback, 'error', error);
+    } finally {
+      busy = false;
+      sync();
+    }
+  });
   toggle.addEventListener('change', async () => {
     busy = true;
     sync();

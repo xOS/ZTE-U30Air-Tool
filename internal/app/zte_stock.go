@@ -40,6 +40,7 @@ type zteAPI struct {
 	aclLabelsPath  string
 	settingsDB     string
 	prepareHotspot func(context.Context) error
+	hotspotSaved   func(zteRelayCredentials)
 }
 
 var errZTEPassword = errors.New("中兴原厂管理员密码错误")

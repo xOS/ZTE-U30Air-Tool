@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -44,6 +45,8 @@ type zteRepeater struct {
 	socket    net.PacketConn
 	active    zteRelaySettings
 	lastError string
+	paused    bool
+	wake      chan struct{}
 	live      atomic.Pointer[zteRepeaterInfo]
 }
 
@@ -121,8 +124,16 @@ type zteRelayProfile struct {
 }
 
 type zteRelayConfig struct {
-	Mode   string           `json:"mode"`
-	Custom *zteRelayProfile `json:"custom,omitempty"`
+	Mode        string               `json:"mode"`
+	Custom      *zteRelayProfile     `json:"custom,omitempty"`
+	AutoStart   bool                 `json:"autoStart,omitempty"`
+	BootHotspot *zteRelayBootHotspot `json:"bootHotspot,omitempty"`
+}
+
+type zteRelayBootHotspot struct {
+	SSID       string `json:"ssid"`
+	Passphrase string `json:"passphrase"`
+	Auth       string `json:"auth"`
 }
 
 type zteRelaySettings struct {
@@ -316,6 +327,24 @@ func (r *zteRepeater) configPath() string {
 	return filepath.Join(filepath.Dir(r.path), "wifi-repeater-config.json")
 }
 
+func (r *zteRepeater) readConfig() (zteRelayConfig, error) {
+	cfg := zteRelayConfig{Mode: "hotspot"}
+	if err := statefile.ReadJSON(r.configPath(), &cfg); err != nil {
+		return cfg, fmt.Errorf("无法读取中继配置：%w", err)
+	}
+	if (cfg.Mode != "hotspot" && cfg.Mode != "custom") || (cfg.Mode == "custom" && cfg.Custom == nil) {
+		return cfg, fmt.Errorf("已保存的中继模式无效")
+	}
+	return cfg, nil
+}
+
+func (r *zteRepeater) signal() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
 func parseZTERelayProfile(input object) (zteRelayProfile, error) {
 	ssid, password := stockText(input, "ssid"), stockText(input, "passphrase")
 	if len(ssid) == 0 || len(ssid) > 32 || !utf8.ValidString(ssid) || strings.ContainsFunc(ssid, unicode.IsControl) {
@@ -402,6 +431,107 @@ func (cfg zteRelayConfig) settings(shared zteRelayCredentials) zteRelaySettings 
 	return zteRelaySettings{"hotspot", shared, defaultZTERelayNetwork()}
 }
 
+func (cfg *zteRelayConfig) prepareBoot(shared zteRelayCredentials) error {
+	cfg.BootHotspot = nil
+	if !cfg.AutoStart {
+		return nil
+	}
+	settings := cfg.settings(shared)
+	if !settings.credentials.compatible() || !zteRelayPassphrase(settings.credentials.passphrase) || settings.credentials.ssid == "" {
+		return fmt.Errorf("请先保存可用的中继名称和 WPA2 密码")
+	}
+	if cfg.Mode == "hotspot" {
+		cfg.BootHotspot = &zteRelayBootHotspot{shared.ssid, shared.passphrase, shared.auth}
+	}
+	return nil
+}
+
+func (cfg zteRelayConfig) bootSettings() (zteRelaySettings, error) {
+	var shared zteRelayCredentials
+	if hotspot := cfg.BootHotspot; hotspot != nil {
+		shared = zteRelayCredentials{hotspot.SSID, hotspot.Passphrase, hotspot.Auth}
+	}
+	settings := cfg.settings(shared)
+	if !settings.credentials.compatible() || !zteRelayPassphrase(settings.credentials.passphrase) || settings.credentials.ssid == "" {
+		return zteRelaySettings{}, fmt.Errorf("请在控制台重新保存中继开机配置")
+	}
+	return settings, nil
+}
+
+func (r *zteRepeater) refreshBootHotspot(shared zteRelayCredentials) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cfg, err := r.readConfig()
+	if err != nil || !cfg.AutoStart || cfg.Mode != "hotspot" {
+		return
+	}
+	// An incompatible hotspot cancels the saved credentials. The startup
+	// preference remains selected so the next compatible save can restore it.
+	_ = cfg.prepareBoot(shared)
+	if err := statefile.SaveJSON(r.configPath(), cfg); err != nil {
+		log.Printf("更新中继开机配置失败：%v", err)
+		return
+	}
+	r.signal()
+}
+
+func (u *webUI) keepZTERepeater(ctx context.Context) {
+	for ctx.Err() == nil {
+		var retry <-chan time.Time
+		var timer *time.Timer
+		if u.restoreZTERepeater(ctx) {
+			timer = time.NewTimer(8 * time.Second)
+			retry = timer.C
+		}
+		select {
+		case <-ctx.Done():
+		case <-u.repeater.wake:
+		case <-retry:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+}
+
+// Return whether the enabled policy has pending work. An explicit stop pauses
+// restoration for the lifetime of this service without changing the boot choice.
+func (u *webUI) restoreZTERepeater(ctx context.Context) bool {
+	r, z := &u.repeater, u.stock.zte
+	r.mu.Lock()
+	cfg, err := r.readConfig()
+	pending := err == nil && cfg.AutoStart && !r.paused && r.iface == ""
+	r.mu.Unlock()
+	if !pending || ctx.Err() != nil {
+		return false
+	}
+	if !z.mu.TryLock() {
+		return true
+	}
+	defer z.mu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cfg, err = r.readConfig()
+	if err != nil || !cfg.AutoStart || r.paused || r.iface != "" {
+		return false
+	}
+	step, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	run := u.runner()
+	if !zteSystemStationRequested(step, run) || zteHostapdServiceState(step, run) != "stopped" {
+		return true
+	}
+	settings, err := cfg.bootSettings()
+	if err == nil {
+		err = u.startZTERepeater(step, settings)
+	}
+	if err != nil {
+		r.lastError = err.Error()
+		return true
+	}
+	return false
+}
+
 func (u *webUI) zteRepeaterRoute(ctx context.Context, password string, input object) (object, error) {
 	if !u.zteB14Station || u.stock.zte == nil || zteRelayListen == nil {
 		return object{"available": false}, nil
@@ -431,16 +561,15 @@ func (u *webUI) changeZTERepeater(ctx context.Context, action string, input obje
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
 	defer cancel()
 	if action == "stop" {
+		r.paused = true
 		r.stop(ctx, u.runner())
 		r.lastError = ""
-		return object{"available": true, "enabled": false}, nil
+		r.signal()
+		return object{"available": true, "enabled": false, "autoStartWaiting": false}, nil
 	}
-	cfg := zteRelayConfig{Mode: "hotspot"}
-	if err := statefile.ReadJSON(r.configPath(), &cfg); err != nil {
-		return nil, fmt.Errorf("无法读取中继配置：%w", err)
-	}
-	if (cfg.Mode != "hotspot" && cfg.Mode != "custom") || (cfg.Mode == "custom" && cfg.Custom == nil) {
-		return nil, fmt.Errorf("已保存的中继模式无效")
+	cfg, err := r.readConfig()
+	if err != nil {
+		return nil, err
 	}
 
 	base, err := u.stock.zte.repeaterCredentials(ctx)
@@ -457,12 +586,28 @@ func (u *webUI) changeZTERepeater(ctx context.Context, action string, input obje
 	}
 	switch action {
 	case "", "status":
+	case "autostart":
+		enabled, ok := input["enabled"].(bool)
+		if !ok {
+			return nil, fmt.Errorf("无效的中继开机自启开关")
+		}
+		cfg.AutoStart = enabled
+		if err := cfg.prepareBoot(shared); err != nil {
+			return nil, err
+		}
+		if err := statefile.SaveJSON(r.configPath(), cfg); err != nil {
+			return nil, fmt.Errorf("无法保存中继开机设置：%w", err)
+		}
+		r.paused = false
+		r.lastError = ""
+		r.signal()
 	case "start":
 		if r.iface == "" {
 			if err := u.startZTERepeater(ctx, cfg.settings(shared)); err != nil {
 				return nil, err
 			}
 		}
+		r.paused = false
 	case "save":
 		mode := stockText(input, "mode")
 		if mode == "" {
@@ -493,6 +638,9 @@ func (u *webUI) changeZTERepeater(ctx context.Context, action string, input obje
 		default:
 			return nil, fmt.Errorf("请选择沿用热点或自定义")
 		}
+		if err := next.prepareBoot(shared); err != nil {
+			return nil, err
+		}
 		if err := u.applyZTERepeaterSettings(ctx, next.settings(shared), func() error {
 			if err := statefile.SaveJSON(r.configPath(), next); err != nil {
 				return err
@@ -510,6 +658,7 @@ func (u *webUI) changeZTERepeater(ctx context.Context, action string, input obje
 			return nil, err
 		}
 		cfg = next
+		r.signal()
 	default:
 		return nil, fmt.Errorf("未知的 Wi-Fi 中继操作")
 	}
@@ -517,6 +666,7 @@ func (u *webUI) changeZTERepeater(ctx context.Context, action string, input obje
 	effective := cfg.settings(shared)
 	result := r.status()
 	result["available"], result["error"] = true, r.lastError
+	result["autoStart"], result["autoStartWaiting"] = cfg.AutoStart, cfg.AutoStart && !r.paused && r.iface == ""
 	result["mode"], result["custom"] = cfg.Mode, cfg.Custom
 	result["compatible"] = effective.credentials.compatible()
 	result["hotspot"] = object{
@@ -757,6 +907,7 @@ func (u *webUI) followZTERepeater(ctx context.Context, info *zteRepeaterInfo) {
 			r.stop(stop, u.runner())
 			finish()
 			r.lastError = "上联已断开，中继已关闭"
+			r.signal()
 		}
 		r.mu.Unlock()
 		return

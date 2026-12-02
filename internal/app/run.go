@@ -141,12 +141,14 @@ func Run() {
 	if ui.zteB14Station {
 		ui.wifiUplink = wifi.NewAndroidStation()
 		ui.repeater.path = filepath.Join(*dir, "wifi-repeater-runtime.json")
+		ui.repeater.wake = make(chan struct{}, 1)
 		ui.networkLED.repeater = &ui.repeater
 		cleanup, finish := context.WithTimeout(context.Background(), 8*time.Second)
 		ui.repeater.recover(cleanup, ui.runner())
 		finish()
 		if ui.stock.zte != nil {
 			ui.stock.zte.prepareHotspot = ui.zteBeforeNativeHotspot
+			ui.stock.zte.hotspotSaved = ui.repeater.refreshBootHotspot
 		}
 	}
 	ui.wiredADBPath = filepath.Join(*dir, "wired-adb.json")
@@ -176,6 +178,10 @@ func Run() {
 	ui.ssh.Initialize()
 	smsCtx, cancelSMS := context.WithCancel(context.Background())
 	defer cancelSMS()
+	var repeaterWorker sync.WaitGroup
+	if ui.zteB14Station && zteRelayListen != nil {
+		repeaterWorker.Go(func() { ui.keepZTERepeater(smsCtx) })
+	}
 	if ui.zteB14Station && ui.stock.zte != nil && zteB14BridgePatched() {
 		go ui.followZTESystemWiFi(smsCtx)
 	}
@@ -247,6 +253,7 @@ func Run() {
 		log.Print(err)
 	}
 	cancelSMS()
+	repeaterWorker.Wait()
 	if ui.zteB14Station {
 		ui.repeater.mu.Lock()
 		cleanup, finish := context.WithTimeout(context.Background(), 8*time.Second)

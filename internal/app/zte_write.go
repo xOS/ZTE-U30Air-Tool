@@ -307,6 +307,10 @@ func (z *zteAPI) setWiFi(ctx context.Context, fields object) (object, error) {
 	if result == nil {
 		result = object{"code": 200}
 	}
+	if z.hotspotSaved != nil {
+		shared := zteRelayCredentials{name, zteWiFiSecret(object{"WPAPSK1_encode": args.Get("Password")}), mode}
+		z.hotspotSaved(shared)
+	}
 	return result, nil
 }
 

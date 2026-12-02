@@ -1,11 +1,15 @@
 package app
 
 import (
+	"context"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
+	"local/zte-u30air-tool/internal/statefile"
 )
 
 type relayDHCPFixture struct {
@@ -146,5 +150,60 @@ func TestZTERepeaterCustomConfigValidation(t *testing.T) {
 		if _, err := parseZTERelayProfile(values); err == nil {
 			t.Fatal("invalid network settings were accepted")
 		}
+	}
+}
+
+func TestZTERepeaterStartupKeepsCredentialsAndWaitsForTheRadio(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wifi-repeater-runtime.json")
+	original := zteRelayCredentials{"Test hotspot", "test-password", "WPA2PSKWPA3PSK"}
+	cfg := zteRelayConfig{Mode: "hotspot", AutoStart: true}
+	if err := cfg.prepareBoot(original); err != nil {
+		t.Fatal(err)
+	}
+	u := &webUI{stock: stockAPI{zte: &zteAPI{}}}
+	u.repeater.path = path
+	if err := statefile.SaveJSON(u.repeater.configPath(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(u.repeater.configPath())
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("startup configuration is not private")
+	}
+	read, err := u.repeater.readConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := read.bootSettings()
+	if err != nil || settings.credentials != original {
+		t.Fatal("cannot restore the settings from local state")
+	}
+	calls := 0
+	u.command = func(_ context.Context, cmd string, args ...string) ([]byte, error) {
+		calls++
+		switch cmd {
+		case settingsPath:
+			return []byte("1"), nil
+		case getpropPath:
+			return []byte("running"), nil
+		default:
+			t.Fatalf("startup tried to switch an occupied radio: %s %v", cmd, args)
+		}
+		return nil, nil
+	}
+	if !u.restoreZTERepeater(t.Context()) || calls != 2 {
+		t.Fatal("startup must wait while the ordinary hotspot owns the radio")
+	}
+	reply, err := u.changeZTERepeater(t.Context(), "stop", nil)
+	if err != nil || reply["autoStartWaiting"] != false || u.restoreZTERepeater(t.Context()) || calls != 2 {
+		t.Fatalf("manual stop did not pause automatic restoration: %v (%v)", reply, err)
+	}
+	read, err = u.repeater.readConfig()
+	if err != nil || !read.AutoStart {
+		t.Fatal("manual stop removed the setting for the next start")
+	}
+	u.repeater.refreshBootHotspot(zteRelayCredentials{"Open hotspot", "", "OPEN"})
+	read, err = u.repeater.readConfig()
+	if err != nil || !read.AutoStart || read.BootHotspot != nil {
+		t.Fatal("an incompatible hotspot kept obsolete startup credentials")
 	}
 }
