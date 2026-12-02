@@ -39,11 +39,6 @@ func (z *zteAPI) set(ctx context.Context, cmd int, password string, fields objec
 		return z.setNetworkPreference(ctx, stockText(fields, "networkselection"))
 	case 165, 166:
 		return z.setNRMode(ctx, cmd, fields)
-	case 116:
-		action = "CONNECT_NETWORK"
-		if stockText(fields, "simnwoff") == "1" {
-			action = "DISCONNECT_NETWORK"
-		}
 	case 121:
 		slot := stockText(fields, "simselect")
 		if slot != "0" && slot != "1" {

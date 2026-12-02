@@ -4,6 +4,7 @@ package wifi
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/xml"
 	"fmt"
 	"log"
 	"net"
@@ -34,11 +35,13 @@ type Uplink struct {
 }
 
 var (
-	wifiScanColumns = regexp.MustCompile(`^\s*([0-9a-fA-F:]{17})\s+(\d+)\s+(-?\d+)\s+\S+\s+(.*?)\s*((?:\[[^\]\r\n]+\])+)\s*$`)
-	wifiFrequency   = regexp.MustCompile(`\bFrequency:\s*(\d+)`)
-	wifiRSSI        = regexp.MustCompile(`\bRSSI:\s*(-?\d+)`)
-	wifiLinkSpeed   = regexp.MustCompile(`\bLink speed:\s*(\d+)`)
-	wifiAddress     = regexp.MustCompile(`\bIP:\s*/?([^,\s]+)`)
+	wifiScanColumns  = regexp.MustCompile(`^\s*([0-9a-fA-F:]{17})\s+(\d+)\s+(-?\d+)\s+\S+\s+(.*?)\s*((?:\[[^\]\r\n]+\])+)\s*$`)
+	wifiFrequency    = regexp.MustCompile(`\bFrequency:\s*(\d+)`)
+	wifiRSSI         = regexp.MustCompile(`\bRSSI:\s*(-?\d+)`)
+	wifiLinkSpeed    = regexp.MustCompile(`\bLink speed:\s*(\d+)`)
+	wifiAddress      = regexp.MustCompile(`\bIP:\s*/?([^,\s]+)`)
+	wifiSecurityType = regexp.MustCompile(`\bSecurity type:\s*(\d+)`)
+	wifiStandard     = regexp.MustCompile(`\bWi-Fi standard:\s*(\d+)`)
 )
 
 // New constructs the Wi-Fi uplink controller with its persistent policy path.
@@ -67,6 +70,36 @@ func supplicantUplink(ctx context.Context, command string) error {
 		return fmt.Errorf("原厂 Wi-Fi 上联接口暂不可用")
 	}
 	return nil
+}
+
+// SupplicantCommand reads or changes the Android-managed interface via its local socket.
+func SupplicantCommand(ctx context.Context, iface, command string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	local := &net.UnixAddr{Name: "@zte-wifi-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10), Net: "unixgram"}
+	remote := &net.UnixAddr{Name: "/data/vendor/wifi/wpa/sockets/" + iface, Net: "unixgram"}
+	conn, err := net.DialUnix("unixgram", local, remote)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	if until, ok := ctx.Deadline(); ok && until.Before(deadline) {
+		deadline = until
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return "", err
+	}
+	if _, err := conn.Write([]byte(command)); err != nil {
+		return "", err
+	}
+	var frame [4096]byte
+	n, err := conn.Read(frame[:])
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(string(frame[:n]), "\r\n"), nil
 }
 
 func setFirmwareWifiAutoJoin(ctx context.Context, enabled bool) error {
@@ -115,6 +148,16 @@ func wifiInfo(output string) map[string]any {
 		case line == "Wifi is not connected":
 			state["connected"] = false
 		case strings.HasPrefix(line, "WifiInfo: "):
+			if match := wifiStandard.FindStringSubmatch(line); match != nil {
+				if standard := map[string]string{"1": "旧版 Wi-Fi", "4": "Wi-Fi 4", "5": "Wi-Fi 5", "6": "Wi-Fi 6", "7": "WiGig", "8": "Wi-Fi 7"}[match[1]]; standard != "" {
+					state["standard"] = standard
+				}
+			}
+			if match := wifiSecurityType.FindStringSubmatch(line); match != nil {
+				if security := map[string]string{"0": "open", "2": "wpa2", "4": "wpa3", "6": "owe"}[match[1]]; security != "" {
+					state["security"] = security
+				}
+			}
 			for key, pattern := range map[string]*regexp.Regexp{"frequency": wifiFrequency, "rssi": wifiRSSI, "linkSpeed": wifiLinkSpeed} {
 				if match := pattern.FindStringSubmatch(line); match != nil {
 					if value, err := strconv.Atoi(match[1]); err == nil && (value > 0 || key == "rssi" && value >= -120 && value < 0) {
@@ -133,11 +176,101 @@ func wifiInfo(output string) map[string]any {
 		state["connected"] = false
 	}
 	if state["connected"] != true {
-		for _, key := range []string{"ssid", "frequency", "rssi", "linkSpeed", "ip"} {
+		for _, key := range []string{"ssid", "frequency", "rssi", "linkSpeed", "ip", "security", "standard"} {
 			delete(state, key)
 		}
 	}
 	return state
+}
+
+// CurrentCredentials reads only the credential for the active client connection.
+// It is called by an authenticated settings action, never by general status polling.
+func (w *Uplink) CurrentCredentials(ctx context.Context) map[string]any {
+	out, err := androidWifi(ctx, "status")
+	if err != nil {
+		return nil
+	}
+	state := wifiInfo(out)
+	ssid, security := jsonvalue.Text(state["ssid"]), jsonvalue.Text(state["security"])
+	if state["connected"] != true || ssid == "" {
+		return nil
+	}
+	reply := map[string]any{"ssid": ssid, "security": security}
+	if security != "wpa2" && security != "wpa3" {
+		return reply
+	}
+	for _, path := range []string{
+		"/data/misc_ce/0/apexdata/com.android.wifi/WifiConfigStore.xml",
+		"/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml",
+	} {
+		if config, err := os.ReadFile(path); err == nil {
+			if key := savedWiFiPassphrase(config, ssid, security); key != "" {
+				reply["passphrase"] = key
+				break
+			}
+		}
+	}
+	return reply
+}
+
+func savedWiFiPassphrase(data []byte, ssid, security string) string {
+	var store struct {
+		Networks []struct {
+			Values []struct {
+				Name string `xml:"name,attr"`
+				Text string `xml:",chardata"`
+			} `xml:"string"`
+			Security []struct {
+				Values []struct {
+					Name  string `xml:"name,attr"`
+					Value string `xml:"value,attr"`
+				} `xml:"int"`
+			} `xml:"SecurityParamsList>SecurityParams"`
+		} `xml:"NetworkList>Network>WifiConfiguration"`
+	}
+	if ssid == "" || xml.Unmarshal(data, &store) != nil {
+		return ""
+	}
+	suffix := map[string]string{"wpa2": "WPA_PSK", "wpa3": "SAE"}[security]
+	if suffix == "" {
+		return ""
+	}
+	var transition string
+	for _, network := range store.Networks {
+		var name, key, secret string
+		for _, value := range network.Values {
+			switch value.Name {
+			case "SSID":
+				name = value.Text
+			case "ConfigKey":
+				key = value.Text
+			case "PreSharedKey":
+				secret = value.Text
+			}
+		}
+		if strings.Trim(name, `"`) != ssid {
+			continue
+		}
+		if unquoted, err := strconv.Unquote(secret); err == nil {
+			secret = unquoted
+		}
+		if len(secret) < 8 || secret == "[REMOVED]" || strings.ContainsFunc(secret, unicode.IsControl) {
+			continue
+		}
+		if strings.HasSuffix(key, suffix) {
+			return secret
+		}
+		if security == "wpa3" && strings.HasSuffix(key, "WPA_PSK") {
+			for _, params := range network.Security {
+				for _, field := range params.Values {
+					if field.Name == "SecurityType" && field.Value == "4" {
+						transition = secret
+					}
+				}
+			}
+		}
+	}
+	return transition
 }
 
 // Status reports the station state, refreshing it when requested.
@@ -206,20 +339,19 @@ func wifiSecurity(flags string) string {
 	}
 }
 
-func wifiNetworks(output string) []availableWifi {
+func wifiScanNetwork(ssid, flags, frequency, signal string) (availableWifi, bool) {
+	freq, freqErr := strconv.Atoi(frequency)
+	rssi, rssiErr := strconv.Atoi(signal)
+	if ssid == "" || freqErr != nil || rssiErr != nil || freq < 2000 || rssi < -127 || rssi >= 0 {
+		return availableWifi{}, false
+	}
+	return availableWifi{ssid, wifiSecurity(flags), freq, rssi}, true
+}
+
+func bestWifiNetworks(results []availableWifi) []availableWifi {
 	type identity struct{ ssid, security string }
 	best := map[identity]availableWifi{}
-	for line := range strings.SplitSeq(output, "\n") {
-		fields := wifiScanColumns.FindStringSubmatch(line)
-		if fields == nil || fields[4] == "" {
-			continue
-		}
-		frequency, freqErr := strconv.Atoi(fields[2])
-		rssi, rssiErr := strconv.Atoi(fields[3])
-		if freqErr != nil || rssiErr != nil || frequency < 2000 || rssi < -127 || rssi >= 0 {
-			continue
-		}
-		network := availableWifi{fields[4], wifiSecurity(fields[5]), frequency, rssi}
+	for _, network := range results {
 		key := identity{network.SSID, network.Security}
 		if old, ok := best[key]; !ok || network.RSSI > old.RSSI {
 			best[key] = network
@@ -241,6 +373,74 @@ func wifiNetworks(output string) []availableWifi {
 	return networks
 }
 
+func wifiNetworks(output string) []availableWifi {
+	var networks []availableWifi
+	for line := range strings.SplitSeq(output, "\n") {
+		fields := wifiScanColumns.FindStringSubmatch(line)
+		if fields == nil {
+			continue
+		}
+		if network, ok := wifiScanNetwork(fields[4], fields[5], fields[2], fields[3]); ok {
+			networks = append(networks, network)
+		}
+	}
+	return bestWifiNetworks(networks)
+}
+
+func supplicantNetworks(output string) []availableWifi {
+	var networks []availableWifi
+	for line := range strings.SplitSeq(output, "\n") {
+		fields := strings.SplitN(line, "\t", 5)
+		if len(fields) != 5 {
+			continue
+		}
+		ssid := fields[4]
+		if strings.Contains(ssid, "\\") {
+			if decoded, err := strconv.Unquote(`"` + ssid + `"`); err == nil && utf8.ValidString(decoded) {
+				ssid = decoded
+			}
+		}
+		if network, ok := wifiScanNetwork(ssid, fields[3], fields[1], fields[2]); ok {
+			networks = append(networks, network)
+		}
+	}
+	return bestWifiNetworks(networks)
+}
+
+// On B14 the Android all-band scan can fail while frequency-batched scans work.
+func scanB14Station(ctx context.Context) ([]availableWifi, error) {
+	cached, err := SupplicantCommand(ctx, "wlan0", "SCAN_RESULTS")
+	if err != nil {
+		return nil, err
+	}
+	networks := supplicantNetworks(cached)
+	for _, frequencies := range []string{
+		"5180,5200,5220,5240,5745,5765,5785,5805,5825",
+		"2412,2417,2422,2427,2432,2437,2442,2447,2452,2457,2462",
+	} {
+		reply, err := SupplicantCommand(ctx, "wlan0", "SCAN freq="+frequencies)
+		if err != nil {
+			return nil, err
+		}
+		if reply != "OK" && reply != "FAIL-BUSY" {
+			continue
+		}
+		timer := time.NewTimer(1600 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		}
+		output, err := SupplicantCommand(ctx, "wlan0", "SCAN_RESULTS")
+		if err != nil {
+			return nil, err
+		}
+		networks = append(networks, supplicantNetworks(output)...)
+	}
+	return bestWifiNetworks(networks), nil
+}
+
 func wifiConnectArgs(input map[string]any) ([]string, error) {
 	ssid := jsonvalue.Text(input["ssid"])
 	if ssid == "" || len(ssid) > 32 || !utf8.ValidString(ssid) || strings.ContainsAny(ssid, `"\`) ||
@@ -251,14 +451,14 @@ func wifiConnectArgs(input map[string]any) ([]string, error) {
 	args := []string{"connect-network", ssid, security}
 	switch security {
 	case "open", "owe":
-		return append(args, "-d"), nil
+		return args, nil
 	case "wpa2", "wpa3":
 		passphrase := jsonvalue.Text(input["passphrase"])
 		if len(passphrase) < 8 || len(passphrase) > 63 || strings.ContainsAny(passphrase, `"\`) ||
 			strings.ContainsFunc(passphrase, unicode.IsControl) {
 			return nil, fmt.Errorf("请输入 8–63 字节的 Wi-Fi 密码，当前固件接口不接受引号或反斜线")
 		}
-		return append(args, passphrase, "-d"), nil
+		return append(args, passphrase), nil
 	default:
 		return nil, fmt.Errorf("当前固件仅支持开放、OWE、WPA2 个人和 WPA3 个人网络")
 	}
@@ -396,11 +596,21 @@ func (w *Uplink) Route(ctx context.Context, input map[string]any) (map[string]an
 		if err != nil {
 			return nil, fmt.Errorf("无法读取 Wi-Fi 扫描结果")
 		}
-		return map[string]any{"networks": wifiNetworks(out)}, nil
+		networks := wifiNetworks(out)
+		if w.station && len(networks) == 0 {
+			networks, err = scanB14Station(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("B14 无线接口暂未返回扫描结果：%w", err)
+			}
+		}
+		return map[string]any{"networks": networks}, nil
 	case "connect":
 		args, err := wifiConnectArgs(input)
 		if err != nil {
 			return nil, err
+		}
+		if !w.station {
+			args = append(args, "-d")
 		}
 		out, err := androidWifi(ctx, args...)
 		if err != nil || !strings.Contains(out, "Connection initiated") {

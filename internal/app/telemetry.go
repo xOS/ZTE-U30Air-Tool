@@ -113,7 +113,7 @@ func (u *webUI) liveStatus(ctx context.Context, password string) object {
 	}
 	m.at = time.Now()
 	m.last = u.liveHostStatus(m, current, previous, m.at)
-	maps.Copy(m.last, u.liveNetworkStatus(ctx, password, raw))
+	maps.Copy(m.last, u.liveNetworkStatus(ctx, raw))
 	return m.last
 }
 
@@ -144,7 +144,7 @@ func (u *webUI) liveHostStatus(m *liveMonitor, current, previous map[string]cpuS
 	}
 }
 
-func (u *webUI) liveNetworkStatus(ctx context.Context, password string, raw object) object {
+func (u *webUI) liveNetworkStatus(ctx context.Context, raw object) object {
 	signal := object{}
 	for _, fields := range [][3]string{{"rsrp", "ss_rsrp", "rsrp"}, {"rsrq", "ss_rsrq", "rsrq"}, {"sinr", "ss_sinr", "sinr"}} {
 		for _, key := range fields[1:] {
@@ -194,27 +194,20 @@ func (u *webUI) liveNetworkStatus(ctx context.Context, password string, raw obje
 			}
 		}
 	}
-	var uplink object
-	if u.stationMode {
-		uplink = u.wifiUplink.Status(ctx, false)
-	} else if u.stock.zte != nil {
-		if stockText(raw, "wifi_sta_switch_onoff") == "1" {
-			uplink, _ = u.stock.zte.uplink(ctx, password, object{})
-		}
-	} else {
-		uplink = u.wifiUplink.Status(ctx, false)
+	result := object{
+		"rates":    rates,
+		"traffic":  u.traffic.usage(ctx, u.runner(), raw),
+		"signal":   signal,
+		"cellular": cellular,
+		"radio":    radio,
+		"operator": stockText(raw, "nws"),
+		"clients":  clients,
 	}
-	return object{
-		"rates":      rates,
-		"traffic":    u.traffic.usage(ctx, u.runner(), raw),
-		"signal":     signal,
-		"cellular":   cellular,
-		"radio":      radio,
-		"operator":   stockText(raw, "nws"),
-		"wifi":       u.hotspotStatus(ctx, raw),
-		"wifiUplink": uplink,
-		"clients":    clients,
+	if u.stock.zte == nil {
+		result["wifi"] = hotspotOverview(ctx)
+		result["wifiUplink"] = u.wifiUplink.Status(ctx, false)
 	}
+	return result
 }
 
 func liveCoreUsages(current, previous map[string]cpuSample) []liveCoreUsage {
@@ -647,6 +640,7 @@ func (m *radioRegistry) sample(ctx context.Context, slot string) object {
 
 var (
 	registryOperator = regexp.MustCompile(`(?i)operatorAlphaLong\s*=\s*([^,}]+)`)
+	wwanRegistration = regexp.MustCompile(`domain=(?:CS|PS|CS_PS) transportType=WWAN registrationState=(?:HOME|ROAMING)\b`)
 	registeredCell   = regexp.MustCompile(`domain=PS transportType=WWAN registrationState=(?:HOME|ROAMING)[^{}]*?cellIdentity=CellIdentity(Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{([^}]*)`)
 	allCells         = regexp.MustCompile(`CellInfo(?:Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{[^{}]*?mRegistered=(YES|NO)[^{}]*?CellIdentity(Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{([^}]*)`)
 	cellValue        = regexp.MustCompile(`(m\w+)\s*=\s*([0-9]+)(?:\s|$)`)
@@ -695,17 +689,22 @@ func radioStatus(ctx context.Context, preferred string) object {
 }
 
 func parseRegistry(dump, preferred string) object {
+	if _, current, ok := strings.Cut(dump, "last known state:"); ok {
+		dump, _, _ = strings.Cut(current, "local logs:")
+	}
 	var phone string
 	registered := map[string]object{}
 	neighbors := map[string][]object{}
 	signal := map[string]string{}
 	operators := map[string]string{}
+	service := map[string]bool{}
 	for line := range strings.SplitSeq(dump, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(line, "Phone Id="):
 			phone = strings.TrimPrefix(line, "Phone Id=")
 		case strings.HasPrefix(line, "mServiceState="):
+			service[phone] = wwanRegistration.MatchString(line)
 			if match := registryOperator.FindStringSubmatch(line); len(match) > 1 {
 				if name := strings.TrimSpace(match[1]); name != "null" {
 					operators[phone] = name
@@ -724,7 +723,7 @@ func parseRegistry(dump, preferred string) object {
 			}
 		}
 	}
-	if registered[preferred] == nil {
+	if preferred != "0" && preferred != "1" {
 		for _, slot := range []string{"0", "1"} {
 			if registered[slot] != nil {
 				preferred = slot
@@ -747,6 +746,9 @@ func parseRegistry(dump, preferred string) object {
 		break
 	}
 	result := object{"serving": serving, "cells": cells, "nws": operators[preferred]}
+	if inService, known := service[preferred]; known {
+		result["registered"] = inService
+	}
 	addRegistrySignal(result, signal[preferred], jsonvalue.Text(serving["rat"]))
 	if serving["rat"] == "LTE" {
 		if m := lteCQI.FindStringSubmatch(signal[preferred]); m != nil {

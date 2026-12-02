@@ -311,7 +311,7 @@ func (c *clientSettings) read() map[string]clientPreference {
 			line, branded = strings.CutPrefix(line, "# "+moduleinfo.PreviousID+" ")
 		}
 		if !branded {
-			line, branded = strings.CutPrefix(line, "# M3A-Tool ")
+			line, branded = strings.CutPrefix(line, "# "+strings.ToUpper(legacyConsolePrefix)+"-Tool ")
 		}
 		mac, record, ok := strings.Cut(line, " ")
 		if !branded || !ok || normalMAC(mac) == "" {

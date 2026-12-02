@@ -210,6 +210,23 @@ func TestZTEClientArrivalIsDeliveredWithOnlineCount(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("arrival did not reach the local Bark handler")
 	}
+	relay := &zteRepeaterInfo{leases: map[string]zteDHCPLease{
+		mac: {name: "DHCP hostname", address: net.IPv4(192, 168, 49, 50), expires: time.Now().Add(time.Minute)},
+	}}
+	arrivals <- clientArrival{mac: mac, count: 1, relay: relay, at: time.Now().Add(-5 * time.Second)}
+	select {
+	case notice := <-received:
+		if notice["group"] != clientAlertGroup {
+			t.Fatalf("relay used a different notification group: %+v", notice)
+		}
+		for _, detail := range []string{"当前在线设备：1 台", "Tablet", "192.168.49.50", mac, "Wi-Fi 中继"} {
+			if !strings.Contains(notice["body"], detail) {
+				t.Errorf("relay notification lacks %q", detail)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay arrival did not reach the local Bark handler")
+	}
 }
 
 func TestZTEHostapdIdleHotspotIsStillOn(t *testing.T) {

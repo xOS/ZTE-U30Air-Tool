@@ -19,6 +19,7 @@ type clientArrival struct {
 	mac, name, ip string
 	count         int
 	at            time.Time
+	relay         *zteRepeaterInfo
 }
 
 func (s settings) clientAlertsEnabled() bool {
@@ -138,6 +139,13 @@ func zteOnlineStations(ctx context.Context) (map[string]bool, bool) {
 }
 
 func readZTEOnlineStations(request func(string) (string, error)) (map[string]bool, bool) {
+	return readAuthorizedStations(request, func(status string, seen int) bool {
+		count, enabled, known := parseZTEHostapdStatus(status)
+		return known && ((!enabled && seen == 0) || count == seen)
+	})
+}
+
+func readAuthorizedStations(request func(string) (string, error), verify func(string, int) bool) (map[string]bool, bool) {
 	stations, seen := make(map[string]bool), make(map[string]bool)
 	command := "STA-FIRST"
 	for len(seen) <= 128 {
@@ -148,8 +156,7 @@ func readZTEOnlineStations(request func(string) (string, error)) (map[string]boo
 		reply = strings.TrimSpace(reply)
 		if reply == "" || reply == "FAIL" {
 			status, err := request("STATUS")
-			count, enabled, known := parseZTEHostapdStatus(status)
-			return stations, err == nil && known && ((!enabled && len(seen) == 0) || count == len(seen))
+			return stations, err == nil && verify(status, len(seen))
 		}
 		first, fields, _ := strings.Cut(reply, "\n")
 		mac := normalMAC(strings.TrimSpace(first))
@@ -187,29 +194,50 @@ func (u *webUI) watchClientArrivals(ctx context.Context, out chan<- clientArriva
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	var online map[string]bool
+	var relay *zteRepeaterInfo
+	var watching bool
 	enabled := func() bool {
 		u.app.mu.Lock()
 		defer u.app.mu.Unlock()
 		return u.app.config.clientAlertsEnabled() && u.app.config.Key != ""
 	}
-	queue := func(mac string, count int) {
+	queue := func(mac string, count int, source *zteRepeaterInfo) {
 		select {
-		case out <- clientArrival{mac: mac, count: count, at: time.Now().In(zone)}:
+		case out <- clientArrival{mac: mac, count: count, at: time.Now().In(zone), relay: source}:
 		case <-ctx.Done():
 		default:
 			log.Print("设备接入通知队列已满")
 		}
 	}
 	poll := func() {
+		source := u.repeater.live.Load()
 		if !enabled() {
+			online, relay, watching = nil, source, false
+			return
+		}
+		if source != relay {
 			online = nil
+			if watching && source != nil {
+				// A newly created group cannot have any previous associations.
+				online = make(map[string]bool)
+			}
+			relay = source
+		}
+		watching = true
+		if relay != nil {
+			if stations := relay.stations.Load(); stations != nil {
+				for _, mac := range zteNewStations(online, stations.online) {
+					queue(mac, len(stations.online), relay)
+				}
+				online = stations.online
+			}
 			return
 		}
 		step, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 		defer cancel()
 		if current, known := zteOnlineStations(step); known {
 			for _, mac := range zteNewStations(online, current) {
-				queue(mac, len(current))
+				queue(mac, len(current), nil)
 			}
 			online = current
 		}
@@ -222,8 +250,11 @@ func (u *webUI) watchClientArrivals(ctx context.Context, out chan<- clientArriva
 		case <-ticker.C:
 			poll()
 		case event := <-events:
+			if relay != nil || u.repeater.live.Load() != nil {
+				continue
+			}
 			if !enabled() {
-				online = nil
+				online, watching = nil, false
 				continue
 			}
 			if !event.connected {
@@ -234,7 +265,7 @@ func (u *webUI) watchClientArrivals(ctx context.Context, out chan<- clientArriva
 					online[event.mac] = true
 					count = len(online)
 				}
-				queue(event.mac, count)
+				queue(event.mac, count, nil)
 			}
 		}
 	}
@@ -250,6 +281,18 @@ func (u *webUI) enrichClientArrival(ctx context.Context, event clientArrival) cl
 	preferred := u.clients.read()[event.mac]
 	u.clients.mu.Unlock()
 	event.name = preferred.Name
+	if relay := event.relay; relay != nil {
+		lease := relay.lease(event.mac)
+		if event.name == "" {
+			event.name = lease.name
+		}
+		if lease.address != nil {
+			event.ip = lease.address.String()
+		} else if u.repeater.live.Load() == relay {
+			event.ip = neighborIPs(ctx, relay.iface)[event.mac]
+		}
+		return event
+	}
 	for line := range strings.SplitSeq(statefile.ReadText("/data/misc/dhcp/dnsmasq.leases"), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 4 || normalMAC(fields[1]) != event.mac {
@@ -308,8 +351,12 @@ func (e clientArrival) body() string {
 	if ip == "" {
 		ip = "暂未分配或未上报"
 	}
-	return fmt.Sprintf("当前在线设备：%s\n名称：%s\nIP：%s\nMAC：%s\n接入方式：Wi-Fi 热点\n接入时间：%s",
-		count, strings.Join(strings.Fields(name), " "), ip, e.mac, e.at.Format("2006-01-02 15:04:05 MST"))
+	access := "Wi-Fi 热点"
+	if e.relay != nil {
+		access = "Wi-Fi 中继"
+	}
+	return fmt.Sprintf("当前在线设备：%s\n名称：%s\nIP：%s\nMAC：%s\n接入方式：%s\n接入时间：%s",
+		count, strings.Join(strings.Fields(name), " "), ip, e.mac, access, e.at.Format("2006-01-02 15:04:05 MST"))
 }
 
 func (u *webUI) clientAlertWorker(ctx context.Context) {

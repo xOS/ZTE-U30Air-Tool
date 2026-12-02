@@ -208,13 +208,13 @@ func applyQuotaCutoff(s *quotaCheckpoint, over bool, data quotaMobileData, chang
 		return err == nil, err
 	}
 	if held >= 0 {
-		if !data.enabled {
-			if err := change(true); err != nil {
-				return false, err
-			}
-		}
+		kept := slices.Clone(s.Held)
 		s.Held = slices.Delete(s.Held, held, held+1)
-		return false, save()
+		// Release the quota cutoff without changing the user's data switch.
+		if err := save(); err != nil {
+			s.Held = kept
+			return false, err
+		}
 	}
 	return false, nil
 }

@@ -26,6 +26,7 @@ type mobileRadioCache struct {
 func (u *webUI) mobileRadio(ctx context.Context, password string) object {
 	slot := strconv.Itoa(int(u.stock.zte.slot.Load()))
 	registry := u.registry.sample(ctx, slot)
+	wfc := u.sampleZTEWiFiCalling(ctx, int(u.stock.zte.slot.Load()))
 	now := time.Now()
 	cache := &u.mobileRadioData
 	cache.mu.Lock()
@@ -40,12 +41,35 @@ func (u *webUI) mobileRadio(ctx context.Context, password string) object {
 	factoryBusy := cache.factoryBusy
 	cache.mu.Unlock()
 	radio := radioView(registry, raw, true)
+	if u.zteB14 {
+		radio["nws"] = stockText(wfc, "operator")
+		if wfc["registered"] != true {
+			radio = object{"nws": stockText(wfc, "operator")}
+		}
+	}
 	rat := stockText(asObject(radio["serving"]), "rat")
 	qos, qosBusy := u.cachedMobileQoS(ctx, rat, slot)
 	if len(qos) > 0 {
 		radio["qosContexts"] = qos
 	}
-	return object{"radio": radio, "refreshing": factoryBusy || qosBusy}
+	result := object{"radio": radio, "refreshing": factoryBusy || qosBusy, "wifiCalling": wfc}
+	if u.zteB14 {
+		m := &u.live
+		m.mu.Lock()
+		u.refreshOverviewIfDue(ctx, password, m)
+		result["refreshing"] = factoryBusy || qosBusy || (m.networkBusy && m.network == nil)
+		connection := object{
+			"wifi": m.network["wifi"], "wifiUplink": m.network["wifiUplink"], "clients": m.network["clients"],
+			"ipv4": stockText(m.factory, "wan_ipv4"), "ipv6": stockText(m.factory, "wan_ipv6"),
+		}
+		m.mu.Unlock()
+		if u.zteB14Station {
+			u.repeater.applyStatus(connection)
+		}
+		result["connection"] = connection
+		result["interfaces"] = interfaceStatus(true)
+	}
+	return result
 }
 
 func (u *webUI) cachedMobileQoS(ctx context.Context, rat, slot string) ([]object, bool) {

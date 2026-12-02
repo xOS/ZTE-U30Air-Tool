@@ -27,6 +27,7 @@ type networkLEDPolicy struct {
 	WiFi      bool   `json:"wifi"`
 	Cellular  bool   `json:"cellular"`
 	WiFiColor string `json:"wifiColor,omitempty"`
+	CellColor string `json:"cellColor,omitempty"`
 	LTEColor  string `json:"lteColor,omitempty"`
 	NRColor   string `json:"nrColor,omitempty"`
 	WiFiMode  string `json:"wifiMode,omitempty"`
@@ -38,6 +39,7 @@ type networkIndicator struct {
 	path                       string
 	root                       string
 	zte                        *zteAPI
+	repeater                   *zteRepeater
 	zteWiFi, zteCellular       []zteNetworkLED
 	zteAux                     []zteNetworkLED
 	supported                  bool
@@ -56,6 +58,11 @@ type networkIndicator struct {
 type networkLEDSample struct {
 	clients           int
 	wifiOn, wifiKnown bool
+	wifiOnline        bool
+	wifiRelay         bool
+	simMissing        bool
+	noService         bool
+	cellUnavailable   bool
 	uplink            cellularLEDLink
 	traffic           cellularLEDActivity
 }
@@ -93,6 +100,7 @@ func (c *networkIndicator) initialize(state string) {
 	if c.zte != nil {
 		c.supported = zteNetworkLedSupported(c.zteWiFi) && zteNetworkLedSupported(c.zteCellular)
 		c.policy = zteDefaultNetworkLEDPolicy
+		c.policy.CellColor = ""
 	}
 	if err := statefile.ReadJSON(c.path, &c.policy); err != nil {
 		log.Print("无法加载网络指示灯设置")
@@ -100,7 +108,7 @@ func (c *networkIndicator) initialize(state string) {
 	}
 	if c.zte != nil {
 		c.zteOriginal = make(map[string]ledReading)
-		c.policy, _ = zteNetworkLEDPolicy(c.policy, nil)
+		c.policy, _ = zteNetworkLEDPolicy(c.policy, nil, c.cellColors())
 	}
 }
 
@@ -171,6 +179,15 @@ func readCellularLEDLink(ctx context.Context, command commandFunc) cellularLEDLi
 		return cellularLEDLink{}
 	}
 	link := connectivityLink(string(data), "")
+	if !cellularLEDNetworkType.MatchString(link) {
+		for line := range strings.SplitSeq(string(data), "\n") {
+			if cellularLEDNetworkType.MatchString(line) && cellularLEDInterface.MatchString(line) &&
+				strings.Contains(line, "INTERNET") && strings.Contains(line, "VALIDATED") {
+				link = line
+				break
+			}
+		}
+	}
 	iface := cellularLEDInterface.FindStringSubmatch(link)
 	if len(iface) == 0 {
 		return cellularLEDLink{}
@@ -189,9 +206,6 @@ func readCellularLEDLink(ctx context.Context, command commandFunc) cellularLEDLi
 				rat = reported
 			}
 		}
-	}
-	if rat == "" {
-		return cellularLEDLink{}
 	}
 	return cellularLEDLink{iface: iface[1], rat: rat}
 }
@@ -310,7 +324,8 @@ func (c *networkIndicator) run(ctx context.Context, command commandFunc) {
 			log.Print(c.fault)
 		}
 	}()
-	var wifiAt, linkAt, trafficAt time.Time
+	var wifiAt, linkAt, trafficAt, simProbingAt time.Time
+	var wifiOnlineAt time.Time
 	sample := networkLEDSample{clients: -1}
 	for ctx.Err() == nil {
 		c.mu.Lock()
@@ -321,7 +336,14 @@ func (c *networkIndicator) run(ctx context.Context, command commandFunc) {
 		now := time.Now()
 		if wifi && !now.Before(wifiAt) {
 			sample.clients = -1
-			if c.zte != nil {
+			var relay *zteRepeaterInfo
+			if c.repeater != nil {
+				relay = c.repeater.live.Load()
+			}
+			sample.wifiRelay = relay != nil
+			if relay != nil {
+				sample.clients, sample.wifiOn, sample.wifiKnown = relay.clientCount(), true, true
+			} else if c.zte != nil {
 				sample.clients, sample.wifiOn, sample.wifiKnown = c.zte.publicHotspotStatus(ctx)
 			} else if stations, ok := hotspotStations(ctx); ok {
 				sample.clients = len(stations)
@@ -330,8 +352,24 @@ func (c *networkIndicator) run(ctx context.Context, command commandFunc) {
 			}
 			wifiAt = now.Add(3 * time.Second)
 		}
+		if wifi && c.zte != nil && !now.Before(wifiOnlineAt) {
+			sample.wifiOnline = !sample.wifiOn && zteWiFiInternet(ctx, command)
+			wifiOnlineAt = now.Add(5 * time.Second)
+		}
 		if cellular && !now.Before(linkAt) {
 			next := readCellularLEDLink(ctx, command)
+			if c.zte != nil {
+				unavailable, missing, probing, noService := zteCellularLightState(ctx, command, next)
+				if !probing {
+					simProbingAt = time.Time{}
+				} else if simProbingAt.IsZero() {
+					simProbingAt = now
+				} else if now.Sub(simProbingAt) >= 5*time.Second {
+					missing = true
+				}
+				sample.cellUnavailable, sample.simMissing = unavailable, missing
+				sample.noService = noService
+			}
 			if next != sample.uplink {
 				sample.traffic = cellularLEDActivity{}
 				trafficAt = time.Time{}
@@ -355,6 +393,7 @@ func (c *networkIndicator) run(ctx context.Context, command commandFunc) {
 		case <-tick:
 		case <-c.wake:
 			wifiAt, linkAt, trafficAt = time.Time{}, time.Time{}, time.Time{}
+			wifiOnlineAt = time.Time{}
 			sample.traffic = cellularLEDActivity{}
 		}
 		if timer != nil {
@@ -365,7 +404,7 @@ func (c *networkIndicator) run(ctx context.Context, command commandFunc) {
 
 func (c *networkIndicator) statusLocked() object {
 	rate := c.status.traffic.rate
-	if c.factory || c.powerSaving || !c.policy.Cellular {
+	if c.factory || c.powerSaving || !c.policy.Cellular || c.status.cellUnavailable {
 		rate = 0
 	}
 	status := object{"policy": c.policy, "supported": c.supported, "clients": c.status.clients,
@@ -379,7 +418,18 @@ func (c *networkIndicator) statusLocked() object {
 		if c.status.wifiKnown {
 			status["hotspotOn"] = c.status.wifiOn
 		}
-		status["colors"] = object{"wifi": indicatorColors[c.policy.WiFiColor], "4G": indicatorColors[c.policy.LTEColor], "5G": indicatorColors[c.policy.NRColor]}
+		status["wifiOnline"] = c.status.wifiOnline && !c.powerSaving
+		status["wifiRepeater"] = c.status.wifiRelay
+		status["uplinkColor"] = indicatorColors[zteWiFiUplinkColor(c.zteWiFi)]
+		status["cellUnavailable"] = c.status.cellUnavailable && !c.powerSaving
+		status["simMissing"] = c.status.simMissing && !c.powerSaving
+		status["noService"] = c.status.noService && !c.powerSaving
+		status["colors"] = object{"wifi": indicatorColors[c.policy.WiFiColor], "cellular": indicatorColors[c.policy.CellColor]}
+		status["cellColors"] = c.cellColors()
+		status["noDataLight"] = "white-double"
+		if c.cellPinkSupported() {
+			status["noDataLight"] = "pink"
+		}
 		if c.previewGroup != "" {
 			status["preview"] = object{"group": c.previewGroup, "color": indicatorColors[c.previewColor], "until": c.previewUntil.UnixMilli()}
 		}
@@ -410,7 +460,7 @@ func (c *networkIndicator) route(input object) (object, error) {
 			return nil, fmt.Errorf("请先启用自定义指示灯方案")
 		}
 		if (group != "wifi" || !slices.Contains(zteWiFiColors, color)) &&
-			(group != "cellular" || !slices.Contains(zteCellColors, color)) {
+			(group != "cellular" || !slices.Contains(c.cellColors(), color)) {
 			return nil, fmt.Errorf("该灯组未提供所选颜色")
 		}
 		c.previewGroup, c.previewColor, c.previewUntil = group, color, now.Add(6*time.Second)
@@ -433,7 +483,7 @@ func (c *networkIndicator) route(input object) (object, error) {
 		next.WiFi, next.Cellular = wifi, cellular
 		if c.zte != nil {
 			var err error
-			next, err = zteNetworkLEDPolicy(next, input)
+			next, err = zteNetworkLEDPolicy(next, input, c.cellColors())
 			if err != nil {
 				return nil, err
 			}

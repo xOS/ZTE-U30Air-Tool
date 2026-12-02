@@ -5,7 +5,7 @@ ui_print "- ZTE-U30Air-Tool"
 . "$MODPATH/device.sh"
 u30air_matches || abort "设备需为 ZTE U30 Air / U30Air / ums9620 / Android 13"
 set_perm_recursive "$MODPATH" 0 0 0755 0644
-for name in zte-u30air-tool tailscale tailscaled openlist; do
+for name in zte-u30air-tool tailscale tailscaled openlist lpac; do
   set_perm "$MODPATH/bin/$name" 0 0 0755
 done
 set_perm "$MODPATH/service.sh" 0 0 0755

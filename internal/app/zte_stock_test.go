@@ -28,6 +28,156 @@ func TestZTESMSNativeFields(t *testing.T) {
 	}
 }
 
+func TestZTEStockMobileDataSwitchBothDirections(t *testing.T) {
+	enabled := "1"
+	var changes []string
+	ui := &webUI{stock: stockAPI{zte: &zteAPI{}}}
+	ui.command = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == settingsPath && slices.Equal(args, []string{"get", "global", "multi_sim_data_call"}):
+			return []byte("17"), nil
+		case name == settingsPath && slices.Equal(args, []string{"get", "global", "mobile_data17"}):
+			return []byte(enabled), nil
+		case name == "/system/bin/svc" && len(args) == 2 && args[0] == "data":
+			changes = append(changes, args[1])
+			if args[1] == "enable" {
+				enabled = "1"
+			} else {
+				enabled = "0"
+			}
+			return nil, nil
+		default:
+			t.Fatalf("unexpected command %s %v", name, args)
+			return nil, nil
+		}
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/stock/set", nil)
+	for _, value := range []string{"1", "0"} {
+		result, err := ui.stockCommand(request, "", object{"cmd": 116, "simnwoff": value})
+		if err != nil || result["simnwoff"] != value || result["enabled"] != (value == "0") || enabled == value {
+			t.Fatalf("mobile data did not change for %s: %v, %v", value, result, err)
+		}
+	}
+	if !slices.Equal(changes, []string{"disable", "enable"}) {
+		t.Fatalf("unexpected sequence of data commands: %v", changes)
+	}
+}
+
+func TestZTEUSBModesUseVerifiedFunctions(t *testing.T) {
+	state, adb := "ecm,mtp", "0"
+	ui := &webUI{command: func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == getpropPath && slices.Equal(args, []string{"sys.usb.state"}):
+			return []byte(state), nil
+		case name == settingsPath && len(args) == 4 && slices.Equal(args[:3], []string{"put", "global", "adb_enabled"}):
+			adb = args[3]
+		case name == "/system/bin/svc" && len(args) >= 2 && slices.Equal(args[:2], []string{"usb", "setFunctions"}):
+			state = "none"
+			if len(args) == 3 {
+				state = args[2]
+			}
+			if adb == "1" {
+				state = "adb"
+			}
+		default:
+			t.Fatalf("unexpected command %s %v", name, args)
+		}
+		return nil, nil
+	}}
+	if before := readUSBState(t.Context(), ui.runner()); before.mode != "network" || before.protocol != "ecm" {
+		t.Fatalf("USB ECM and file transfer not detected: %+v", before)
+	}
+	for _, test := range []struct{ mode, protocol, expected string }{
+		{"charge", "", "none"}, {"files", "", "mtp"}, {"adb", "", "adb"}, {"network", "rndis", "rndis"},
+	} {
+		result, err := ui.usbSettings(t.Context(), "", object{"action": "apply", "mode": test.mode, "protocol": test.protocol})
+		if err != nil || result["mode"] != test.mode || state != test.expected {
+			t.Fatalf("USB did not select %s: %v, %v", test.mode, result, err)
+		}
+	}
+}
+
+func TestZTEB14USBGadgetKeepsAuthenticatedTCPDebugging(t *testing.T) {
+	properties := map[string]string{"sys.usb.state": "ecm,mtp", "init.svc.adbd": "running",
+		"service.adb.tcp.port": "5555", "ro.adb.secure": "1"}
+	settings := map[string]string{"development_settings_enabled": "1", "adb_enabled": "0"}
+	dataGate := "1"
+	androidCompletesSwitch := false
+	ui := &webUI{zteB14: true, wiredADBPath: filepath.Join(t.TempDir(), "wired-adb.json"), command: func(_ context.Context, name string, args ...string) ([]byte, error) {
+		switch {
+		case name == getpropPath && len(args) == 1:
+			return []byte(properties[args[0]]), nil
+		case name == settingsPath && len(args) == 3 && args[0] == "get" && args[1] == "global" &&
+			slices.Contains([]string{"development_settings_enabled", "adb_enabled", "adb_wifi_enabled", "adb_allowed_connection_time"}, args[2]):
+			return []byte(settings[args[2]]), nil
+		case name == settingsPath && len(args) == 4 && args[0] == "put" && args[1] == "global" &&
+			(args[2] == "development_settings_enabled" || args[2] == "adb_enabled"):
+			settings[args[2]] = args[3]
+			return nil, nil
+		case name == "/system/bin/cat" && slices.Equal(args, []string{zteUSBDataPath}):
+			return []byte(dataGate), nil
+		case name == "/system/bin/sh" && len(args) == 2 && args[0] == "-c":
+			for _, value := range []string{"0", "1"} {
+				if args[1] == "printf %s "+value+" > "+zteUSBDataPath {
+					dataGate = value
+					return nil, nil
+				}
+			}
+			t.Fatalf("unexpected USB data gate command: %v", args)
+			return nil, nil
+		case name == setpropPath && len(args) == 2:
+			properties[args[0]] = args[1]
+			if args[0] == "sys.usb.config" {
+				properties["sys.usb.state"] = args[1]
+				if args[1] == "none" {
+					properties["init.svc.adbd"] = "stopped"
+					delete(properties, "service.adb.tcp.port")
+					if androidCompletesSwitch {
+						properties["sys.usb.state"] = "ecm,mtp"
+					}
+				}
+			} else if args[0] == "ctl.start" && args[1] == "adbd" {
+				properties["init.svc.adbd"] = "running"
+			}
+			return nil, nil
+		default:
+			t.Fatalf("unexpected command: %s %v", name, args)
+			return nil, nil
+		}
+	}}
+	wired, err := ui.wiredADB()
+	if err != nil || !wired {
+		t.Fatalf("default wired ADB policy: %v, %v", wired, err)
+	}
+	if err := ui.setWiredADB(t.Context(), wired); err != nil || properties["sys.usb.state"] != "ecm,mtp,adb" ||
+		settings["development_settings_enabled"] != "1" || settings["adb_enabled"] != "0" {
+		t.Fatalf("could not restore authenticated ADB on ECM after boot: %v, %v, %v", properties, settings, err)
+	}
+	androidCompletesSwitch = true
+	if _, err := ui.adbSettings(t.Context(), object{"usb": false}, true); err != nil {
+		t.Fatalf("saving wired ADB off: %v", err)
+	}
+	androidCompletesSwitch = false
+	if wired, err := ui.wiredADB(); err != nil || wired || properties["sys.usb.state"] != "ecm,mtp" {
+		t.Fatalf("wired ADB off not persisted, or ECM changed: %v, %v, %v", wired, properties, err)
+	}
+	for _, test := range []struct{ mode, protocol, expected string }{
+		{"adb", "", "ecm,mtp,adb"}, {"charge", "", "ecm,mtp,adb"}, {"files", "", "mtp,adb"},
+		{"network", "rndis", "rndis,mtp,adb"}, {"network", "ecm", "ecm,mtp,adb"},
+	} {
+		result, err := ui.usbSettings(t.Context(), "", object{"action": "apply", "mode": test.mode, "protocol": test.protocol})
+		if err != nil || properties["sys.usb.state"] != test.expected {
+			t.Fatalf("could not select USB mode %s: %v, %v", test.mode, result, err)
+		}
+		if properties["ro.adb.secure"] != "1" || properties["service.adb.tcp.port"] != "5555" || properties["init.svc.adbd"] != "running" {
+			t.Fatalf("existing secure TCP debug configuration changed after %s", test.mode)
+		}
+		if (dataGate == "0") != (test.mode == "charge") {
+			t.Fatalf("wrong port data state %s for %s", dataGate, test.mode)
+		}
+	}
+}
+
 func TestZTEFactoryDoesNotPostWhileLockedOrWithMissingCredential(t *testing.T) {
 	var requests, posts int
 	locked := true
@@ -404,7 +554,7 @@ func TestATOnlyQueriesAndUnixTransport(t *testing.T) {
 		t.Fatal("mutating or multiline query permitted")
 	}
 	// Darwin limits Unix socket path length, including the per-test directory.
-	shortDir, err := os.MkdirTemp("/tmp", "m3aat-")
+	shortDir, err := os.MkdirTemp("/tmp", "zteat-")
 	if err != nil {
 		t.Fatal(err)
 	}

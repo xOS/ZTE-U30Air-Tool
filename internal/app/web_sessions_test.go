@@ -30,15 +30,23 @@ func TestZTEBrowserSessionRestoresWithoutFactoryLogin(t *testing.T) {
 	}))
 	defer server.Close()
 	ui := &webUI{stock: stockAPI{zte: &zteAPI{client: server.Client(), base: server.URL}}, sessions: webSessions{path: path, seal: true}}
-	call := func(cookie *http.Cookie) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8899/v1/ui-diagnostics", strings.NewReader(`{"password":"`+sessionMarker+`"}`))
-		r.AddCookie(cookie)
+	call := func(marker string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8899/v1/ui-diagnostics", strings.NewReader(`{"password":"`+marker+`"}`))
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
 		w := httptest.NewRecorder()
 		ui.ServeHTTP(w, r)
 		return w
 	}
-	if got := call(&http.Cookie{Name: sessionCookieName, Value: token}); got.Code != 200 {
+	if got := call(sessionMarker, &http.Cookie{Name: sessionCookieName, Value: token}); got.Code != 200 {
 		t.Fatalf("a restored ZTE session could not access a local endpoint: %d", got.Code)
+	}
+	if got := call(legacySessionMarker, &http.Cookie{Name: legacySessionCookieName, Value: token}); got.Code != 200 {
+		t.Fatalf("a previously issued session could not access a local endpoint: %d", got.Code)
+	}
+	if got := call(legacySessionMarker, nil); got.Code != 401 {
+		t.Fatalf("an old browser marker without a session was accepted: %d", got.Code)
 	}
 	legacyPath := filepath.Join(t.TempDir(), "legacy.json")
 	legacyStore := webSessions{path: legacyPath}
@@ -47,7 +55,7 @@ func TestZTEBrowserSessionRestoresWithoutFactoryLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	ui.sessions = webSessions{path: legacyPath, seal: true}
-	if got := call(&http.Cookie{Name: legacySessionCookieName, Value: legacy}); got.Code != 401 {
+	if got := call(sessionMarker, &http.Cookie{Name: legacySessionCookieName, Value: legacy}); got.Code != 401 {
 		t.Fatalf("a cold legacy session did not request a fresh login: %d", got.Code)
 	}
 }

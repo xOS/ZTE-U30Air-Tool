@@ -31,7 +31,7 @@ mkdir -p "$package/bin"
 for path in META-INF web licenses system module.prop device.sh customize.sh service.sh post-fs-data.sh uninstall.sh README.md; do
   cp -pR "$root/module/$path" "$package/$path"
 done
-for binary in openlist tailscale tailscaled; do
+for binary in openlist tailscale tailscaled lpac; do
   cp -p "$root/module/bin/$binary" "$package/bin/$binary"
 done
 

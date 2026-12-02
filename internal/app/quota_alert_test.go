@@ -74,7 +74,7 @@ func TestQuotaCutoffRetainsOwnershipAndRetriesNotices(t *testing.T) {
 	}
 	data.enabled = false
 	if _, err := applyQuotaCutoff(&state, false, data, change, save); err != nil ||
-		!slices.Equal(actions, []string{"enabled", "saved"}) || len(state.Held) != 0 {
+		!slices.Equal(actions, []string{"saved"}) || len(state.Held) != 0 {
 		t.Fatalf("tool-owned cutoff was not released: %v %+v", actions, state)
 	}
 }

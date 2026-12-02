@@ -48,13 +48,30 @@ const actionLabels = new Map([
   ['保存信号或休眠设置', '保存设置'],
   ['保存设备设置', '保存设置'],
 ]);
+const titleLabels = new Map([
+  ['连接与网络制式', '网络接入'],
+  ['频段、信道与带宽', '无线参数'],
+  ['广播与隔离', '热点访问'],
+  ['信号与休眠', '热点节能'],
+  ['局域网与 DHCP', '局域网配置'],
+  ['屏幕与设备', '屏幕设置'],
+  ['重启与恢复', '设备重启'],
+  ['流量统计与限额', '流量限额'],
+  ['备份、还原与升级', '系统维护'],
+  ['网络与流量概览', '网络概览'],
+  ['网络模式与 SIM', '移动网络'],
+  ['在线设备与地址', '在线设备'],
+  ['无线与 USB 调试', 'ADB 调试'],
+  ['局域网与系统', '设备设置'],
+  ['新建与发送', '发送短信'],
+]);
 function translate(s) {
   s = s.replace(/\bKT-[A-Z0-9]+-Tool\b/g, projectName).replace(/\bKT-[A-Z0-9]+ 随身WiFi/g, headerTitle);
   for (const [before, after] of replacements) s = s.replaceAll(before, after);
   return s;
 }
 const app = document.getElementById('app');
-const release = typeof m3aRelease === 'string' ? m3aRelease : '';
+const release = typeof zteRelease === 'string' ? zteRelease : '';
 
 if (zteFirmware) {
   document.documentElement.dataset.deviceFirmware = 'zte-u30air';
@@ -85,7 +102,9 @@ function translateText(node) {
   }
   const actionLabel = actionLabels.get(node.data.trim());
   const action = actionLabel && node.parentElement.closest('button:not(.select-trigger, .choice-option), a.button');
-  let text = translate(action ? actionLabel : node.data);
+  const title = titleLabels.get(node.data.trim());
+  const heading = title && node.parentElement.closest('h1,h2,h3,h4,h5,h6,summary,legend,[role="heading"]');
+  let text = translate(action ? actionLabel : heading ? title : node.data);
   if (text.trim() === projectName && node.parentElement.matches('.topbar .brand > span:not(.brand-mark)')) {
     text = text.replace(projectName, headerTitle);
   }
@@ -96,7 +115,7 @@ function translateText(node) {
 }
 
 function decorate(node) {
-  if (node.parentElement?.closest('#m3a-device-monitor')) return;
+  if (node.parentElement?.closest('#zte-device-monitor')) return;
   if (node.nodeType === Node.TEXT_NODE) {
     translateText(node);
     return;

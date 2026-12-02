@@ -31,6 +31,21 @@ func TestWifiUplinkDoesNotExposeStaleDetailsWhenDisconnected(t *testing.T) {
 	}
 }
 
+func TestSavedWiFiPassphraseMatchesWPA3TransitionNetwork(t *testing.T) {
+	data := []byte(`<WifiConfigStoreData><NetworkList><Network><WifiConfiguration>
+<string name="ConfigKey">"Test &amp; Lab"WPA_PSK</string>
+<string name="SSID">"Test &amp; Lab"</string>
+<string name="PreSharedKey">"example-password"</string>
+<SecurityParamsList><SecurityParams><int name="SecurityType" value="4"/></SecurityParams></SecurityParamsList>
+</WifiConfiguration></Network></NetworkList></WifiConfigStoreData>`)
+	if key := savedWiFiPassphrase(data, "Test & Lab", "wpa3"); key != "example-password" {
+		t.Fatal("could not read the connected WPA3 transition credential")
+	}
+	if key := savedWiFiPassphrase(data, "Another network", "wpa3"); key != "" {
+		t.Fatal("a request for another SSID exposed the saved credential")
+	}
+}
+
 func TestWifiUplinkScan(t *testing.T) {
 	got := wifiNetworks(`BSSID              Frequency      RSSI           Age(sec)     SSID                                 Flags
 5c:00:00:00:00:01       2412       -72            0.123        家里 Wi-Fi                       [WPA2-PSK-CCMP][ESS]
@@ -55,9 +70,9 @@ func TestWifiUplinkConnectArgs(t *testing.T) {
 		input map[string]any
 		want  []string
 	}{
-		{map[string]any{"ssid": "Guest", "security": "open"}, []string{"connect-network", "Guest", "open", "-d"}},
+		{map[string]any{"ssid": "Guest", "security": "open"}, []string{"connect-network", "Guest", "open"}},
 		{map[string]any{"ssid": "本地 AP", "security": "wpa2", "passphrase": "secure-key"},
-			[]string{"connect-network", "本地 AP", "wpa2", "secure-key", "-d"}},
+			[]string{"connect-network", "本地 AP", "wpa2", "secure-key"}},
 		{map[string]any{"ssid": "x", "security": "wpa3", "passphrase": "short"}, nil},
 		{map[string]any{"ssid": "x", "security": "eap"}, nil},
 	} {
@@ -65,5 +80,16 @@ func TestWifiUplinkConnectArgs(t *testing.T) {
 		if !reflect.DeepEqual(got, tt.want) || (err == nil) != (tt.want != nil) {
 			t.Fatalf("args = %#v, error = %v, want %#v", got, err, tt.want)
 		}
+	}
+}
+
+func TestSupplicantNetworksDecodesAndDeduplicatesResults(t *testing.T) {
+	scan := "bssid / frequency / signal level / flags / ssid\n" +
+		"5c:00:00:00:00:01\t2412\t-80\t[WPA2-PSK-CCMP][ESS]\tHome\n" +
+		"5c:00:00:00:00:02\t5200\t-42\t[WPA2-PSK-CCMP][ESS]\tHome\n" +
+		"5c:00:00:00:00:03\t2437\t-59\t[ESS]\t" + `\xe5\xae\xa2\xe4\xba\xba`
+	want := []availableWifi{{"Home", "wpa2", 5200, -42}, {"客人", "open", 2437, -59}}
+	if got := supplicantNetworks(scan); !reflect.DeepEqual(got, want) {
+		t.Fatalf("supplicant scan = %#v, want %#v", got, want)
 	}
 }

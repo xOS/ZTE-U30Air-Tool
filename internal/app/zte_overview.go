@@ -16,10 +16,17 @@ func (u *webUI) zteDashboardBase(ctx context.Context, password string) object {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	u.refreshOverviewIfDue(ctx, password, m)
-	if m.factory == nil {
-		return object{"code": 200, "model": "U30 Air"}
+	view := maps.Clone(m.factory)
+	if view == nil {
+		view = object{"code": 200, "model": "U30 Air"}
 	}
-	return maps.Clone(m.factory)
+	if relay := u.repeater.live.Load(); relay != nil {
+		delete(view, "conn_sum")
+		if count := relay.clientCount(); count >= 0 {
+			view["conn_sum"] = strconv.Itoa(count)
+		}
+	}
+	return view
 }
 
 func (u *webUI) zteLiveStatus(ctx context.Context, password string) object {
@@ -41,6 +48,13 @@ func (u *webUI) zteLiveStatus(ctx context.Context, password string) object {
 	}
 	view["refreshing"] = (m.networkBusy && m.network == nil) || m.last["cpu"] == nil
 	m.mu.Unlock()
+	if u.zteB14Station {
+		u.repeater.applyStatus(view)
+	}
+	if u.esimChanging.Load() {
+		applyZTESIMView(view, object{"state": "switching"})
+		return view
+	}
 	// The modem can finish after the shared network snapshot was published.
 	// Publish its latest reading without waiting for the next Wi-Fi/traffic refresh.
 	if radio := maps.Clone(asObject(view["radio"])); radio != nil {
@@ -64,38 +78,82 @@ func (u *webUI) refreshZTEOverview(ctx context.Context, password string) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	z := u.stock.zte
-	raw := z.readOverview(ctx, password)
+	observed, clients := zteLiveHotspot(ctx)
+	uplink := object{}
+	if u.zteB14Station {
+		if observed["state"] == "ENABLED" {
+			uplink = object{"enabled": false, "connected": false}
+		} else {
+			uplink = u.wifiUplink.Status(ctx, true)
+		}
+	}
+	verifyHotspot := observed == nil && uplink["enabled"] != true && uplink["connected"] != true
+	raw, hotspotSwitch := z.readOverview(ctx, password, verifyHotspot)
 	fresh := raw != nil
 	m := &u.live
 	m.mu.Lock()
 	fallback := m.factory
 	m.mu.Unlock()
 	if raw == nil {
-		raw = fallback
-	}
-	wifi, clients := zteLiveHotspot(ctx)
-	if wifi != nil {
-		raw = maps.Clone(raw)
+		raw = maps.Clone(fallback)
 		if raw == nil {
 			raw = object{"code": 200, "model": "U30 Air"}
 		}
-		updateZTEDashboardBand(raw, wifi)
-		if clients >= 0 {
-			raw["conn_sum"] = strconv.Itoa(clients)
+	}
+	wifi := zteOverviewHotspot(raw)
+	wifi["state"] = zteOverviewHotspotState(observed, uplink, hotspotSwitch, stockText(wifi, "state"), u.zteB14)
+	if wifi["state"] == "ENABLED" {
+		maps.Copy(wifi, observed)
+	} else {
+		wifi = object{"state": wifi["state"]}
+	}
+	switch wifi["state"] {
+	case "DISABLED":
+		raw["wifi_onoff"], raw["wifiswitch"] = "0", "0"
+		clients = 0
+	case "ENABLED":
+		raw["wifi_onoff"], raw["wifiswitch"] = "1", "1"
+	default:
+		delete(raw, "wifi_onoff")
+		delete(raw, "wifiswitch")
+	}
+	updateZTEDashboardBand(raw, wifi)
+	if clients >= 0 {
+		raw["conn_sum"] = strconv.Itoa(clients)
+	}
+	if !u.zteB14Station {
+		switch {
+		case u.zteB14 && wifi["state"] == "ENABLED", stockText(raw, "wifi_sta_switch_onoff") == "0":
+			uplink = object{"enabled": false, "connected": false}
+		case stockText(raw, "wifi_sta_switch_onoff") == "1":
+			uplink, _ = z.uplink(ctx, password, object{})
 		}
 	}
 	if state, err := zteAirplaneMode(ctx, ""); err == nil {
-		raw = maps.Clone(raw)
-		if raw == nil {
-			raw = object{"code": 200, "model": "U30 Air"}
-		}
 		raw["airplane_state"] = state
 	}
-	network := u.liveNetworkStatus(ctx, password, raw)
-	if wifi != nil {
-		maps.Copy(asObject(network["wifi"]), wifi)
-		if clients >= 0 {
-			network["clients"] = clients
+	wfc := u.sampleZTEWiFiCalling(ctx, int(z.slot.Load()))
+	network := u.liveNetworkStatus(ctx, raw)
+	network["wifi"], network["wifiUplink"] = wifi, uplink
+	if u.zteB14 {
+		if u.esimChanging.Load() {
+			wfc = object{"state": "switching"}
+		}
+		applyZTESIMView(network, wfc)
+		if wfc["registered"] == true {
+			if registered := u.registry.sample(ctx, strconv.Itoa(int(z.slot.Load()))); registered["registered"] == true {
+				radio := asObject(network["radio"])
+				for _, key := range []string{"serving", "cells"} {
+					radio[key] = registered[key]
+				}
+				signal := object{}
+				for _, key := range []string{"rsrp", "rsrq", "sinr"} {
+					if value := registered[key]; value != nil {
+						signal[key] = value
+					}
+				}
+				network["signal"] = signal
+			}
 		}
 	}
 	m.mu.Lock()
@@ -107,6 +165,43 @@ func (u *webUI) refreshZTEOverview(ctx context.Context, password string) {
 	m.nextNetwork = time.Now().Add(interval)
 	m.networkBusy = false
 	m.factory, m.network = raw, network
+}
+
+func zteOverviewHotspotState(observed, uplink object, actual, fallback string, b14 bool) string {
+	if state := stockText(observed, "state"); state != "" {
+		return state
+	}
+	// On B14 the AP and station share wlan0 and cannot run concurrently.
+	if b14 && (uplink["enabled"] == true || uplink["connected"] == true) {
+		return "DISABLED"
+	}
+	switch actual {
+	case "0":
+		return "DISABLED"
+	case "1":
+		return "ENABLED"
+	}
+	if b14 {
+		return ""
+	}
+	return fallback
+}
+
+func applyZTESIMView(view, wfc object) {
+	view["wifiCalling"], view["operator"] = wfc, stockText(wfc, "operator")
+	switch {
+	case wfc["state"] == "switching":
+		view["cellular"] = object{"state": "switching"}
+	case wfc["state"] == "no-sim":
+		view["cellular"] = object{"state": "no-sim"}
+	case wfc["airplane"] == true:
+		view["cellular"] = object{"state": "airplane"}
+	case wfc["registered"] == false:
+		view["cellular"] = object{"state": "no-service"}
+	}
+	if wfc["registered"] != true {
+		view["radio"], view["signal"] = object{}, object{}
+	}
 }
 
 func updateZTEDashboardBand(view, wifi object) {
@@ -123,19 +218,23 @@ func updateZTEDashboardBand(view, wifi object) {
 	}
 }
 
-func (z *zteAPI) readOverview(ctx context.Context, password string) object {
+func (z *zteAPI) readOverview(ctx context.Context, password string, verifyHotspot bool) (object, string) {
 	probe, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	if !z.mu.TryLock() {
-		return nil
+		return nil, ""
 	}
 	defer z.mu.Unlock()
 	if z.authenticate(probe, password) != nil {
-		return nil
+		return nil, ""
+	}
+	var hotspotSwitch string
+	if verifyHotspot {
+		hotspotSwitch, _ = z.hotspotSwitch(probe)
 	}
 	raw, err := z.read(probe, zteOverviewFields)
 	if err != nil || stockText(raw, "cr_version", "network_type", "SSID1") == "" {
-		return nil
+		return nil, hotspotSwitch
 	}
 	if slot := stockText(raw, "sim_slot"); slot == "0" || slot == "1" {
 		z.slot.Store(int32(stockInt(raw, "sim_slot")))
@@ -147,7 +246,7 @@ func (z *zteAPI) readOverview(ctx context.Context, password string) object {
 	}
 	view := zteBase(raw)
 	z.addDailyQuota(view)
-	return view
+	return view, hotspotSwitch
 }
 
 func zteLiveHotspot(ctx context.Context) (object, int) {

@@ -11,7 +11,7 @@ import (
 
 func TestTailscaleSettings(t *testing.T) {
 	manager := Tailscale{dir: t.TempDir()}
-	_, err := manager.saveSettings(map[string]any{"hostname": "m3a-r1", "loginServer": "https://headscale.example", "socksPort": 1080, "acceptRoutes": true,
+	_, err := manager.saveSettings(map[string]any{"hostname": "zte-r1", "loginServer": "https://headscale.example", "socksPort": 1080, "acceptRoutes": true,
 		"exitNode": "100.64.0.4", "exitNodeAllowLAN": true, "advertiseRoutes": "192.168.43.19/24, fd00:42::/64 192.168.43.0/24"})
 	if err != nil || manager.settings().SOCKSPort != 1080 || !manager.settings().AcceptRoutes {
 		t.Fatalf("configuration did not persist: %v", err)
@@ -19,7 +19,7 @@ func TestTailscaleSettings(t *testing.T) {
 	if _, err := manager.saveSettings(map[string]any{"hostname": "x", "loginServer": "https://a.example?bad=1", "socksPort": 8899}); err == nil {
 		t.Fatal("accepted invalid configuration")
 	}
-	if manager.settings().Hostname != "m3a-r1" {
+	if manager.settings().Hostname != "zte-r1" {
 		t.Fatal("invalid configuration replaced previous settings")
 	}
 	flags := strings.Join(manager.settings().routingFlags(), " ")

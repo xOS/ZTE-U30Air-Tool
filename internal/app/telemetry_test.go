@@ -111,6 +111,29 @@ func TestZTEOverviewReturnsQoSAsSoonAsModemResponds(t *testing.T) {
 	}
 }
 
+func TestZTEOverviewUsesCurrentHotspotState(t *testing.T) {
+	for _, tt := range []struct {
+		name             string
+		observed, uplink object
+		actual, fallback string
+		b14              bool
+		want             string
+	}{
+		{name: "connected station with stale hotspot flag", uplink: object{"connected": true}, fallback: "ENABLED", b14: true, want: "DISABLED"},
+		{name: "enabled station waiting for Wi-Fi", uplink: object{"enabled": true, "connected": false}, fallback: "ENABLED", b14: true, want: "DISABLED"},
+		{name: "active hostapd", observed: object{"state": "ENABLED"}, actual: "0", b14: true, want: "ENABLED"},
+		{name: "both switches off", actual: "0", fallback: "ENABLED", b14: true, want: "DISABLED"},
+		{name: "switch and hostapd unreadable", fallback: "ENABLED", b14: true},
+		{name: "firmware with concurrent hotspot and uplink", uplink: object{"connected": true}, actual: "1", want: "ENABLED"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := zteOverviewHotspotState(tt.observed, tt.uplink, tt.actual, tt.fallback, tt.b14); got != tt.want {
+				t.Fatalf("hotspot state = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCellularStatusUsesFactoryLinkAndMode(t *testing.T) {
 	for _, test := range []struct {
 		raw     object

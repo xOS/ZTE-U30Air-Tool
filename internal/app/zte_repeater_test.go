@@ -1,0 +1,150 @@
+package app
+
+import (
+	"net"
+	"testing"
+	"time"
+
+	"github.com/insomniacslk/dhcp/dhcpv4"
+)
+
+type relayDHCPFixture struct {
+	requests chan []byte
+	replies  chan *dhcpv4.DHCPv4
+	stop     chan struct{}
+}
+
+func (f *relayDHCPFixture) ReadFrom(data []byte) (int, net.Addr, error) {
+	select {
+	case <-f.stop:
+		return 0, nil, net.ErrClosed
+	case packet := <-f.requests:
+		return copy(data, packet), &net.UDPAddr{Port: 68}, nil
+	}
+}
+func (f *relayDHCPFixture) WriteTo(data []byte, _ net.Addr) (int, error) {
+	packet, err := dhcpv4.FromBytes(data)
+	if err != nil {
+		return 0, err
+	}
+	f.replies <- packet
+	return len(data), nil
+}
+func (f *relayDHCPFixture) Close() error                     { close(f.stop); return nil }
+func (f *relayDHCPFixture) LocalAddr() net.Addr              { return &net.UDPAddr{Port: 67} }
+func (f *relayDHCPFixture) SetDeadline(time.Time) error      { return nil }
+func (f *relayDHCPFixture) SetReadDeadline(time.Time) error  { return nil }
+func (f *relayDHCPFixture) SetWriteDeadline(time.Time) error { return nil }
+
+func TestZTERepeaterDHCPReplyAndLeaseIsolation(t *testing.T) {
+	server := &relayDHCPFixture{requests: make(chan []byte, 1), replies: make(chan *dhcpv4.DHCPv4, 1), stop: make(chan struct{})}
+	defer server.Close()
+	dns := net.IPv4(192, 168, 5, 1)
+	profile, err := parseZTERelayProfile(object{
+		"ssid": "中继", "passphrase": "test-password", "gateway": "192.168.57.65/26",
+		"dhcpStart": "192.168.57.80", "dhcpEnd": "192.168.57.88", "dns": dns.String(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &zteRepeaterInfo{leases: make(map[string]zteDHCPLease)}
+	go serveZTERepeaterDHCP(server, profile.zteRelayNetwork, []net.IP{dns}, info)
+	exchange := func(req *dhcpv4.DHCPv4) *dhcpv4.DHCPv4 {
+		t.Helper()
+		server.requests <- req.ToBytes()
+		select {
+		case reply := <-server.replies:
+			return reply
+		case <-time.After(time.Second):
+			t.Fatal("missing DHCP reply")
+			return nil
+		}
+	}
+	discover1, err := dhcpv4.NewDiscovery(net.HardwareAddr{2, 0, 0, 0, 0, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer1 := exchange(discover1)
+	if offer1.MessageType() != dhcpv4.MessageTypeOffer || offer1.TransactionID != discover1.TransactionID {
+		t.Fatalf("unexpected DHCP offer %v", offer1)
+	}
+	if info.lease(discover1.ClientHWAddr.String()).address != nil {
+		t.Fatal("an offer appeared as a confirmed lease")
+	}
+	request, err := dhcpv4.NewRequestFromOffer(offer1, dhcpv4.WithOption(dhcpv4.OptHostName("Tablet")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack := exchange(request)
+	if ack.MessageType() != dhcpv4.MessageTypeAck || !ack.YourIPAddr.Equal(offer1.YourIPAddr) ||
+		offer1.YourIPAddr.String() != "192.168.57.80" || len(ack.Router()) != 1 || ack.Router()[0].String() != "192.168.57.65" ||
+		ack.SubnetMask().String() != net.CIDRMask(26, 32).String() || len(ack.DNS()) != 1 || !ack.DNS()[0].Equal(dns) {
+		t.Fatalf("incorrect DHCP ACK %v", ack)
+	}
+	discover2, err := dhcpv4.NewDiscovery(net.HardwareAddr{2, 0, 0, 0, 0, 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	offer2 := exchange(discover2)
+	if offer2.YourIPAddr.Equal(offer1.YourIPAddr) {
+		t.Fatal("two clients received the same address")
+	}
+	request, err = dhcpv4.NewRequestFromOffer(offer2, dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(offer1.YourIPAddr)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := exchange(request); response.MessageType() != dhcpv4.MessageTypeNak {
+		t.Fatalf("incorrect response to a second client's address: %v", response)
+	}
+	if lease := info.lease(discover1.ClientHWAddr.String()); lease.name != "Tablet" || !lease.address.Equal(ack.YourIPAddr) {
+		t.Fatalf("wrong metadata for acknowledged client: %+v", lease)
+	}
+	if info.lease(discover2.ClientHWAddr.String()).address != nil {
+		t.Fatal("a rejected request appeared as a confirmed lease")
+	}
+}
+
+func TestZTERepeaterOnlineDevicesUseAuthorizedStations(t *testing.T) {
+	const authorized, pending = "02:11:22:33:44:55", "02:11:22:33:44:56"
+	replies := map[string]string{
+		"STA-FIRST":              pending + "\nflags=[AUTH][ASSOC]",
+		"STA-NEXT " + pending:    authorized + "\nflags=[AUTH][ASSOC][AUTHORIZED]",
+		"STA-NEXT " + authorized: "FAIL",
+		"STATUS":                 "mode=P2P GO\nwpa_state=COMPLETED",
+	}
+	request := func(command string) (string, error) { return replies[command], nil }
+	stations, known := readZTERelayStations(request)
+	if !known || len(stations) != 1 || !stations[authorized] {
+		t.Fatalf("wrong online stations: %v (%v)", stations, known)
+	}
+	relay := &zteRepeaterInfo{iface: "p2p-wlan0-1", leases: map[string]zteDHCPLease{
+		authorized: {name: "Tablet", address: net.IPv4(192, 168, 49, 50), expires: time.Now().Add(time.Minute)},
+		pending:    {name: "Old client", address: net.IPv4(192, 168, 49, 51), expires: time.Now().Add(time.Minute)},
+	}}
+	rows, history := zteRelayDeviceLists(t.Context(), relay, stations, []any{object{"mac": authorized}, object{"mac": pending}}, false)
+	if len(rows) != 1 || len(history) != 1 || stockText(asObject(history[0]), "mac") != pending {
+		t.Fatalf("wrong online or offline rows: %v, %v", rows, history)
+	}
+	row := asObject(rows[0])
+	if row["name"] != "Tablet" || row["ip"] != "192.168.49.50" || row["access"] != "repeater" {
+		t.Fatalf("wrong relay client metadata: %v", row)
+	}
+	replies["STATUS"] = "mode=station\nwpa_state=COMPLETED"
+	if _, known := readZTERelayStations(request); known {
+		t.Fatal("a non-relay interface was accepted")
+	}
+}
+
+func TestZTERepeaterCustomConfigValidation(t *testing.T) {
+	for _, values := range []object{
+		{"gateway": "192.168.57.1/24", "dhcpStart": "192.168.57.1", "dhcpEnd": "192.168.57.30"},
+		{"gateway": "192.168.57.1/24", "dhcpStart": "192.168.57.30", "dhcpEnd": "192.168.58.32"},
+		{"gateway": "192.168.57.255/24", "dhcpStart": "192.168.57.30", "dhcpEnd": "192.168.57.32"},
+		{"gateway": "192.168.57.1/24", "dhcpStart": "192.168.57.30", "dhcpEnd": "192.168.57.32", "dns": "127.0.0.1"},
+	} {
+		values["ssid"], values["passphrase"] = "中继", "test-password"
+		if _, err := parseZTERelayProfile(values); err == nil {
+			t.Fatal("invalid network settings were accepted")
+		}
+	}
+}

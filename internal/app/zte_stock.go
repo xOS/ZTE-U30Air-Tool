@@ -39,6 +39,7 @@ type zteAPI struct {
 	dailyQuotaPath string
 	aclLabelsPath  string
 	settingsDB     string
+	prepareHotspot func(context.Context) error
 }
 
 var errZTEPassword = errors.New("中兴原厂管理员密码错误")

@@ -249,7 +249,7 @@ func TestNetworkLEDWhiteFallback(t *testing.T) {
 	check("0", "0", "0")
 }
 
-func TestZTENetworkLEDAlternatesExclusiveChannels(t *testing.T) {
+func TestZTEWiFiLEDClientColorsAndAlternation(t *testing.T) {
 	root := t.TempDir()
 	blue := filepath.Join(root, "blue")
 	white := filepath.Join(root, "white")
@@ -279,6 +279,15 @@ func TestZTENetworkLEDAlternatesExclusiveChannels(t *testing.T) {
 	led.applyZTE(sample, now)
 	check([3]string{"1", "0", "0"})
 	led.applyZTE(sample, now.Add(500*time.Millisecond))
+	check([3]string{"1", "0", "0"})
+	sample.clients = 0
+	led.applyZTE(sample, now)
+	check([3]string{"0", "1", "0"})
+	sample.clients = 1
+	led.policy.WiFiMode = "alternate-blink"
+	led.applyZTE(sample, now)
+	check([3]string{"1", "0", "0"})
+	led.applyZTE(sample, now.Add(500*time.Millisecond))
 	check([3]string{"0", "1", "0"})
 	led.applyZTE(networkLEDSample{}, now)
 	check([3]string{"0", "0", "0"})
@@ -290,13 +299,14 @@ func TestZTENetworkLEDAlternatesExclusiveChannels(t *testing.T) {
 func TestZTECellularLEDConnectionAndTraffic(t *testing.T) {
 	root := t.TempDir()
 	blue, white := filepath.Join(root, "blue"), filepath.Join(root, "white")
-	for _, path := range []string{blue, white} {
+	red := filepath.Join(root, "red")
+	for _, path := range []string{blue, white, red} {
 		if err := os.WriteFile(path, []byte("0\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	led := networkIndicator{
-		zteCellular: []zteNetworkLED{{color: "blue", brightness: blue}, {color: "white", brightness: white}},
+		zteCellular: []zteNetworkLED{{color: "blue", brightness: blue}, {color: "white", brightness: white}, {color: "red", brightness: red}},
 		zteOriginal: make(map[string]ledReading),
 		policy:      zteDefaultNetworkLEDPolicy,
 	}
@@ -306,9 +316,15 @@ func TestZTECellularLEDConnectionAndTraffic(t *testing.T) {
 	if statefile.ReadText(white) != "1" || statefile.ReadText(blue) != "0" {
 		t.Fatal("disconnected cellular must be solid white")
 	}
+	sample.cellUnavailable = true
+	led.applyZTE(sample, now)
+	if statefile.ReadText(white) != "1" || statefile.ReadText(red) != "1" || statefile.ReadText(blue) != "0" {
+		t.Fatal("ready SIM without cellular internet must be pink")
+	}
+	sample.cellUnavailable = false
 	sample.uplink.rat = "5g"
 	led.applyZTE(sample, now.Add(500*time.Millisecond))
-	if statefile.ReadText(blue) != "1" || statefile.ReadText(white) != "0" {
+	if statefile.ReadText(blue) != "1" || statefile.ReadText(white) != "0" || statefile.ReadText(red) != "0" {
 		t.Fatal("connected idle cellular must be solid blue")
 	}
 	sample.traffic.rate = 128 * 1024
@@ -319,6 +335,52 @@ func TestZTECellularLEDConnectionAndTraffic(t *testing.T) {
 	led.applyZTE(sample, now.Add(time.Second))
 	if statefile.ReadText(blue) != "1" || statefile.ReadText(white) != "0" {
 		t.Fatal("traffic must switch to the blue phase with white off")
+	}
+	// A B14 without a working red output still needs a distinct no-data state.
+	led.zteCellular[2].color = ""
+	sample.cellUnavailable = true
+	for _, phase := range []struct {
+		offset time.Duration
+		white  string
+	}{
+		{0, "1"}, {250 * time.Millisecond, "0"},
+		{450 * time.Millisecond, "1"}, {750 * time.Millisecond, "0"},
+	} {
+		led.applyZTE(sample, now.Add(phase.offset))
+		if statefile.ReadText(white) != phase.white || statefile.ReadText(red) != "0" || statefile.ReadText(blue) != "0" {
+			t.Fatalf("incorrect no-data pulse at %v", phase.offset)
+		}
+	}
+	led.zteCellular[2].color = "sim-red"
+	sample.simMissing, sample.cellUnavailable = true, false
+	led.applyZTE(sample, now)
+	if statefile.ReadText(red) != "1" || statefile.ReadText(white) != "0" || statefile.ReadText(blue) != "0" {
+		t.Fatal("missing SIM must use the dedicated red output only")
+	}
+}
+
+func TestZTECellularLEDSeparatesNoServiceFromDataDisabled(t *testing.T) {
+	var service string
+	run := func(_ context.Context, path string, args ...string) ([]byte, error) {
+		switch path {
+		case getpropPath:
+			return []byte("LOADED,ABSENT"), nil
+		case settingsPath:
+			return []byte("0"), nil
+		case "/system/bin/dumpsys":
+			return []byte("last known state:\nPhone Id=0\nmServiceState=domain=PS transportType=WWAN registrationState=" +
+				service + "\nlocal logs:\nPhone Id=0\nmServiceState=domain=PS transportType=WWAN registrationState=ROAMING\n"), nil
+		}
+		t.Fatalf("unexpected command: %s %v", path, args)
+		return nil, nil
+	}
+	service = "NOT_REG_OR_SEARCHING"
+	if noData, _, _, noService := zteCellularLightState(context.Background(), run, cellularLEDLink{}); noData || !noService {
+		t.Fatal("an unregistered profile must use the no-service warning")
+	}
+	service = "ROAMING"
+	if noData, _, _, noService := zteCellularLightState(context.Background(), run, cellularLEDLink{}); !noData || noService {
+		t.Fatal("a registered profile without a data connection must use the no-data warning")
 	}
 }
 

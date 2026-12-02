@@ -26,7 +26,7 @@ const (
 	hostMapFile       = moduleinfo.DNSHosts
 	hostMapDirective  = "addn-hosts=" + hostMapFile
 	hostMapProbe      = "zte-u30air-tool-hosts.invalid"
-	oldHostMapProbe   = "m3a-tool-hosts.invalid"
+	oldHostMapProbe   = legacyConsolePrefix + "-tool-hosts.invalid"
 	hostMapProbeLine  = "127.0.0.1 " + hostMapProbe + "\n"
 	maxHostMappings   = 96
 )

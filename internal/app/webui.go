@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"local/zte-u30air-tool/internal/jsonvalue"
@@ -62,7 +63,12 @@ type webUI struct {
 	zteLogStarted   time.Time
 	tailscale       services.Tailscale
 	adbMutex        sync.Mutex
+	wiredADBPath    string
+	simDataPath     string
+	lpacPath        string
+	simDataMu       sync.Mutex
 	atMutex         sync.Mutex
+	esimChanging    atomic.Bool
 	smsReadMu       sync.Mutex
 	callTaskMu      sync.Mutex
 	callTaskLoaded  bool
@@ -85,7 +91,9 @@ type webUI struct {
 	traffic         trafficMonitor
 	trafficGuard    quotaGuard
 	wifiUplink      wifi.Uplink
-	stationMode     bool
+	repeater        zteRepeater
+	zteB14          bool
+	zteB14Station   bool
 	volte           volteControl
 	ssh             sshserver.Server
 	openList        services.OpenList
@@ -157,7 +165,7 @@ func (u *webUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (u *webUI) login(w http.ResponseWriter, r *http.Request, password string) {
 	result := object{"ok": true, "code": 200, "authenticated": true}
-	if password == sessionMarker {
+	if password == sessionMarker || password == legacySessionMarker {
 		if _, ok := u.authorize(w, r, password); ok {
 			result["session"] = true
 			writeJSON(w, http.StatusOK, result)
@@ -259,19 +267,19 @@ func (u *webUI) static(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = io.WriteString(w, "import '/bark-labels.js';\n")
-		_, _ = fmt.Fprintf(w, "import { resumeSession } from '/m3a-monitor.js';\nawait resumeSession(%t);\n", proof != "")
+		_, _ = fmt.Fprintf(w, "import { resumeSession } from '/zte-monitor.js';\nawait resumeSession(%t);\n", proof != "")
 		_, _ = w.Write(original)
 	case "/bark-labels.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = fmt.Fprintf(w, "const m3aRelease = %s;\nconst zteFirmware = %t;\n",
+		_, _ = fmt.Fprintf(w, "const zteRelease = %s;\nconst zteFirmware = %t;\n",
 			strconv.Quote(u.release), u.stock.zte != nil)
 		_, _ = w.Write(labelsJS)
 	case "/zte-refresh-dom.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(refreshDOMJS)
-	case "/m3a-monitor.js":
+	case "/zte-monitor.js", "/" + legacyConsolePrefix + "-monitor.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(monitorJS)
@@ -293,9 +301,18 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		data = u.liveStatus(r.Context(), password)
 	case "/v1/live/rates":
 		data = u.networkRates.sample(r.Context(), u.runner())
+	case "/v1/wifi/repeater":
+		w.Header().Set("Cache-Control", "no-store")
+		if stockText(input, "action") == "save" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(80 * time.Second))
+		}
+		data, err = u.zteRepeaterRoute(r.Context(), password, input)
+	case "/v1/wifi/hotspot":
+		data, err = u.zteHotspotRoute(r.Context(), password, input)
 	case "/v1/wifi/uplink":
-		if u.stationMode {
-			data, err = u.zteStation(r.Context(), input)
+		w.Header().Set("Cache-Control", "no-store")
+		if u.zteB14 {
+			data, err = u.zteStation(r.Context(), password, input)
 		} else if u.stock.zte != nil {
 			data, err = u.stock.zte.uplink(r.Context(), password, input)
 		} else {
@@ -340,7 +357,11 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 	case "/v1/telemetry":
 		if u.stock.zte != nil && input["connection"] == true {
 			wifi, _ := zteLiveHotspot(r.Context())
-			data = object{"wifi": wifi, "interfaces": interfaceStatus(true)}
+			wfc := u.sampleZTEWiFiCalling(r.Context(), int(u.stock.zte.slot.Load()))
+			data = object{"wifi": wifi, "interfaces": interfaceStatus(true), "wifiCalling": wfc}
+			if u.zteB14Station {
+				u.repeater.applyStatus(data)
+			}
 		} else {
 			data = u.telemetry(r.Context(), password)
 		}
@@ -517,7 +538,8 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		data = u.app.forwardStatus()
 	case "/v1/dashboard", "/v1/wifi", "/v1/devices":
 		var base object
-		if r.URL.Path == "/v1/dashboard" && u.stock.zte != nil {
+		if u.stock.zte != nil && (r.URL.Path == "/v1/dashboard" ||
+			(r.URL.Path == "/v1/devices" && u.repeater.live.Load() != nil)) {
 			base = u.zteDashboardBase(r.Context(), password)
 		} else {
 			base, err = u.stock.call(r.Context(), "query", password, object{"cmd": 100})
@@ -573,9 +595,13 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			requested = &enabled
 		}
 		data, err = u.volte.apply(r.Context(), u.runner(), requested, false)
+	case "/v1/mobile/wfc":
+		data, err = u.zteWiFiCalling(r.Context(), input)
 	case "/v1/mobile/settings":
 		if u.stock.zte == nil {
 			err = fmt.Errorf("当前固件未提供中兴移动网络设置")
+		} else if stockText(input, "action") == "sim-data" {
+			data = u.zteSIMManagement(r.Context())
 		} else if stockText(input, "action") == "apply-bands" {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute))
 			data, err = u.applyZTEBands(r.Context(), password)
@@ -584,6 +610,13 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(50 * time.Second))
 			}
 			data, err = u.stock.zte.mobileSettings(r.Context(), password, u.runner(), u.zteOperatorAT, input)
+		}
+	case "/v1/esim":
+		if !u.zteB14 {
+			err = fmt.Errorf("当前固件未提供独立 eSIM 管理")
+		} else {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(100 * time.Second))
+			data, err = u.esim(r.Context(), input)
 		}
 	case "/v1/stock/query", "/v1/stock/set":
 		if u.stock.zte != nil {
@@ -647,6 +680,12 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		data, err = u.tailscale.Route(r.Context(), jsonvalue.Text(input["action"]), input)
 	case "/v1/adbd", "/v1/adbd/settings":
 		data, err = u.adbSettings(r.Context(), input, r.URL.Path == "/v1/adbd/settings")
+	case "/v1/usb":
+		if u.stock.zte == nil {
+			err = fmt.Errorf("当前设备未提供 U30 Air USB 设置")
+		} else {
+			data, err = u.usbSettings(r.Context(), password, input)
+		}
 	case "/v1/at":
 		data, err = u.atQuery(r.Context(), jsonvalue.Text(input["command"]), stockInt(input, "timeoutMs"), input["confirmed"] == true)
 	case "/v1/maintenance/prepare":
@@ -732,6 +771,10 @@ func (u *webUI) stockCommand(r *http.Request, password string, input object) (ob
 		switch {
 		case cmd == 138 || cmd == 139 || cmd == 140 || cmd == 411:
 			return nil, fmt.Errorf("此功能已从 U30 Air 控制台移除")
+		case method == "set" && cmd == 116:
+			return u.setZTEMobileData(r.Context(), payload)
+		case method == "set" && cmd == 128 && u.zteB14:
+			return u.setZTERoamingPolicy(r.Context(), payload)
 		case method == "set" && cmd == 153:
 			value := stockText(payload, "enabled", "upnp_setting_option")
 			if value != "0" && value != "1" && value != "true" && value != "false" {

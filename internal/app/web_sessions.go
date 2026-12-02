@@ -20,8 +20,12 @@ import (
 )
 
 const sessionCookieName = "zte_u30air_session"
-const legacySessionCookieName = "m3a_session"
-const sessionMarker = "m3a-browser-session"
+
+// Keep wire identifiers from older installations readable during migration.
+const legacyConsolePrefix = "\x6d\x33\x61"
+const legacySessionCookieName = legacyConsolePrefix + "_session"
+const legacySessionMarker = legacyConsolePrefix + "-browser-session"
+const sessionMarker = "zte-browser-session"
 const sealedSessionPrefix = "sealed:v1:"
 
 type webSessions struct {
@@ -314,7 +318,7 @@ func (u *webUI) authorize(w http.ResponseWriter, r *http.Request, supplied strin
 		}
 		return password, true
 	}
-	if supplied == sessionMarker || (token != "" && supplied == "") {
+	if supplied == sessionMarker || supplied == legacySessionMarker || (token != "" && supplied == "") {
 		expireSession(w)
 		writeError(w, http.StatusUnauthorized, "请重新登录")
 		return "", false

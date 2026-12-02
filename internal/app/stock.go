@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"local/zte-u30air-tool/internal/jsonvalue"
@@ -100,7 +102,7 @@ func (u *webUI) readDevices(ctx context.Context, password string, view object) e
 		}
 	}
 	view["reservationsReady"], view["reservationsStatus"] = u.clientReservationStatus(ctx)
-	if u.stock.zte != nil && view["reservationsReady"] == false {
+	if u.stock.zte != nil && view["reservationsReady"] == false && view["staticIPv4"] == nil {
 		subnet, _ := hotspotIPv4(zteLAN)
 		view["staticIPv4"] = zteStaticIPv4Settings(view, subnet)
 	}
@@ -117,7 +119,19 @@ func (u *webUI) readDeviceLists(ctx context.Context, password string, view objec
 	}
 	online := factoryDeviceList(res["conn_dev"])
 	offline := factoryDeviceList(res["conn_dev_offline"])
-	if u.stock.zte != nil {
+	if relay := u.repeater.live.Load(); relay != nil {
+		stations := relay.stations.Load()
+		if stations == nil {
+			return fmt.Errorf("正在校对中继在线设备，请稍后刷新")
+		}
+		online, offline = zteRelayDeviceLists(ctx, relay, stations.online, offline, withIPs)
+		network := relay.network
+		view["staticIPv4"] = object{
+			"gateway": network.Gateway.Addr().String(), "mask": net.IP(net.CIDRMask(network.Gateway.Bits(), 32)).String(),
+			"dns": relay.dns, "poolStart": network.Start.String(), "poolEnd": network.End.String(),
+		}
+		view["conn_sum"] = len(online)
+	} else if u.stock.zte != nil {
 		view["conn_sum"] = len(online)
 	} else if stations, verified := hotspotStations(ctx); verified {
 		var ips map[string]string
@@ -131,6 +145,40 @@ func (u *webUI) readDeviceLists(ctx context.Context, password string, view objec
 	view["devices"], view["clients"], view["online"] = online, online, online
 	view["available"] = true
 	return nil
+}
+
+func zteRelayDeviceLists(ctx context.Context, relay *zteRepeaterInfo, stations map[string]bool, offline []any, withIPs bool) ([]any, []any) {
+	macs := make([]string, 0, len(stations))
+	for mac := range stations {
+		macs = append(macs, mac)
+	}
+	slices.Sort(macs)
+	online := make([]any, 0, len(macs))
+	var neighbors map[string]string
+	for _, mac := range macs {
+		lease := relay.lease(mac)
+		name, ip := lease.name, ""
+		if name == "" {
+			name = mac
+		}
+		if lease.address != nil {
+			ip = lease.address.String()
+		} else if withIPs {
+			if neighbors == nil {
+				neighbors = neighborIPs(ctx, relay.iface)
+			}
+			ip = neighbors[mac]
+		}
+		online = append(online, object{"mac": mac, "name": name, "ip": ip, "ipv4": ip,
+			"iface": relay.iface, "access": "repeater", "forbid": "0"})
+	}
+	history := make([]any, 0, len(offline))
+	for _, item := range offline {
+		if !stations[normalMAC(stockText(asObject(item), "mac"))] {
+			history = append(history, item)
+		}
+	}
+	return online, history
 }
 
 func factoryDeviceList(value any) []any {
@@ -158,6 +206,18 @@ func (u *webUI) advanced(ctx context.Context, password, group string) (object, e
 	var err error
 	if u.stock.zte != nil && group == "移动网络" {
 		base, err = u.stock.zte.mobileAdvancedBase(ctx, password)
+		if err == nil {
+			delete(base, "simnwoff")
+			if mobile, readErr := readQuotaMobileData(ctx, u.runner()); readErr == nil {
+				base["simnwoff"] = toggleValue(!mobile.enabled)
+				if u.zteB14 {
+					delete(base, "sim_roaming")
+					if roaming, err := volteFlag(ctx, u.runner(), "193", strconv.Itoa(mobile.subID)); err == nil {
+						base["sim_roaming"] = toggleValue(roaming)
+					}
+				}
+			}
+		}
 	} else {
 		base, err = u.stock.call(ctx, "query", password, object{"cmd": 100})
 	}

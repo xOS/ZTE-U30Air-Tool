@@ -2,14 +2,19 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"local/zte-u30air-tool/internal/statefile"
 )
 
 const zteBandsFields = "frequency_support_4g,frequency_support_5g,lte_band_lock,nr_band_lock"
@@ -22,6 +27,254 @@ var operatorScanRow = regexp.MustCompile(`([^,;]*),([^,]*),([^,]*),([^,;]*)`)
 var zteOperatorMode = regexp.MustCompile(`(?m)^\s*\+COPS:\s*([014])(?:\s|,|$)`)
 
 type zteModemCommand func(context.Context, int, string) (string, error)
+
+var zteICCID = regexp.MustCompile(`^[0-9A-Fa-f]{15,24}$`)
+
+func zteSIMKey(iccid string) string {
+	key := sha256.Sum256([]byte("ZTE-U30Air-Tool/mobile-data/" + strings.ToUpper(iccid)))
+	return fmt.Sprintf("%x", key)
+}
+
+func zteSIMProfile(ctx context.Context, run commandFunc, subID int) (string, bool, error) {
+	const columns = "_id:sim_id:icc_id:is_embedded"
+	out, err := run(ctx, "/system/bin/content", "query", "--uri", "content://telephony/siminfo",
+		"--projection", columns, "--where", "_id="+strconv.Itoa(subID)+" AND sim_id>=0")
+	if err != nil {
+		return "", false, err
+	}
+	rows := contentRows(string(out), strings.Split(columns, ":"))
+	if len(rows) != 1 || !zteICCID.MatchString(rows[0]["icc_id"]) {
+		return "", false, fmt.Errorf("活动 SIM 尚未就绪")
+	}
+	return zteSIMKey(rows[0]["icc_id"]), rows[0]["is_embedded"] == "1", nil
+}
+
+func (u *webUI) importSIMData(ctx context.Context) error {
+	u.simDataMu.Lock()
+	defer u.simDataMu.Unlock()
+	if _, err := os.Stat(u.simDataPath); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	run := u.runner()
+	out, err := run(ctx, "/system/bin/content", "query", "--uri", "content://telephony/siminfo", "--projection", "_id:icc_id")
+	if err != nil {
+		return err
+	}
+	saved := make(map[string]bool)
+	for _, row := range contentRows(string(out), []string{"_id", "icc_id"}) {
+		subID, err := strconv.Atoi(row["_id"])
+		if err != nil || subID < 0 || !zteICCID.MatchString(row["icc_id"]) {
+			continue
+		}
+		value, err := run(ctx, settingsPath, "get", "global", "mobile_data"+strconv.Itoa(subID))
+		if state := strings.TrimSpace(string(value)); err == nil && (state == "0" || state == "1") {
+			saved[zteSIMKey(row["icc_id"])] = state == "1"
+		}
+	}
+	return statefile.SaveJSON(u.simDataPath, saved)
+}
+
+func (u *webUI) loadSIMData() (map[string]bool, error) {
+	settings := make(map[string]bool)
+	if err := statefile.ReadJSON(u.simDataPath, &settings); err != nil {
+		return nil, fmt.Errorf("无法读取 SIM 数据配置：%w", err)
+	}
+	if settings == nil {
+		settings = make(map[string]bool)
+	}
+	return settings, nil
+}
+
+func (u *webUI) keepZTESIMData(ctx context.Context, quotaPath string) {
+	run := u.runner()
+	// A new subscription can be initialized before the card watcher observes it.
+	// Keep both Android's property default and the unsuffixed setting at off.
+	for _, setting := range []string{"mobile_data", "data_roaming"} {
+		if value, err := run(ctx, settingsPath, "get", "global", setting); err == nil && strings.TrimSpace(string(value)) != "0" {
+			if _, err := run(ctx, settingsPath, "put", "global", setting, "0"); err != nil {
+				log.Printf("无法设置 %s 默认关闭：%v", setting, err)
+			}
+		}
+	}
+	migration, cancel := context.WithTimeout(ctx, 12*time.Second)
+	if err := u.importSIMData(migration); err != nil {
+		log.Printf("无法导入已保存的 SIM 数据开关：%v", err)
+	}
+	cancel()
+	type selection struct {
+		id  int
+		key string
+	}
+	var previous selection
+	ticker := time.NewTicker(8 * time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		u.simDataMu.Lock()
+		probe, cancel := context.WithTimeout(ctx, 6*time.Second)
+		data, err := readQuotaMobileData(probe, run)
+		if err == nil {
+			key, _, profileErr := zteSIMProfile(probe, run, data.subID)
+			profile := selection{data.subID, key}
+			if profileErr == nil && profile != previous {
+				config, loadErr := u.loadSIMData()
+				var quota quotaCheckpoint
+				quotaErr := statefile.ReadJSON(quotaPath, &quota)
+				if loadErr == nil {
+					enabled := config[key] && quotaErr == nil && !slices.Contains(quota.Held, data.subID)
+					var roaming map[string]bool
+					roamingErr := statefile.ReadJSON(u.simDataPath+".roaming", &roaming)
+					if roamingErr != nil {
+						log.Printf("无法读取 SIM 漫游配置：%v", roamingErr)
+					}
+					if err := setZTERoaming(probe, run, strconv.Itoa(data.subID), roamingErr == nil && roaming[key]); err == nil &&
+						setQuotaMobileData(probe, run, data.subID, enabled) == nil {
+						previous = profile
+					}
+				}
+			} else if profileErr != nil {
+				previous = selection{}
+			}
+		} else {
+			previous = selection{}
+		}
+		cancel()
+		u.simDataMu.Unlock()
+		if u.zteB14 && !u.esimChanging.Load() {
+			for slot := range 2 {
+				_ = u.sampleZTEWiFiCalling(ctx, slot)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func setZTERoaming(ctx context.Context, run commandFunc, sub string, enabled bool) error {
+	current, err := volteFlag(ctx, run, "193", sub)
+	if err != nil || current == enabled {
+		return err
+	}
+	if _, err := volteParcel(ctx, run, "194", sub, "i32", toggleValue(enabled)); err != nil {
+		return err
+	}
+	if actual, err := volteFlag(ctx, run, "193", sub); err != nil || actual != enabled {
+		return fmt.Errorf("Android 未确认数据漫游状态")
+	}
+	return nil
+}
+
+func (u *webUI) setZTERoamingPolicy(ctx context.Context, input object) (object, error) {
+	value := stockText(input, "sim_roaming")
+	if value != "0" && value != "1" {
+		return nil, fmt.Errorf("无效的数据漫游开关值")
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+	defer cancel()
+	u.simDataMu.Lock()
+	defer u.simDataMu.Unlock()
+	run := u.runner()
+	data, err := readQuotaMobileData(ctx, run)
+	if err != nil {
+		return nil, err
+	}
+	key, _, err := zteSIMProfile(ctx, run, data.subID)
+	if err != nil {
+		return nil, err
+	}
+	config := make(map[string]bool)
+	path := u.simDataPath + ".roaming"
+	if err := statefile.ReadJSON(path, &config); err != nil {
+		return nil, err
+	}
+	if config == nil {
+		config = make(map[string]bool)
+	}
+	sub := strconv.Itoa(data.subID)
+	before, err := volteFlag(ctx, run, "193", sub)
+	if err != nil {
+		return nil, err
+	}
+	on := value == "1"
+	if err := setZTERoaming(ctx, run, sub, on); err != nil {
+		return nil, err
+	}
+	config[key] = on
+	if err := statefile.SaveJSON(path, config); err != nil {
+		_ = setZTERoaming(ctx, run, sub, before)
+		return nil, fmt.Errorf("无法保存此 SIM 的漫游设置：%w", err)
+	}
+	return object{"sim_roaming": value, "enabled": on}, nil
+}
+
+func (u *webUI) setZTEMobileData(ctx context.Context, fields object) (object, error) {
+	value := stockText(fields, "simnwoff")
+	if value != "0" && value != "1" {
+		return nil, fmt.Errorf("请选择有效的移动数据开关状态")
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+	defer cancel()
+	u.simDataMu.Lock()
+	defer u.simDataMu.Unlock()
+	z := u.stock.zte
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	run := u.runner()
+	mobile, err := readQuotaMobileData(ctx, run)
+	if err != nil {
+		return nil, err
+	}
+	var save func() error
+	if u.simDataPath != "" {
+		key, _, err := zteSIMProfile(ctx, run, mobile.subID)
+		if err != nil {
+			return nil, err
+		}
+		config, err := u.loadSIMData()
+		if err != nil {
+			return nil, err
+		}
+		config[key] = value == "0"
+		save = func() error { return statefile.SaveJSON(u.simDataPath, config) }
+	}
+	if err := setQuotaMobileData(ctx, run, mobile.subID, value == "0"); err != nil {
+		return nil, err
+	}
+	if save != nil {
+		if err := save(); err != nil {
+			return nil, fmt.Errorf("移动数据已切换，但保存此 SIM 配置失败：%w", err)
+		}
+	}
+	return object{"code": 200, "simnwoff": value, "enabled": value == "0"}, nil
+}
+
+func (u *webUI) zteSIMManagement(ctx context.Context) object {
+	run := u.runner()
+	result := object{}
+	if u.esimChanging.Load() {
+		return object{"switching": true}
+	}
+	if data, err := readQuotaMobileData(ctx, run); err == nil {
+		id := strconv.Itoa(data.subID)
+		active := false
+		for slot := range 2 {
+			if sub, err := zteWiFiCallingSubscription(ctx, run, slot); err == nil && sub == id {
+				active = true
+				break
+			}
+		}
+		if _, embedded, err := zteSIMProfile(ctx, run, data.subID); active && err == nil {
+			result["active"] = true
+			result["embedded"] = embedded
+			result["enabled"] = data.enabled
+		}
+	}
+	return result
+}
 
 func (u *webUI) zteOperatorAT(ctx context.Context, slot int, at string) (string, error) {
 	u.atMutex.Lock()

@@ -182,6 +182,40 @@ function patchChildren(parent, before, after) {
   }
 }
 
+// Normalize before recording nodes so in-place updates keep the cards and their controls.
+function expandSettingsCards(view) {
+  const cards = view.querySelectorAll(`.advanced-stack > details:is(
+    #advanced-wifi-radio, #advanced-wifi-security, #advanced-wifi-power, #advanced-mac,
+    #advanced-lan, #advanced-ddns, #advanced-system, #advanced-password,
+    #advanced-information, #advanced-reboot, #advanced-logs)`);
+  for (const card of cards) {
+    const summary = card.querySelector(':scope > summary');
+    if (!summary) continue;
+    const section = document.createElement('section');
+    const heading = document.createElement('h2');
+    for (const attr of card.attributes) {
+      if (attr.name !== 'open') section.setAttribute(attr.name, attr.value);
+    }
+    heading.className = 'zte-section-title zte-settings-title';
+    summary.querySelector(':scope > .disclosure-chevron')?.remove();
+    heading.append(...summary.childNodes);
+    summary.replaceWith(heading);
+    section.append(...card.childNodes);
+    card.replaceWith(section);
+  }
+  const stack = view.querySelector('.advanced-stack > #advanced-system')?.parentElement;
+  if (!stack) return;
+  const controls = document.createElement('div');
+  controls.id = 'zte-device-settings-controls';
+  const device = document.createElement('div');
+  device.id = 'zte-device-settings-device';
+  controls.className = device.className = 'zte-device-settings-column';
+  for (const card of [...stack.children]) {
+    (card.id === 'advanced-information' ? device : controls).append(card);
+  }
+  stack.append(controls, device);
+}
+
 export function updateNativeHTML(target, html) {
   const root = target.closest('#app');
   if (!root || !target.isConnected) {
@@ -192,6 +226,7 @@ export function updateNativeHTML(target, html) {
   const before = templates.get(target);
   const view = target.cloneNode(false);
   view.innerHTML = html;
+  expandSettingsCards(view);
   const sameView = before && routes.get(root) === route && (target !== root ||
     Boolean(before.querySelector('#page-content')) === Boolean(view.querySelector('#page-content')));
   if (sameView) {
@@ -199,7 +234,7 @@ export function updateNativeHTML(target, html) {
     if (target.dataset.refreshContent !== 'custom') patchChildren(target, before, view);
   } else {
     delete target.dataset.refreshContent;
-    target.innerHTML = html;
+    target.replaceChildren(...Array.from(view.childNodes, node => node.cloneNode(true)));
     recordChildren(view, target);
   }
   if (before && target !== root) {

@@ -53,6 +53,11 @@ func (z *zteAPI) hotspotSwitch(ctx context.Context) (string, error) {
 }
 
 func (z *zteAPI) setHotspotSwitch(ctx context.Context, status string) error {
+	if status == "1" && z.prepareHotspot != nil {
+		if err := z.prepareHotspot(ctx); err != nil {
+			return fmt.Errorf("无法切换到热点接口：%w", err)
+		}
+	}
 	if _, err := z.write(ctx, "switchWiFiModule", url.Values{"SwitchOption": {status}}); err != nil {
 		return err
 	}
@@ -95,6 +100,92 @@ func (z *zteAPI) changeHotspot(ctx context.Context, restart bool, requested stri
 		}
 	}
 	return object{"code": 200, "wifiswitch": target, "wifi_onoff": target}, nil
+}
+
+func (u *webUI) zteHotspotRoute(ctx context.Context, password string, input object) (object, error) {
+	z := u.stock.zte
+	if z == nil {
+		return nil, fmt.Errorf("当前设备未提供中兴热点接口")
+	}
+	action := stockText(input, "action")
+	if action != "start" && action != "stop" && action != "restart" {
+		return nil, fmt.Errorf("无效的热点操作")
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 38*time.Second)
+	defer cancel()
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	var on bool
+	var err error
+	if u.zteB14Station {
+		on, err = u.zteNativeHotspotState(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !on && action == "start" {
+			uplink := u.wifiUplink.Status(ctx, true)
+			if uplink["connected"] == true {
+				if zteRelayListen == nil {
+					return nil, fmt.Errorf("当前系统未提供 Wi‑Fi 中继")
+				}
+				if err := z.authenticate(ctx, password); err != nil {
+					return nil, err
+				}
+				if _, err := u.changeZTERepeater(ctx, "start", nil); err != nil {
+					return nil, err
+				}
+				return object{"mode": "repeater"}, nil
+			}
+			if uplink["enabled"] != false || zteSystemStationRequested(ctx, u.runner()) {
+				return nil, fmt.Errorf("请先连接上联以开启中继，或关闭上联以开启普通热点")
+			}
+		}
+		if !on && action == "stop" && u.repeater.live.Load() != nil {
+			if _, err := u.changeZTERepeater(ctx, "stop", nil); err != nil {
+				return nil, err
+			}
+			return object{"mode": "off"}, nil
+		}
+	}
+	if err := z.authenticate(ctx, password); err != nil {
+		return nil, err
+	}
+	if !u.zteB14Station {
+		current, err := z.hotspotSwitch(ctx)
+		if err != nil {
+			return nil, err
+		}
+		on = current == "1"
+	}
+	switch action {
+	case "start":
+		if !on {
+			err = z.setHotspotSwitch(ctx, "1")
+		}
+	case "restart":
+		if !on {
+			return nil, fmt.Errorf("请先开启普通热点")
+		}
+		_, err = z.changeHotspot(ctx, true, "1")
+	case "stop":
+		if on {
+			err = z.setHotspotSwitch(ctx, "0")
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	want := action != "stop"
+	if u.zteB14Station && !zteWait(ctx, 7*time.Second, func(ctx context.Context) bool {
+		enabled, err := u.zteNativeHotspotState(ctx)
+		return err == nil && enabled == want
+	}) {
+		return nil, fmt.Errorf("系统未确认普通热点已切换")
+	}
+	if want {
+		return object{"mode": "hotspot"}, nil
+	}
+	return object{"mode": "off"}, nil
 }
 
 func zteChannel(frequency int) int {
@@ -163,10 +254,7 @@ func zteLiveRadio(ctx context.Context, band int) zteRadioStatus {
 	return zteCurrentRadio(string(output), band)
 }
 
-func (u *webUI) hotspotStatus(ctx context.Context, raw object) object {
-	if u.stock.zte == nil {
-		return hotspotOverview(ctx)
-	}
+func zteOverviewHotspot(raw object) object {
 	data := object{}
 	switch stockText(raw, "wifiswitch") {
 	case "1":
@@ -272,6 +360,10 @@ func (z *zteAPI) readWiFiDetails(ctx context.Context) (object, error) {
 	view := object{"ssid": details["wifi_name"], "password": zteWiFiSecret(raw), "encryption": details["encryption"],
 		"maxClients": details["ap_max_clients"], "enabled": details["wifiswitch"], "band": details["wifi_hz"],
 		"channel": stockInt(raw, "CurrentChannel", "Channel"), "width": zteWiFiWidth(raw), "mode": zteWiFiMode(raw)}
+	if stockInt(raw, "CurrentChannel") != 0 {
+		view["actualWidth"] = stockInt(raw, "CurrentBandwidth")
+		view["actualStandard"] = z.radio.standard
+	}
 	view["bandChoices"] = []int{1, 2}
 	if zteChannelPatchActive() {
 		view["channelChoices"] = zteAllowed5GHz(ctx)

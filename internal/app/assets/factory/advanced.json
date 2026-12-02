@@ -1,7 +1,7 @@
 [
   {
     "id": "mobile",
-    "title": "连接与网络制式",
+    "title": "网络接入",
     "group": "移动网络",
     "fields": [
       {
@@ -60,6 +60,8 @@
         "type": "switch",
         "source": "base.simnwoff",
         "default": 0,
+        "optionalRead": true,
+        "unavailableNote": "暂时无法确认活动 SIM 卡的移动数据开关",
         "options": [
           [
             0,
@@ -560,7 +562,7 @@
   },
   {
     "id": "wifi-radio",
-    "title": "频段、信道与带宽",
+    "title": "无线参数",
     "group": "无线网络",
     "fields": [
       {
@@ -667,7 +669,7 @@
   },
   {
     "id": "wifi-security",
-    "title": "广播与隔离",
+    "title": "热点访问",
     "group": "无线网络",
     "fields": [
       {
@@ -730,7 +732,7 @@
   },
   {
     "id": "wifi-power",
-    "title": "信号与休眠",
+    "title": "热点节能",
     "group": "无线网络",
     "fields": [
       {
@@ -786,7 +788,7 @@
   },
   {
     "id": "lan",
-    "title": "局域网与 DHCP",
+    "title": "局域网配置",
     "group": "局域网",
     "fields": [
       {
@@ -1336,7 +1338,7 @@
   },
   {
     "id": "system",
-    "title": "屏幕与设备",
+    "title": "屏幕设置",
     "group": "系统工具",
     "fields": [
       {
@@ -1534,7 +1536,7 @@
   },
   {
     "id": "reboot",
-    "title": "重启与恢复",
+    "title": "设备重启",
     "group": "系统工具",
     "fields": [],
     "ops": [],
@@ -1609,7 +1611,7 @@
   },
   {
     "id": "traffic",
-    "title": "流量统计与限额",
+    "title": "流量限额",
     "group": "移动网络",
     "fields": [
       {
@@ -1708,7 +1710,7 @@
   },
   {
     "id": "maintenance",
-    "title": "备份、还原与升级",
+    "title": "系统维护",
     "group": "系统工具",
     "fields": [],
     "ops": [],

@@ -136,10 +136,22 @@ func Run() {
 	ui.networkLED.initialize(*dir)
 	ui.initializeIndicatorScheme(*dir)
 	ui.wifiUplink = wifi.New(filepath.Join(*dir, "wifi-uplink.json"))
-	if zteB14 {
-		ui.stationMode = true
+	ui.zteB14 = zteB14
+	ui.zteB14Station = zteB14 && zteB14StationAvailable()
+	if ui.zteB14Station {
 		ui.wifiUplink = wifi.NewAndroidStation()
+		ui.repeater.path = filepath.Join(*dir, "wifi-repeater-runtime.json")
+		ui.networkLED.repeater = &ui.repeater
+		cleanup, finish := context.WithTimeout(context.Background(), 8*time.Second)
+		ui.repeater.recover(cleanup, ui.runner())
+		finish()
+		if ui.stock.zte != nil {
+			ui.stock.zte.prepareHotspot = ui.zteBeforeNativeHotspot
+		}
 	}
+	ui.wiredADBPath = filepath.Join(*dir, "wired-adb.json")
+	ui.simDataPath = filepath.Join(*dir, "sim-data.json")
+	ui.lpacPath = filepath.Join(filepath.Dir(executable), "lpac")
 	ui.volte.path = filepath.Join(*dir, "volte.json")
 	ui.networkTuning = nettuning.New(filepath.Join(*dir, "network-tuning.json"), statefile.ReadText, writeKernelSetting)
 	ui.ssh = sshserver.New(*dir, "/system/bin/sh")
@@ -160,7 +172,11 @@ func Run() {
 	ui.ssh.Initialize()
 	smsCtx, cancelSMS := context.WithCancel(context.Background())
 	defer cancelSMS()
+	if ui.zteB14Station && ui.stock.zte != nil && zteB14BridgePatched() {
+		go ui.followZTESystemWiFi(smsCtx)
+	}
 	if zteB14 {
+		go ui.keepZTEWiredADB(smsCtx)
 		// The vendor's late boot services can restore their own TCP defaults.
 		go func() {
 			timer := time.NewTimer(12 * time.Second)
@@ -182,6 +198,7 @@ func Run() {
 		powerWorker.Go(func() { ui.powerSaving.run(smsCtx) })
 		go ui.preloadInternetAPNs(smsCtx)
 		go ui.runQuotaGuard(smsCtx)
+		go ui.keepZTESIMData(smsCtx, filepath.Join(*dir, "quota-alert.json"))
 		calls := deviceCallLog{path: defaultCallDB, sqlite: *tool, run: ui.runner(), zte: true,
 			voice: ui.zteVoiceCall, answer: ui.acceptZTERingingCall, reject: ui.rejectZTERingingCall}
 		go a.callWorker(smsCtx, calls, dbwatch.Watch(smsCtx, calls.path), watchCallSignals)
@@ -226,6 +243,13 @@ func Run() {
 		log.Print(err)
 	}
 	cancelSMS()
+	if ui.zteB14Station {
+		ui.repeater.mu.Lock()
+		cleanup, finish := context.WithTimeout(context.Background(), 8*time.Second)
+		ui.repeater.stop(cleanup, ui.runner())
+		finish()
+		ui.repeater.mu.Unlock()
+	}
 	powerWorker.Wait()
 	cancelIndicator()
 	cancelKey()

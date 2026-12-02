@@ -94,7 +94,7 @@ func TestSSHAuthenticationAndStartup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if out, err := session.Output("printf 'm3a ssh'"); err != nil || string(out) != "m3a ssh" {
+		if out, err := session.Output("printf 'zte ssh'"); err != nil || string(out) != "zte ssh" {
 			t.Fatalf("SSH output = %q, %v", out, err)
 		}
 		_ = client.Close()
@@ -127,7 +127,7 @@ func TestSSHAuthenticationAndStartup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := file.Write([]byte("m3a sftp")); err != nil {
+	if _, err := file.Write([]byte("zte sftp")); err != nil {
 		t.Fatal(err)
 	}
 	_ = file.Close()
@@ -137,7 +137,7 @@ func TestSSHAuthenticationAndStartup(t *testing.T) {
 	}
 	data, err := io.ReadAll(reopenedFile)
 	_ = reopenedFile.Close()
-	if err != nil || string(data) != "m3a sftp" {
+	if err != nil || string(data) != "zte sftp" {
 		t.Fatalf("SFTP read = %q, %v", data, err)
 	}
 	for _, test := range []struct {

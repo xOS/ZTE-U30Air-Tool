@@ -16,13 +16,13 @@ import (
 )
 
 var zteWiFiColors = []string{"white", "blue"}
-var zteCellColors = []string{"white", "blue", "red"}
-var indicatorColors = map[string]string{"white": "白", "blue": "蓝", "red": "红"}
+var zteCellColors = []string{"white", "blue", "red", "pink"}
+var indicatorColors = map[string]string{"white": "白", "blue": "蓝", "red": "红", "pink": "粉"}
 var hostapdProbeID atomic.Uint64
 
 var zteDefaultNetworkLEDPolicy = networkLEDPolicy{
-	WiFi: true, Cellular: true, WiFiColor: "white", LTEColor: "blue", NRColor: "blue",
-	WiFiMode: "alternate", CellMode: "alternate",
+	WiFi: true, Cellular: true, WiFiColor: "white", CellColor: "blue",
+	WiFiMode: "client-steady", CellMode: "alternate",
 }
 
 func openZTEHostapd() (*net.UnixConn, error) {
@@ -103,7 +103,10 @@ func zteNetworkLEDGroups(b14 bool) (wifi, cellular []zteNetworkLED) {
 			return zteNetworkLED{color: color, brightness: filepath.Join("/sys/devices/platform/zte_ldo_leds", name)}
 		}
 		// The B14 HAL maps WIFI_LED_WHITE (101) to LDO1 and WIFI_LED_BLUE (102) to LDO2.
-		wifi[0].color, wifi[1].color, cellular[1].color = "", "", ""
+		// The B14 cellular indicator has a blue GPIO and the white LDO.
+		// Use the dedicated red output by itself for SIM loss, without driving
+		// the white LDO at the same time.
+		wifi[0].color, wifi[1].color, cellular[1].color, cellular[2].color = "", "", "", "sim-red"
 		wifi = append(wifi, ldo("vddcama1_status", "white"), ldo("vddcama2_status", "blue"))
 		cellular = append(cellular, ldo("vddcama0_status", "white"))
 	}
@@ -126,6 +129,31 @@ func zteNetworkLedSupported(lamps []zteNetworkLED) bool {
 		}
 	}
 	return true
+}
+
+func zteWiFiInternet(ctx context.Context, run commandFunc) bool {
+	if _, err := os.Stat("/sys/class/net/wlan0/master"); err == nil {
+		return false
+	}
+	out, err := run(ctx, "/system/bin/dumpsys", "-t", "2", "connectivity", "--short")
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if strings.Contains(line, "NetworkAgentInfo") && strings.Contains(line, "Transports: WIFI") &&
+			strings.Contains(line, "InterfaceName: wlan0 ") && strings.Contains(line, "&VALIDATED") {
+			return true
+		}
+	}
+	return false
+}
+
+func zteWiFiUplinkColor(lamps []zteNetworkLED) string {
+	if slices.ContainsFunc(lamps, func(lamp zteNetworkLED) bool { return lamp.color == "red" }) &&
+		slices.ContainsFunc(lamps, func(lamp zteNetworkLED) bool { return lamp.color == "white" }) {
+		return "pink"
+	}
+	return "blue"
 }
 
 func (c *networkIndicator) driveZTEChannel(lamp zteNetworkLED, level string, enabled bool) error {
@@ -168,37 +196,102 @@ func (c *networkIndicator) driveZTEChannel(lamp zteNetworkLED, level string, ena
 }
 
 func (c *networkIndicator) driveZTEGroup(lamps []zteNetworkLED, color string, enabled bool) error {
-	var selected *zteNetworkLED
+	var selected []zteNetworkLED
 	for i := range lamps {
-		lamp := &lamps[i]
-		if enabled && color != "" && lamp.color == color {
-			selected = lamp
+		lamp := lamps[i]
+		if enabled && color != "" && (lamp.color == color || color == "pink" && (lamp.color == "red" || lamp.color == "white")) {
+			selected = append(selected, lamp)
 			continue
 		}
-		if err := c.driveZTEChannel(*lamp, "0", enabled); err != nil {
+		if err := c.driveZTEChannel(lamp, "0", enabled); err != nil {
 			return err
 		}
 	}
-	if selected == nil {
-		return nil
+	for _, lamp := range selected {
+		level := lamp.onLevel()
+		if level == "" {
+			return fmt.Errorf("无法读取指示灯最大亮度")
+		}
+		if err := c.driveZTEChannel(lamp, level, true); err != nil {
+			return err
+		}
 	}
-	level := selected.onLevel()
-	if level == "" {
-		return fmt.Errorf("无法读取指示灯最大亮度")
-	}
-	return c.driveZTEChannel(*selected, level, true)
+	return nil
 }
 
-func zteNetworkLEDPolicy(policy networkLEDPolicy, input object) (networkLEDPolicy, error) {
+func zteCellularLightState(ctx context.Context, run commandFunc, link cellularLEDLink) (unavailable, missing, probing, noService bool) {
+	text, err := run(ctx, getpropPath, "gsm.sim.state")
+	if err != nil {
+		return false, false, false, false
+	}
+	states := strings.Split(strings.TrimSpace(string(text)), ",")
+	if !slices.ContainsFunc(states, func(state string) bool {
+		return state == "LOADED" || state == "READY"
+	}) {
+		for _, state := range states {
+			switch state {
+			case "ABSENT", "CARD_IO_ERROR", "CARD_RESTRICTED":
+			case "NOT_READY":
+				probing = true
+			default:
+				return false, false, false, false
+			}
+		}
+		if probing {
+			airplane, err := run(ctx, settingsPath, "get", "global", "airplane_mode_on")
+			return false, false, err == nil && strings.TrimSpace(string(airplane)) == "0", false
+		}
+		return false, true, false, false
+	}
+	airplane, err := run(ctx, settingsPath, "get", "global", "airplane_mode_on")
+	if err == nil && strings.TrimSpace(string(airplane)) == "1" {
+		return true, false, false, false
+	}
+	if link.iface == "" {
+		dump, err := run(ctx, "/system/bin/dumpsys", "-t", "1", "telephony.registry")
+		if err == nil {
+			noService, probing = true, false
+			for slot, state := range states {
+				if state == "READY" || state == "LOADED" {
+					noService = noService && parseRegistry(string(dump), strconv.Itoa(slot))["registered"] == false
+				}
+			}
+		}
+		return !noService, false, false, noService
+	}
+	data, err := readQuotaMobileData(ctx, run)
+	return err == nil && !data.enabled, false, false, false
+}
+
+func (c *networkIndicator) cellPinkSupported() bool {
+	return slices.ContainsFunc(c.zteCellular, func(lamp zteNetworkLED) bool { return lamp.color == "red" }) &&
+		slices.ContainsFunc(c.zteCellular, func(lamp zteNetworkLED) bool { return lamp.color == "white" })
+}
+
+func (c *networkIndicator) cellColors() []string {
+	if c.cellPinkSupported() {
+		return zteCellColors
+	}
+	return zteWiFiColors
+}
+
+func zteNetworkLEDPolicy(policy networkLEDPolicy, input object, colors []string) (networkLEDPolicy, error) {
+	if policy.CellColor == "" {
+		if slices.Contains(colors, policy.LTEColor) {
+			policy.CellColor = policy.LTEColor
+		} else if slices.Contains(colors, policy.NRColor) {
+			policy.CellColor = policy.NRColor
+		}
+	}
+	policy.LTEColor, policy.NRColor = "", ""
 	for _, entry := range []struct {
 		key, fallback string
 		dst           *string
 		allowed       []string
 	}{
 		{"wifiColor", zteDefaultNetworkLEDPolicy.WiFiColor, &policy.WiFiColor, zteWiFiColors},
-		{"lteColor", zteDefaultNetworkLEDPolicy.LTEColor, &policy.LTEColor, zteCellColors},
-		{"nrColor", zteDefaultNetworkLEDPolicy.NRColor, &policy.NRColor, zteCellColors},
-		{"wifiMode", zteDefaultNetworkLEDPolicy.WiFiMode, &policy.WiFiMode, []string{"steady", "blink", "alternate"}},
+		{"cellColor", zteDefaultNetworkLEDPolicy.CellColor, &policy.CellColor, colors},
+		{"wifiMode", zteDefaultNetworkLEDPolicy.WiFiMode, &policy.WiFiMode, []string{"client-steady", "steady", "blink", "alternate-blink"}},
 		{"cellMode", zteDefaultNetworkLEDPolicy.CellMode, &policy.CellMode, []string{"traffic", "steady", "alternate"}},
 	} {
 		if !slices.Contains(entry.allowed, *entry.dst) {
@@ -240,10 +333,7 @@ func (c *networkIndicator) applyZTE(sample networkLEDSample, now time.Time) (boo
 		return mode == "1"
 	}
 	radio := sample.uplink.rat
-	color := c.policy.LTEColor
-	if radio == "5g" {
-		color = c.policy.NRColor
-	}
+	color := c.policy.CellColor
 	var wifiHz, cellHz float64
 	if c.policy.WiFiMode == "blink" && sample.clients > 0 {
 		wifiHz = 1
@@ -262,7 +352,14 @@ func (c *networkIndicator) applyZTE(sample networkLEDSample, now time.Time) (boo
 		wifiColor, wifiEnabled = c.previewColor, true
 	case c.powerSaving:
 		wifiColor, wifiEnabled = "", true
-	case wifiOn && c.policy.WiFiMode == "alternate":
+	case wifiEnabled && sample.wifiOnline && !sample.wifiOn:
+		wifiColor = zteWiFiUplinkColor(c.zteWiFi)
+	case wifiOn && c.policy.WiFiMode == "client-steady":
+		wifiColor = "white"
+		if sample.clients > 0 {
+			wifiColor = "blue"
+		}
+	case wifiOn && c.policy.WiFiMode == "alternate-blink":
 		wifiColor = "white"
 		if sample.clients > 0 && lit(true, 1) {
 			wifiColor = "blue"
@@ -275,6 +372,28 @@ func (c *networkIndicator) applyZTE(sample networkLEDSample, now time.Time) (boo
 		color, cellEnabled = c.previewColor, true
 	case c.powerSaving:
 		color, cellEnabled = "", true
+	case cellEnabled && (sample.simMissing || sample.noService):
+		color = "red"
+		if slices.ContainsFunc(c.zteCellular, func(lamp zteNetworkLED) bool { return lamp.color == "sim-red" }) {
+			color = "sim-red"
+		}
+	case cellEnabled && sample.cellUnavailable:
+		if c.cellPinkSupported() {
+			color = "pink"
+		} else {
+			// Double white pulse on the blue/white-only B14 indicator.
+			phase := time.Duration(now.UnixNano() % int64(2*time.Second))
+			switch {
+			case phase < 200*time.Millisecond:
+				color, interval = "white", min(interval, 200*time.Millisecond-phase)
+			case phase < 400*time.Millisecond:
+				color, interval = "", min(interval, 400*time.Millisecond-phase)
+			case phase < 600*time.Millisecond:
+				color, interval = "white", min(interval, 600*time.Millisecond-phase)
+			default:
+				color, interval = "", min(interval, 2*time.Second-phase)
+			}
+		}
 	case cellEnabled && c.policy.CellMode == "alternate":
 		color = "white"
 		if lit(cellOn, cellHz) {
