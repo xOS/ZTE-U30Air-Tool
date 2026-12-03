@@ -2400,6 +2400,10 @@ aside > #zte-wifi-qr {
   row-gap: 4px;
 }
 .zte-cellular-summary .zte-metric strong { font-size: 24px; }
+.zte-cellular-heading { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zte-cellular-heading [data-cell-carrier] { color: var(--muted); font-weight: 600; }
+.zte-live-card .zte-cellular-metrics { gap: 4px; }
+.zte-live-card .zte-cellular-metrics small { padding: 3px 6px; }
 .zte-live-card progress[data-bar="signal"] { height: 8px; }
 .zte-live-card [data-bar="signal"][data-usage-level="strong"] { --meter: var(--green); --meter-track: var(--green-track); }
 .zte-live-card [data-bar="signal"][data-usage-level="fair"] { --meter: #ef921b; --meter-track: #fff0d5; }

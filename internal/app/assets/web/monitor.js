@@ -1150,6 +1150,16 @@ function liveRing(id) {
     '<strong>—</strong></span>';
 }
 
+function reportedNeighbors(radio) {
+  const native = (radio.nativeNeighbors || []).filter(Boolean).map(cell => ({
+    rat: {'12':'LTE', '16':'NR'}[cell.rat] || cell.rat,
+    band: cell.band, pci: cell.pci, channel: cell.earfcn ?? cell.arfcn, rsrp: cell.rsrp,
+  })).filter(cell => cell.pci != null || cell.channel != null);
+  if (native.length) return native;
+  if (radio.modemNeighbors?.length) return radio.modemNeighbors;
+  return (radio.cells || []).filter(cell => cell.registered === false && (cell.pci != null || cell.channel != null));
+}
+
 function trafficMetrics(detailed = false) {
   const quota = (name, label) => '<span class="zte-quota"><small>' + label + '</small>' +
     (detailed ? '' : liveRing(name)) + '<strong data-reading="' + name + 'Used">—</strong>' +
@@ -1196,11 +1206,14 @@ function mountLive(root) {
       '<strong class="zte-wifi-name" data-reading="repeaterSSID"></strong></span>' +
       '<span class="zte-chip-row" data-repeater-metrics></span></span>' +
       '<small data-reading="wifiState">正在读取 Wi‑Fi 状态</small>') +
-    liveCard('network-status', 'signal', '蜂窝网络',
+    liveCard('network-status', 'signal', '<span class="zte-cellular-heading">蜂窝网络' +
+      '<span data-cell-carrier hidden>｜<span data-reading="operator"></span></span></span>',
       '<span class="zte-cellular-summary"><span class="zte-cellular-state"><i aria-hidden="true"></i><strong data-reading="cellular">状态暂不可读</strong></span>' +
       '<span class="zte-metric"><strong data-reading="rsrp">—</strong><small>dBm · RSRP</small></span></span>' +
       '<progress data-bar="signal" max="100" aria-label="蜂窝信号强度" hidden></progress>' +
-      '<span class="zte-chip-row"><small data-reading="operator" hidden></small><small data-reading="cellQoS">QCI / 5QI —</small>' +
+      '<span class="zte-chip-row zte-cellular-metrics"><small data-reading="servingPCI" hidden></small>' +
+      '<small data-reading="servingARFCN" hidden></small><small data-reading="servingBand" hidden></small>' +
+      '<small data-reading="servingBandwidth" hidden></small><small data-reading="cellQoS">QCI / 5QI —</small>' +
       '<small title="协商速率为上网会话的最大聚合比特率（AMBR）">协商速率 <span data-reading="cellAMBR">—</span></small>' +
       '<small data-reading="rsrq" hidden></small><small data-reading="sinr" hidden></small></span>', 'mobile');
   const powerTrafficAndCPU =
@@ -1824,11 +1837,13 @@ function renderLive() {
   if (rsrp === null) signalBar.removeAttribute('aria-valuetext');
   else signalBar.setAttribute('aria-valuetext', rsrp + ' dBm RSRP');
   const operatorLine = panel.querySelector('[data-reading="operator"]');
-  operatorLine.hidden = !operator;
+  operatorLine.parentElement.hidden = !operator;
+  operatorLine.title = operator || '';
   renderWfcOperator(operatorLine, operator, telemetry.wifiCalling);
   const cellularLabel = {connected:'已连接', disconnected:'数据未连接', airplane:'飞行模式', wifi:'Wi‑Fi 上行',
     'no-service':'无蜂窝服务', 'no-sim':'SIM 未识别', switching:'正在切换 Profile'}[cellular.state];
-  set('cellular', [cellularLabel, cellular.network].filter(Boolean).join(' · ') || '状态暂不可读');
+  const network = cellular.state === 'connected' && radio.mode ? radio.mode : cellular.network;
+  set('cellular', [cellularLabel, network === '5G' ? '5G NR' : network].filter(Boolean).join(' · ') || '状态暂不可读');
   panel.querySelector('[data-live-card="signal"]').dataset.cellularState = cellular.state || 'unknown';
   const qos = radio.internetQoS;
   set('cellQoS', qos?.kind && Number.isFinite(qos.value) ? qos.kind + ' ' + qos.value : 'QCI / 5QI —');
@@ -1838,11 +1853,17 @@ function renderLive() {
   optional('rsrq', Number.isFinite(signal.rsrq) ? 'RSRQ ' + signal.rsrq + ' dB' : '');
   optional('sinr', Number.isFinite(signal.sinr) ? 'SINR ' + signal.sinr + ' dB' : '');
   const cell = radio.serving || {};
-  const neighbors = Array.isArray(radio.cells) ? radio.cells.filter(item => item.registered === false) : null;
+  const neighbors = reportedNeighbors(radio);
+  const neighborCount = neighbors.length || Array.isArray(radio.modemNeighbors) ? neighbors.length + ' 个' : '';
+  const cellSummary = [['servingPCI', 'PCI', cell.pci], ['servingARFCN', 'ARFCN', cell.channel],
+    ['servingBand', '频段', radio.band], ['servingBandwidth', '带宽', radio.bandwidth]];
+  for (const [name, label, value] of cellSummary) {
+    optional(name, value != null && value !== '' ? label + ' ' + value : '');
+  }
   const radioFields = [['cellBand', radio.band], ['cellBandwidth', radio.bandwidth], ['cellID', cell.id],
     ['cellPCI', cell.pci], ['cellARFCN', cell.channel], ['cellArea', cell.area], ['cellAPN', radio.c_apn],
     ['cellPLMN', cell.mcc && cell.mnc ? cell.mcc + cell.mnc : ''],
-    ['cellRAT', cell.rat === 'NR' ? '5G NR' : cell.rat], ['cellNeighbors', neighbors ? neighbors.length + ' 个' : '']];
+    ['cellRAT', cell.rat === 'NR' ? '5G NR' : cell.rat], ['cellNeighbors', neighborCount || (cell.rat ? '设备未报告' : '')]];
   let hasRadio = false;
   for (const [name, value] of radioFields) {
     const known = value != null && value !== '';
@@ -1853,7 +1874,7 @@ function renderLive() {
   }
   panel.querySelector('[data-live-card="radio"] .zte-overview-readings').hidden = !hasRadio;
   optional('cellUnavailable', hasRadio ? '' : cellular.state === 'airplane' ? '飞行模式已开启' : '当前未读到基站数据');
-  const pcis = [...new Set((neighbors || []).filter(item => item.rat === cell.rat && item.pci != null).map(item => item.pci))];
+  const pcis = [...new Set(neighbors.filter(item => item.rat === cell.rat && item.pci != null).map(item => item.pci))];
   optional('neighborPCIs', pcis.length ? '同制式邻区 PCI ' + pcis.slice(0, 4).join(' · ') + (pcis.length > 4 ? ' 等' : '') : '');
   const addresses = interfaces.slice(0, 4).map(({name, addresses, rx, tx}) => {
     const address = addresses.find(ip => !ip.includes(':')) || addresses[0];
@@ -1982,7 +2003,7 @@ function render() {
   const cell = radio.serving || {};
   const carrier = radio.nws || telemetry.wifiCalling?.operator;
   const rat = radio.mode || (cell.rat === 'NR' ? '5G NR' : cell.rat);
-  const neighbors = (radio.cells || []).filter(item => !item.registered);
+  const neighbors = reportedNeighbors(radio);
   const signalRows = [['LTE', [radio.rsrp, radio.rsrq, radio.sinr]],
     ['NR', [radio.ss_rsrp, radio.ss_rsrq, radio.ss_sinr]]].filter(([,values]) => values.some(value => value != null));
   rows('radio', [
@@ -1997,10 +2018,9 @@ function render() {
     ...(radio.cqi == null ? [] : [['CQI', radio.cqi]]), ['QCI / 5QI', radio.qosContexts?.length
       ? radio.qosContexts.map(q => 'CID ' + q.context + ' · ' + q.kind + ' ' + q.value).join('；')
       : (radio.qci || radio['5qi'] ? [radio.qci, radio['5qi']].map(v => v ?? '—').join(' / ') : '固件未报告')],
-    ['检测到的邻区', radio.nativeNeighbors?.length
-      ? radio.nativeNeighbors.map(cell => [cell.band,cell.pci == null ? '' : 'PCI ' + cell.pci,
-        cell.earfcn == null ? '' : 'ARFCN ' + cell.earfcn,cell.rsrp == null ? '' : cell.rsrp + ' dBm'].filter(Boolean).join(' ')).join(' · ')
-      : Array.isArray(radio.cells) ? (neighbors.map(item => [item.rat, item.pci && 'PCI ' + item.pci, item.channel && 'ARFCN ' + item.channel].filter(Boolean).join(' ')).join(' · ') || '无') : ''],
+    ['检测到的邻区', neighbors.map(item => [item.rat, item.band, item.pci == null ? '' : 'PCI ' + item.pci,
+      item.channel == null ? '' : 'ARFCN ' + item.channel, item.rsrp == null ? '' : item.rsrp + ' dBm']
+      .filter(Boolean).join(' ')).join(' · ') || (Array.isArray(radio.modemNeighbors) ? '未检测到' : '')],
     ['活动 APN', radio.c_apn], ['蜂窝 IPv4', radio.wan_ipv4], ['蜂窝 IPv6', radio.wan_ipv6],
     ['下载 / 上传速率', radio.dds != null && radio.uds != null ? radio.dds + ' / ' + radio.uds + ' kbps' : ''],
   ]);

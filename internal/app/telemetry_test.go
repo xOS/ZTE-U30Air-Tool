@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -32,6 +33,71 @@ func TestRegistryCompletesServingCellFromMatchingRegisteredCellInfo(t *testing.T
 	got := parseRegistry(data, "0")
 	if nested(got, "serving.id") != "17403232514" || nested(got, "serving.pci") != "20" || nested(got, "serving.channel") != "633984" {
 		t.Fatalf("current registration was not completed from the matching cell: %v", got)
+	}
+}
+
+func TestRegistryRecoversPrimary5GChannelWithoutUsingLTECell(t *testing.T) {
+	const dump = `last known state:
+ Phone Id=0
+ mServiceState={mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=HOME cellIdentity=CellIdentityNr:{ mPci = 2147483647 mNrArfcn = 2147483647 mBands = [-1] mNci = 1234 }}]}
+ mCellInfo=[CellInfoLte:{ mRegistered=YES mCellIdentity=CellIdentityLte:{ mPci=441 mEarfcn=2452 mBands=[5] }}, CellInfoNr:{ mRegistered=NO mCellIdentity=CellIdentityNr:{ mPci=18 mNrArfcn=633984 mBands=[78] }}]
+ mPhysicalChannelConfigs=[{mConnectionStatus=SecondaryServing,mNetworkType=NR,mPhysicalCellId=25,mBand=79,mDownlinkChannelNumber=724000},{mConnectionStatus=PrimaryServing,mNetworkType=LTE,mPhysicalCellId=441,mBand=5,mDownlinkChannelNumber=2452},{mConnectionStatus=PrimaryServing,mCellBandwidthDownlinkKhz=100000,mNetworkType=NR,mContextIds=[1, 11],mPhysicalCellId=20,mBand=78,mDownlinkChannelNumber=633984}]
+ Phone Id=1
+ mServiceState={mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=HOME cellIdentity=CellIdentityLte:{ mCi=2048 }}]}
+ mPhysicalChannelConfigs=[{mConnectionStatus=PrimaryServing,mCellBandwidthDownlinkKhz=5000,mNetworkType=LTE,mPhysicalCellId=0,mBand=1,mDownlinkChannelNumber=0}]
+ local logs:`
+	oldLTE := zteBase(object{"network_type": "LTE", "lte_pci": "441", "lte_band": "5", "lte_earfcn": "2452"})
+	registry := parseRegistry(dump, "0")
+	view := radioView(registry, oldLTE, true)
+	if nested(view, "serving.pci") != "20" || nested(view, "serving.channel") != "633984" || view["band"] != "n78" || view["bandwidth"] != "100 MHz" {
+		t.Fatalf("5G primary channel was lost or used an incorrect cell: %v", view)
+	}
+	cells := view["cells"].([]object)
+	if len(cells) != 2 || cells[0]["registered"] != true || cells[1]["registered"] != false || cells[1]["pci"] != "18" {
+		t.Fatalf("registered and neighboring cells were not kept distinct: %v", cells)
+	}
+	other := parseRegistry(dump, "1")
+	if nested(other, "serving.pci") != "0" || nested(other, "serving.channel") != "0" || nested(other, "serving.band") != "B1" {
+		t.Fatalf("active slot or valid zero readings were lost: %v", other)
+	}
+}
+
+func TestRegistryDistinguishes5GSAAndNSA(t *testing.T) {
+	const sa = "Phone Id=0\n" +
+		"mServiceState={NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=HOME cellIdentity=CellIdentityNr:{ mNci=1234 } }}\n" +
+		"mTelephonyDisplayInfo=TelephonyDisplayInfo {network=NR, override=NR_ADVANCED}\n"
+	const lte = "Phone Id=1\n" +
+		"mServiceState={NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=HOME nrState=%s cellIdentity=CellIdentityLte:{ mCi=4321 } }}\n" +
+		"mTelephonyDisplayInfo=TelephonyDisplayInfo {network=LTE, override=NR_NSA}\n"
+	for _, tt := range []struct{ slot, nr, want string }{
+		{"0", "CONNECTED", "5G SA"},
+		{"1", "CONNECTED", "5G NSA"},
+		{"1", "NOT_RESTRICTED", ""},
+	} {
+		if got := stockText(parseRegistry(sa+fmt.Sprintf(lte, tt.nr), tt.slot), "mode"); got != tt.want {
+			t.Errorf("slot %s, NR state %s: mode = %q, want %q", tt.slot, tt.nr, got, tt.want)
+		}
+	}
+	if got := radioView(parseRegistry(sa, "0"), object{"mode_info": "NR NSA"}, true)["mode"]; got != "5G SA" {
+		t.Fatalf("factory snapshot overrode active SIM registration: %v", got)
+	}
+}
+
+func TestZTENRNeighborsUseOnlyNeighborRecordsForCurrentServingCell(t *testing.T) {
+	const reply = "+SPQ5GNCELLEX: 633984,19,-8687,-581,1706,0,0,0,2,633984,20,-9338,-1075,1859,0,0,0,633984,18,-10162,-2250,-1156,0,0,0,\r\nOK\r\n"
+	serving := object{"pci": "19", "channel": "633984", "band": "n78"}
+	got := parseZTENRNeighbors(reply, serving)
+	if len(got) != 2 || got[0]["pci"] != "20" || got[1]["pci"] != "18" || got[0]["band"] != "n78" || got[0]["rsrp"] != -93.38 {
+		t.Fatalf("invalid neighbor decoding: %v", got)
+	}
+	if got := parseZTENRNeighbors(reply, object{"pci": "20", "channel": "633984"}); got != nil {
+		t.Fatalf("accepted a sample taken before or after a cell handover: %v", got)
+	}
+	if got := parseZTENRNeighbors("+SPQ5GNCELLEX: 633984,19,-8687,-581,1706,0,0,0,1,633984,20\nOK", serving); got != nil {
+		t.Fatalf("accepted an incomplete neighbor sample: %v", got)
+	}
+	if got := parseZTENRNeighbors("+SPQ5GNCELLEX: 633984,19,-8687,-581,1706,0,0,0,0,\nOK", serving); got == nil || len(got) != 0 {
+		t.Fatalf("a confirmed empty list cannot clear cached neighbors: %v", got)
 	}
 }
 

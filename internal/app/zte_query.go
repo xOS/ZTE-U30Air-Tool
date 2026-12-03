@@ -193,6 +193,9 @@ func zteBase(raw object) object {
 	if neighbors, ok := raw["neighbor_cell_info"].([]any); ok {
 		view["neighbors"] = neighbors
 	}
+	if serving := zteFactoryServingCell(raw); serving != nil {
+		view["serving"] = serving
+	}
 	return view
 }
 

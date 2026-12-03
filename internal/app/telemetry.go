@@ -307,21 +307,15 @@ func radioView(registry, raw object, zte bool) object {
 		radio = object{}
 	}
 	if zte {
-		serving := maps.Clone(asObject(radio["serving"]))
-		if serving == nil {
-			serving = object{}
-		}
-		for target, source := range map[string]string{"channel": "earfcn", "pci": "pci", "area": "tac", "id": "cellid"} {
-			if value := stockText(raw, source); value != "" {
-				serving[target] = value
+		serving := zteServingCell(registry, raw)
+		if radio["mode"] == nil {
+			mode, _, _ := strings.Cut(stockText(raw, "mode_info"), "|")
+			switch strings.ToUpper(strings.TrimSpace(mode)) {
+			case "NR SA":
+				radio["mode"] = "5G SA"
+			case "NR NSA":
+				radio["mode"] = "5G NSA"
 			}
-		}
-		if mode := stockText(raw, "mode_info"); strings.HasPrefix(mode, "NR ") {
-			serving["rat"] = "NR"
-			radio["mode"] = strings.Replace(mode, "NR", "5G", 1)
-		}
-		if plmn := stockText(raw, "plmn"); operatorNumeric.MatchString(plmn) {
-			serving["mcc"], serving["mnc"] = plmn[:3], plmn[3:]
 		}
 		radio["serving"] = serving
 		if neighbors := asList(raw["neighbors"]); len(neighbors) != 0 {
@@ -331,6 +325,12 @@ func radioView(registry, raw object, zte bool) object {
 	for _, key := range []string{"nws", "band", "rsrp", "rsrq", "sinr", "ss_rsrp", "ss_rsrq", "ss_sinr", "rssi", "cqi", "qci", "5qi", "wan_ipv4", "wan_ipv6", "conn_sum", "used_flow_today", "used_flow_cur", "uds", "dds", "c_apn"} {
 		if value := raw[key]; value != nil && value != "" && jsonvalue.Text(value) != "2147483647" {
 			radio[key] = value
+		}
+	}
+	if zte {
+		delete(radio, "band")
+		if band := stockText(asObject(radio["serving"]), "band"); band != "" {
+			radio["band"] = band
 		}
 	}
 	if bandwidth := reportedCellBandwidth(raw, radio); bandwidth != "" {
@@ -644,12 +644,16 @@ var (
 	registeredCell   = regexp.MustCompile(`domain=PS transportType=WWAN registrationState=(?:HOME|ROAMING)[^{}]*?cellIdentity=CellIdentity(Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{([^}]*)`)
 	allCells         = regexp.MustCompile(`CellInfo(?:Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{[^{}]*?mRegistered=(YES|NO)[^{}]*?CellIdentity(Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{([^}]*)`)
 	cellValue        = regexp.MustCompile(`(m\w+)\s*=\s*([0-9]+)(?:\s|$)`)
+	physicalChannels = regexp.MustCompile(`\{([^{}]+)\}`)
 	lteCQI           = regexp.MustCompile(`CellSignalStrengthLte:[^}]*?\bcqi=(\d+)\b`)
 	stockBandwidth   = regexp.MustCompile(`(?i)^([0-9]+(?:\.[0-9]+)?)\s*(?:MHz|kHz)?$`)
 	internetBearer   = regexp.MustCompile(`(?i)\b(?:LteQos|NrQos)\b[^\r\n]{0,360}?\b(qci|5qi)\s*=\s*([0-9]+)`)
 )
 
 func reportedCellBandwidth(raw, registry object) string {
+	if khz, ok := asObject(registry["serving"])["bandwidthKHz"].(int); ok {
+		return strconv.FormatFloat(float64(khz)/1000, 'f', -1, 64) + " MHz"
+	}
 	value := strings.TrimSpace(stockText(raw, "bandwidth"))
 	if value != "" {
 		valid := true
@@ -667,12 +671,6 @@ func reportedCellBandwidth(raw, registry object) string {
 		}
 		if valid && value[0] >= '0' && value[0] <= '9' && !strings.ContainsAny(value[len(value)-1:], "+/,") {
 			return value
-		}
-	}
-	cell := asObject(registry["serving"])
-	if cell["rat"] == "LTE" {
-		if khz, ok := cell["bandwidthKHz"].(int); ok {
-			return strconv.FormatFloat(float64(khz)/1000, 'f', -1, 64) + " MHz"
 		}
 	}
 	return ""
@@ -695,9 +693,12 @@ func parseRegistry(dump, preferred string) object {
 	var phone string
 	registered := map[string]object{}
 	neighbors := map[string][]object{}
+	channels := map[string]string{}
 	signal := map[string]string{}
 	operators := map[string]string{}
 	service := map[string]bool{}
+	nrConnected := map[string]bool{}
+	displayNR := map[string]bool{}
 	for line := range strings.SplitSeq(dump, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
@@ -705,6 +706,7 @@ func parseRegistry(dump, preferred string) object {
 			phone = strings.TrimPrefix(line, "Phone Id=")
 		case strings.HasPrefix(line, "mServiceState="):
 			service[phone] = wwanRegistration.MatchString(line)
+			nrConnected[phone] = strings.Contains(line, "nrState=CONNECTED")
 			if match := registryOperator.FindStringSubmatch(line); len(match) > 1 {
 				if name := strings.TrimSpace(match[1]); name != "null" {
 					operators[phone] = name
@@ -715,6 +717,10 @@ func parseRegistry(dump, preferred string) object {
 			}
 		case strings.HasPrefix(line, "mSignalStrength="):
 			signal[phone] = line
+		case strings.HasPrefix(line, "mTelephonyDisplayInfo="):
+			displayNR[phone] = strings.Contains(line, "network=NR,")
+		case strings.HasPrefix(line, "mPhysicalChannelConfigs="):
+			channels[phone] = line
 		case strings.HasPrefix(line, "mCellInfo="):
 			for _, m := range allCells.FindAllStringSubmatch(line, 20) {
 				c := cellIdentity(m[2], m[3])
@@ -732,13 +738,14 @@ func parseRegistry(dump, preferred string) object {
 		}
 	}
 	serving := registered[preferred]
+	mergePrimaryPhysicalChannel(serving, channels[preferred])
 	cells := neighbors[preferred]
 	for _, cell := range cells {
 		// Some firmware omits PCI and ARFCN from the registration but reports them in CellInfo.
 		if serving["id"] == nil || cell["registered"] != true || cell["id"] != serving["id"] || cell["rat"] != serving["rat"] {
 			continue
 		}
-		for _, field := range []string{"pci", "channel", "area", "bandwidthKHz"} {
+		for _, field := range []string{"pci", "channel", "area", "band", "bandwidthKHz"} {
 			if serving[field] == nil && cell[field] != nil {
 				serving[field] = cell[field]
 			}
@@ -748,6 +755,12 @@ func parseRegistry(dump, preferred string) object {
 	result := object{"serving": serving, "cells": cells, "nws": operators[preferred]}
 	if inService, known := service[preferred]; known {
 		result["registered"] = inService
+	}
+	switch {
+	case serving["rat"] == "NR" && displayNR[preferred]:
+		result["mode"] = "5G SA"
+	case serving["rat"] == "LTE" && nrConnected[preferred]:
+		result["mode"] = "5G NSA"
 	}
 	addRegistrySignal(result, signal[preferred], jsonvalue.Text(serving["rat"]))
 	if serving["rat"] == "LTE" {
@@ -765,6 +778,33 @@ func parseRegistry(dump, preferred string) object {
 		}
 	}
 	return result
+}
+
+func mergePrimaryPhysicalChannel(serving object, line string) {
+	rat := stockText(serving, "rat")
+	if (rat != "NR" && rat != "LTE") || line == "" {
+		return
+	}
+	for _, match := range physicalChannels.FindAllStringSubmatch(line, 16) {
+		config := make(map[string]string)
+		for field := range strings.SplitSeq(match[1], ",") {
+			if key, value, ok := strings.Cut(strings.TrimSpace(field), "="); ok {
+				config[key] = value
+			}
+		}
+		if config["mConnectionStatus"] != "PrimaryServing" || config["mNetworkType"] != rat {
+			continue
+		}
+		pci, channel := config["mPhysicalCellId"], config["mDownlinkChannelNumber"]
+		if (serving["pci"] != nil && serving["pci"] != pci) || (serving["channel"] != nil && serving["channel"] != channel) {
+			continue
+		}
+		mergeCellRadioFields(serving, pci, channel, config["mBand"])
+		if khz, err := strconv.Atoi(config["mCellBandwidthDownlinkKhz"]); err == nil && khz >= 1000 && khz <= 400000 {
+			serving["bandwidthKHz"] = khz
+		}
+		return
+	}
 }
 
 var registrySignal = regexp.MustCompile(`\b(ssRsrp|ssRsrq|ssSinr|rsrp|rsrq|rssnr|rssi)\s*=\s*(-?[0-9]+)`)
@@ -822,6 +862,9 @@ func cellIdentity(rat, identity string) object {
 				cell["bandwidthKHz"] = khz
 			}
 		}
+	}
+	if band := zteCellBand.FindStringSubmatch(identity); len(band) != 0 {
+		mergeCellRadioFields(cell, "", "", band[1])
 	}
 	return cell
 }

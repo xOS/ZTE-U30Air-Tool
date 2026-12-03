@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
 	"os/exec"
 	"regexp"
@@ -16,6 +17,52 @@ var zteCellField = regexp.MustCompile(`(\w+)\s*=\s*(-?\d+)\b`)
 var zteCellBand = regexp.MustCompile(`\bmBands\s*=\s*\[(\d+)`)
 
 const ztePreferenceFields = "network_net_select,net_select"
+
+func parseZTENRNeighbors(reply string, serving object) []object {
+	if !strings.HasSuffix(strings.TrimSpace(reply), "\nOK") {
+		return nil
+	}
+	const fieldsPerCell = 8
+	for line := range strings.SplitSeq(reply, "\n") {
+		data, ok := strings.CutPrefix(strings.TrimSpace(line), "+SPQ5GNCELLEX:")
+		if !ok {
+			continue
+		}
+		// The serving measurement is followed by a neighbor count and one record per neighbor.
+		fields := strings.Split(strings.TrimRight(strings.TrimSpace(data), ","), ",")
+		if len(fields) <= fieldsPerCell {
+			return nil
+		}
+		number, err := strconv.Atoi(strings.TrimSpace(fields[fieldsPerCell]))
+		if err != nil || number < 0 || number > len(fields)/fieldsPerCell || len(fields) != fieldsPerCell+1+number*fieldsPerCell {
+			return nil
+		}
+		primary := object{"rat": "NR"}
+		mergeCellRadioFields(primary, fields[1], fields[0], "")
+		for _, field := range []string{"channel", "pci"} {
+			if primary[field] == nil || (serving[field] != nil && serving[field] != primary[field]) {
+				return nil
+			}
+		}
+		neighbors := make([]object, 0, min(number, 20))
+		for i := fieldsPerCell + 1; i < len(fields) && len(neighbors) < 20; i += fieldsPerCell {
+			cell := object{"rat": "NR"}
+			mergeCellRadioFields(cell, fields[i+1], fields[i], "")
+			if cell["channel"] == nil || cell["pci"] == nil || (primary["channel"] == cell["channel"] && primary["pci"] == cell["pci"]) {
+				continue
+			}
+			if cell["channel"] == primary["channel"] && serving["band"] != nil {
+				cell["band"] = serving["band"]
+			}
+			if rsrp, err := strconv.Atoi(strings.TrimSpace(fields[i+2])); err == nil && rsrp >= -20000 && rsrp < 0 {
+				cell["rsrp"] = float64(rsrp) / 100
+			}
+			neighbors = append(neighbors, cell)
+		}
+		return neighbors
+	}
+	return nil
+}
 
 func (z *zteAPI) cellLockStatus(ctx context.Context) (object, error) {
 	raw, err := z.read(ctx, "locked_cell_info,neighbor_cell_info")
@@ -190,6 +237,79 @@ func mergeZTENetworkInformation(raw, info object) {
 	for _, key := range []string{"plmn", "nr_rssi", "lte_rssi", "neighbor_cell_info"} {
 		if value, exists := info[key]; exists {
 			raw[key] = value
+		}
+	}
+}
+
+func zteFactoryServingCell(raw object) object {
+	mode := strings.ToUpper(stockText(raw, "network_type"))
+	var rat, pci, channel, band, id, area string
+	switch {
+	case strings.Contains(mode, "NSA") || strings.Contains(mode, "ENDC") || stockText(raw, "mode_info") == "NR NSA",
+		strings.Contains(mode, "LTE") || strings.Contains(mode, "4G"):
+		rat, pci, channel = "LTE", stockText(raw, "lte_pci"), stockText(raw, "lte_earfcn")
+		band, id, area = stockText(raw, "lte_ca_pcell_band", "lte_band"), stockText(raw, "lte_cell_id"), stockText(raw, "lte_tac")
+	case strings.Contains(mode, "NR") || strings.Contains(mode, "5G"):
+		rat, pci, channel = "NR", stockText(raw, "nr5g_pci"), stockText(raw, "nr5g_earfcn")
+		band, id, area = stockText(raw, "nr5g_action_band"), stockText(raw, "nr5g_cell_id"), stockText(raw, "tac")
+	default:
+		return nil
+	}
+	cell := object{"rat": rat}
+	mergeCellRadioFields(cell, pci, channel, band)
+	for key, value := range map[string]string{"id": id, "area": area} {
+		if value != "" && value != "-1" && value != "--" && value != "2147483647" && value != "9223372036854775807" {
+			cell[key] = value
+		}
+	}
+	if plmn := stockText(raw, "plmn"); operatorNumeric.MatchString(plmn) {
+		cell["mcc"], cell["mnc"] = plmn[:3], plmn[3:]
+	}
+	return cell
+}
+
+func zteServingCell(registry, raw object) object {
+	serving := asObject(registry["serving"])
+	factory := asObject(raw["serving"])
+	if len(serving) == 0 {
+		return factory
+	}
+	if len(factory) == 0 {
+		return serving
+	}
+	for _, field := range []string{"rat", "id", "channel", "pci"} {
+		if factory[field] != nil && serving[field] != nil && factory[field] != serving[field] {
+			return serving
+		}
+	}
+	merged := maps.Clone(serving)
+	for field, value := range factory {
+		if merged[field] == nil {
+			merged[field] = value
+		}
+	}
+	return merged
+}
+
+func mergeCellRadioFields(cell object, pci, channel, band string) {
+	maxPCI, maxChannel, prefix := 503, 262143, "B"
+	switch cell["rat"] {
+	case "NR":
+		maxPCI, maxChannel, prefix = 1007, 3279165, "n"
+	case "LTE":
+	default:
+		return
+	}
+	for _, field := range []struct {
+		key, value, prefix string
+		min, max           int
+	}{
+		{"pci", pci, "", 0, maxPCI},
+		{"channel", channel, "", 0, maxChannel},
+		{"band", strings.TrimLeft(strings.TrimSpace(band), "nNBb"), prefix, 1, 1024},
+	} {
+		if value, err := strconv.Atoi(strings.TrimSpace(field.value)); cell[field.key] == nil && err == nil && value >= field.min && value <= field.max {
+			cell[field.key] = field.prefix + strconv.Itoa(value)
 		}
 	}
 }

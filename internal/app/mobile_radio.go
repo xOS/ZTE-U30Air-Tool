@@ -21,6 +21,11 @@ type mobileRadioCache struct {
 	qosAt       time.Time
 	qosNext     time.Time
 	qosBusy     bool
+	nrNeighbors []object
+	nrKey       string
+	nrAt        time.Time
+	nrNext      time.Time
+	nrBusy      bool
 }
 
 func (u *webUI) mobileRadio(ctx context.Context, password string) object {
@@ -45,6 +50,8 @@ func (u *webUI) mobileRadio(ctx context.Context, password string) object {
 		radio["nws"] = stockText(wfc, "operator")
 		if wfc["registered"] != true {
 			radio = object{"nws": stockText(wfc, "operator")}
+		} else if neighbors := u.cachedNRNeighbors(ctx, slot, wfc, radio); neighbors != nil {
+			radio["modemNeighbors"] = neighbors
 		}
 	}
 	rat := stockText(asObject(radio["serving"]), "rat")
@@ -70,6 +77,63 @@ func (u *webUI) mobileRadio(ctx context.Context, password string) object {
 		result["interfaces"] = interfaceStatus(true)
 	}
 	return result
+}
+
+func (u *webUI) cachedNRNeighbors(ctx context.Context, slot string, wfc, radio object) []object {
+	serving := asObject(radio["serving"])
+	if wfc["registered"] != true || serving["rat"] != "NR" || len(asList(radio["nativeNeighbors"])) != 0 ||
+		strconv.Itoa(int(u.stock.zte.slot.Load())) != slot {
+		return nil
+	}
+	if cells, ok := radio["cells"].([]object); ok {
+		for _, cell := range cells {
+			if cell["registered"] == false && (cell["pci"] != nil || cell["channel"] != nil) {
+				return nil
+			}
+		}
+	}
+	key := strings.Join([]string{slot, stockText(wfc, "subscription"), stockText(serving, "id"),
+		stockText(serving, "pci"), stockText(serving, "channel")}, "/")
+	cache := &u.mobileRadioData
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.nrKey != key {
+		cache.nrKey, cache.nrNeighbors, cache.nrAt, cache.nrNext = key, nil, time.Time{}, time.Time{}
+	}
+	now := time.Now()
+	if !cache.nrBusy && !now.Before(cache.nrNext) {
+		cache.nrBusy = true
+		go u.refreshNRNeighbors(context.WithoutCancel(ctx), key, slot, serving)
+	}
+	if now.Sub(cache.nrAt) > 35*time.Second {
+		return nil
+	}
+	return cache.nrNeighbors
+}
+
+func (u *webUI) refreshNRNeighbors(ctx context.Context, key, slot string, serving object) {
+	ctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	var neighbors []object
+	if current, err := strconv.Atoi(slot); err == nil && int(u.stock.zte.slot.Load()) == current && !u.esimChanging.Load() && u.atMutex.TryLock() {
+		reply, err := zteAT(ctx, u.runner(), current, "AT+SPQ5GNCELLEX")
+		u.atMutex.Unlock()
+		if err == nil && int(u.stock.zte.slot.Load()) == current && !u.esimChanging.Load() {
+			neighbors = parseZTENRNeighbors(reply, serving)
+		}
+	}
+	cache := &u.mobileRadioData
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.nrBusy = false
+	if cache.nrKey != key {
+		return
+	}
+	now := time.Now()
+	cache.nrNext = now.Add(3 * time.Second)
+	if neighbors != nil {
+		cache.nrNeighbors, cache.nrAt, cache.nrNext = neighbors, now, now.Add(18*time.Second)
+	}
 }
 
 func (u *webUI) cachedMobileQoS(ctx context.Context, rat, slot string) ([]object, bool) {

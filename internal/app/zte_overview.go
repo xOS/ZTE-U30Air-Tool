@@ -59,6 +59,12 @@ func (u *webUI) zteLiveStatus(ctx context.Context, password string) object {
 	// Publish its latest reading without waiting for the next Wi-Fi/traffic refresh.
 	if radio := maps.Clone(asObject(view["radio"])); radio != nil {
 		radio["internetQoS"], view["qosRefreshing"] = u.liveInternetQoS(ctx, raw, asObject(view["cellular"]), radio)
+		wfc := asObject(view["wifiCalling"])
+		if slot := stockText(wfc, "slot"); slot != "" {
+			if neighbors := u.cachedNRNeighbors(ctx, slot, wfc, radio); neighbors != nil {
+				radio["modemNeighbors"] = neighbors
+			}
+		}
 		view["radio"] = radio
 	}
 	view["rates"] = u.networkRates.sample(ctx, u.runner())
@@ -144,15 +150,16 @@ func (u *webUI) refreshZTEOverview(ctx context.Context, password string) {
 		if wfc["registered"] == true {
 			slotID := strconv.Itoa(slot)
 			if registered := u.registry.sample(ctx, slotID); registered["registered"] == true {
-				radio := asObject(network["radio"])
-				for _, key := range []string{"serving", "cells"} {
-					radio[key] = registered[key]
-				}
-				var factorySignal object
+				var factoryRadio object
 				if fresh && stockText(raw, "simselect") == slotID {
-					factorySignal = raw
+					factoryRadio = raw
 				}
-				network["signal"] = zteOverviewSignal(registered, factorySignal)
+				current := radioView(registered, factoryRadio, true)
+				radio := asObject(network["radio"])
+				for _, key := range []string{"serving", "cells", "band", "bandwidth", "mode", "nativeNeighbors"} {
+					radio[key] = current[key]
+				}
+				network["signal"] = zteOverviewSignal(registered, factoryRadio)
 			}
 		}
 	}
