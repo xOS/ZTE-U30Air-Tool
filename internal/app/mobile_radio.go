@@ -29,9 +29,10 @@ type mobileRadioCache struct {
 }
 
 func (u *webUI) mobileRadio(ctx context.Context, password string) object {
-	slot := strconv.Itoa(int(u.stock.zte.slot.Load()))
+	activeSlot := int(u.stock.zte.slot.Load())
+	slot := strconv.Itoa(activeSlot)
 	registry := u.registry.sample(ctx, slot)
-	wfc := u.sampleZTEWiFiCalling(ctx, int(u.stock.zte.slot.Load()))
+	wfc := u.sampleZTEWiFiCalling(ctx, activeSlot)
 	now := time.Now()
 	cache := &u.mobileRadioData
 	cache.mu.Lock()
@@ -59,7 +60,7 @@ func (u *webUI) mobileRadio(ctx context.Context, password string) object {
 	if len(qos) > 0 {
 		radio["qosContexts"] = qos
 	}
-	result := object{"radio": radio, "refreshing": factoryBusy || qosBusy, "wifiCalling": wfc}
+	result := object{"radio": radio, "refreshing": factoryBusy || qosBusy, "wifiCalling": u.withLiveWFCSMS(wfc)}
 	if u.zteB14 {
 		m := &u.live
 		m.mu.Lock()

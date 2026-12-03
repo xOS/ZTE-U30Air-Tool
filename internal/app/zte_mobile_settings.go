@@ -114,7 +114,7 @@ func (u *webUI) keepZTESIMData(ctx context.Context, quotaPath string) {
 		u.simDataMu.Lock()
 		probe, cancel := context.WithTimeout(ctx, 6*time.Second)
 		data, err := readQuotaMobileData(probe, run)
-		if err == nil {
+		if err == nil && !u.esimChanging.Load() {
 			key, _, profileErr := zteSIMProfile(probe, run, data.subID)
 			profile := selection{data.subID, key}
 			if profileErr == nil && profile != previous {

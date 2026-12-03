@@ -172,7 +172,8 @@ func TestZTEClientSnapshotDetectsArrivalWithoutHostapdEvent(t *testing.T) {
 
 func TestZTEClientArrivalIsDeliveredWithOnlineCount(t *testing.T) {
 	const mac = "02:11:22:33:44:55"
-	received := make(chan map[string]string, 1)
+	const renamed = "02:11:22:33:44:56"
+	received := make(chan map[string]string, 4)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var message map[string]string
 		if r.URL.Path != "/push" || json.NewDecoder(r.Body).Decode(&message) != nil {
@@ -185,18 +186,21 @@ func TestZTEClientArrivalIsDeliveredWithOnlineCount(t *testing.T) {
 	defer server.Close()
 	ui := webUI{app: &app{client: server.Client(), config: settings{Server: server.URL, Key: "fixture", Device: "U30 Air"}}}
 	ui.clients.path = filepath.Join(t.TempDir(), "hosts")
-	if err := ui.clients.write(map[string]clientPreference{mac: {Name: "Tablet"}}); err != nil {
+	if err := ui.clients.write(map[string]clientPreference{
+		mac: {FixedIP: "192.168.0.21"}, renamed: {Name: "Known device"},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	defer func() { cancel(); <-done }()
-	arrivals := make(chan clientArrival, 1)
+	arrivals := make(chan clientArrival, 4)
 	go func() {
 		defer close(done)
 		ui.deliverClientArrivals(ctx, arrivals)
 	}()
-	arrivals <- clientArrival{mac: mac, ip: "192.168.0.21", count: 4, at: time.Now().Add(-5 * time.Second)}
+	arrivals <- clientArrival{mac: renamed, count: 4, at: time.Now().Add(-5 * time.Second)}
+	arrivals <- clientArrival{mac: mac, name: "Tablet", ip: "192.168.0.21", count: 4, at: time.Now().Add(-5 * time.Second)}
 	select {
 	case notice := <-received:
 		if notice["title"] != "U30 Air · 新设备接入" || notice["group"] != clientAlertGroup {
@@ -213,13 +217,14 @@ func TestZTEClientArrivalIsDeliveredWithOnlineCount(t *testing.T) {
 	relay := &zteRepeaterInfo{leases: map[string]zteDHCPLease{
 		mac: {name: "DHCP hostname", address: net.IPv4(192, 168, 49, 50), expires: time.Now().Add(time.Minute)},
 	}}
+	arrivals <- clientArrival{mac: renamed, count: 1, relay: relay, at: time.Now().Add(-5 * time.Second)}
 	arrivals <- clientArrival{mac: mac, count: 1, relay: relay, at: time.Now().Add(-5 * time.Second)}
 	select {
 	case notice := <-received:
 		if notice["group"] != clientAlertGroup {
 			t.Fatalf("relay used a different notification group: %+v", notice)
 		}
-		for _, detail := range []string{"当前在线设备：1 台", "Tablet", "192.168.49.50", mac, "Wi-Fi 中继"} {
+		for _, detail := range []string{"当前在线设备：1 台", "DHCP hostname", "192.168.49.50", mac, "Wi-Fi 中继"} {
 			if !strings.Contains(notice["body"], detail) {
 				t.Errorf("relay notification lacks %q", detail)
 			}

@@ -533,6 +533,13 @@ func (z *zteAPI) uplink(ctx context.Context, password string, input object) (obj
 			return nil, err
 		}
 	case "disconnect":
+		state, err := z.uplinkStatus(ctx)
+		if err != nil || state["connected"] == false {
+			return state, err
+		}
+		if ssid := stockText(input, "ssid"); ssid != "" && (state["connected"] != true || stockText(state, "ssid") != ssid) {
+			return nil, fmt.Errorf("当前上联网络已变化，请刷新后再试")
+		}
 		if _, err := z.write(ctx, "WLAN_SET_STA_DISCON", url.Values{}); err != nil {
 			return nil, err
 		}

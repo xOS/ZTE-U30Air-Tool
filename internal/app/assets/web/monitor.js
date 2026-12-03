@@ -631,17 +631,18 @@ function mountZTESMS(page) {
     }
     if (!window.confirm('通过当前 SIM 发送此短信？可能产生运营商短信费用。')) return;
     smsSending = send.disabled = phone.readOnly = body.readOnly = true;
-    output.textContent = smsFeedback = '正在等待基带发送结果';
+    output.textContent = smsFeedback = '正在等待发送结果';
     try {
-      const result = await (await post('sms/send', {number:phone.value,message:body.value}, 34000)).json();
+      const result = await (await post('sms/send', {number:phone.value,message:body.value}, 60000)).json();
       if (result.state === 'sent') {
-        output.textContent = smsFeedback = '基带已确认发送';
+        output.textContent = smsFeedback = result.transport === 'wifi'
+          ? (result.storagePending ? '运营商已受理，记录待保存' : '运营商已受理 Wi-Fi 短信') : '基带已确认发送';
         body.value = '';
         counter.textContent = '0 / 670';
         try { sessionStorage.removeItem(draftKey); } catch {}
         refreshSMS();
       } else {
-        output.textContent = smsFeedback = '基带已受理，结果待确认。请核对已发送列表后再试';
+        output.textContent = smsFeedback = '发送结果待确认。请核对已发送列表后再试';
       }
     } catch (error) {
       output.textContent = smsFeedback = error.name === 'TimeoutError' ? '读取发送结果超时，请先核对已发送列表' : error.message;
@@ -791,6 +792,13 @@ const glyphPaths = {
   eye: '<path d="M3 12s3-6 9-6 9 6 9 6-3 6-9 6-9-6-9-6Z"/><circle cx="12" cy="12" r="2.5"/>',
   'eye-off': '<path d="m4 4 16 16M3 12s3-6 9-6a10 10 0 0 1 9 6 12 12 0 0 1-2.8 3.3M5 9.1 3 12s3 6 9 6c1 0 2-.2 3-.5"/>',
   refresh: '<path d="M19.4 10A7.5 7.5 0 1 0 19 16m.4-10v4h-4"/>',
+  power: '<path d="M12 3v9m4.7-5.8a8 8 0 1 1-9.4 0"/>',
+  'device-restart': '<path d="M20.1 12a8.1 8.1 0 1 1-2.6-6" stroke-width="2.35"/>' +
+    '<path fill="currentColor" stroke="none" d="M13.05 6.4 17.55 3a.85.85 0 0 1 1.36.65l.16 5a.85.85 0 0 1-1.1.84l-4.66-1.6a.85.85 0 0 1-.26-1.49Z"/>' +
+    '<path d="M7.5 12a4.5 4.5 0 0 0 4.5 4.5" stroke-width="1.7" opacity=".38"/>',
+  'device-shutdown': '<path d="M7.25 6.15a8 8 0 1 0 9.5 0" stroke-width="2.35"/>' +
+    '<rect x="10.65" y="2.3" width="2.7" height="9.6" rx="1.35" fill="currentColor" stroke="none"/>' +
+    '<path d="M7.75 12.7a4.3 4.3 0 0 0 8.5 0" stroke-width="1.7" opacity=".38"/>',
   'queue-clear': '<path d="M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13m-6 4v5m2-5v5"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   chevron: '<path d="m6 9 6 6 6-6"/>',
@@ -1139,11 +1147,28 @@ function block(title, id, collapsible = false) {
 const overviewIcons = {cpu:'hardware', load:'diagnostics', interfaces:'globe'};
 const loadPeriods = [1, 5, 15];
 
+function liveCardTitle(id, title) {
+  return '<span class="zte-live-icon">' + glyph(overviewIcons[id] || id) + '</span>' + title;
+}
+
 function liveCard(route, id, title, body, view = '') {
-  return '<button type="button" class="panel zte-live-card" data-jump="' + route + '"' +
-    (view ? ' data-view="' + view + '"' : '') + ' data-live-card="' + id +
-    '"><span class="zte-live-title"><span class="zte-live-icon">' + glyph(overviewIcons[id] || id) +
-    '</span>' + title + '<span class="zte-card-arrow" aria-hidden="true">›</span></span>' + body + '</button>';
+  const navigation = ' data-jump="' + route + '"' + (view ? ' data-view="' + view + '"' : '');
+  const content = '<span class="zte-live-title">' + liveCardTitle(id, title) +
+    '<span class="zte-card-arrow" aria-hidden="true">›</span></span>' + body;
+  return '<button type="button" class="panel zte-live-card"' + navigation + ' data-live-card="' + id + '">' + content + '</button>';
+}
+
+function uptimeCard() {
+  const duration = '<strong class="zte-uptime" data-reading="uptime">—</strong>';
+  if (!zte) return liveCard('hardware', 'uptime', '设备运行', duration);
+  return '<section class="panel zte-live-card zte-uptime-card" data-live-card="uptime">' +
+    '<span class="zte-live-title">' + liveCardTitle('uptime', '设备运行') + '</span>' +
+    '<div class="zte-uptime-main"><span class="zte-uptime-days" data-reading="uptimeDays"></span>' +
+    '<div class="zte-overview-power">' +
+    '<button type="button" data-overview-power="reboot" aria-label="重启设备" title="重启设备">' + glyph('device-restart') + '</button>' +
+    '<button type="button" class="zte-uptime-link" data-jump="hardware" title="查看设备运行详情">' + duration + '</button>' +
+    '<button type="button" data-overview-power="shutdown" aria-label="关机" title="关机">' + glyph('device-shutdown') + '</button>' +
+    '</div></div><output class="zte-overview-power-status" aria-live="polite"></output></section>';
 }
 
 function liveRing(id) {
@@ -1187,8 +1212,7 @@ function mountLive(root) {
     '<progress data-bar="' + name + '" max="100" aria-label="' + text + '" hidden></progress>' +
     '<span class="zte-resource-capacity"><small data-reading="' + name + 'Capacity">—</small>' +
     '<small data-reading="' + name + 'Available" hidden></small></span></span>';
-  const quick =
-    liveCard('hardware', 'uptime', '设备运行', '<strong class="zte-uptime" data-reading="uptime">—</strong>') +
+  const quick = uptimeCard() +
     liveCard('network-settings', 'speed', '网络速率',
       '<span class="zte-rate-grid">' + rate('download', '↓ 下载') + rate('upload', '↑ 上传') + '</span>', 'diagnostics') +
     liveCard('hardware', 'load', '系统负载',
@@ -1214,11 +1238,10 @@ function mountLive(root) {
       '<span class="zte-cellular-summary"><span class="zte-cellular-state"><i aria-hidden="true"></i><strong data-reading="cellular">状态暂不可读</strong></span>' +
       '<span class="zte-metric"><strong data-reading="rsrp">—</strong><small>dBm · RSRP</small></span></span>' +
       '<progress data-bar="signal" max="100" aria-label="蜂窝信号强度" hidden></progress>' +
-      '<span class="zte-chip-row zte-cellular-metrics"><small data-reading="servingPCI" hidden></small>' +
+      '<span class="zte-chip-row zte-cellular-metrics">' +
       '<small data-reading="servingARFCN" hidden></small><small data-reading="servingBand" hidden></small>' +
       '<small data-reading="servingBandwidth" hidden></small><small data-reading="cellQoS">QCI / 5QI —</small>' +
-      '<small title="协商速率为上网会话的最大聚合比特率（AMBR）">协商速率 <span data-reading="cellAMBR">—</span></small>' +
-      '<small data-reading="rsrq" hidden></small><small data-reading="sinr" hidden></small></span>', 'mobile');
+      '<small title="协商速率为上网会话的最大聚合比特率（AMBR）">协商速率 <span data-reading="cellAMBR">—</span></small></span>', 'mobile');
   const powerTrafficAndCPU =
     liveCard('battery', 'battery', '电池情况',
       '<span class="zte-chart-row">' + meter('battery', '电池电量') + meter('battery-temperature', '电池温度') + '</span>' +
@@ -1236,17 +1259,44 @@ function mountLive(root) {
   const resources = liveCard('hardware', 'storage', '空间占用',
     resource('memory', '内存占用') + resource('swap', '交换空间占用') + resource('storage', '存储占用'));
   const baseStation = liveCard('network-status', 'radio', '基站详情',
-      '<span class="zte-overview-readings">' + reading('cellBand', '频段') + reading('cellBandwidth', '带宽') +
-      reading('cellID', '小区 ID') + reading('cellPCI', 'PCI') + reading('cellARFCN', 'ARFCN') +
-      reading('cellArea', 'TAC / LAC') + reading('cellAPN', 'APN') + reading('cellPLMN', 'PLMN') +
-      reading('cellRAT', '接入制式') + reading('cellNeighbors', '已检测邻区') +
-      '</span><small data-reading="neighborPCIs" hidden></small><small data-reading="cellUnavailable" hidden></small>', 'mobile');
+      '<span class="zte-overview-readings zte-base-station-readings">' + reading('cellBand', '频段') + reading('cellBandwidth', '带宽') +
+      reading('cellRAT', '接入制式') + reading('cellPCI', 'PCI') + reading('cellARFCN', 'ARFCN') + reading('cellID', '小区 ID') +
+      reading('cellArea', 'TAC / LAC') + reading('cellPLMN', 'PLMN') + reading('cellAPN', 'APN') +
+      reading('cellNeighbors', '已检测邻区') + reading('neighborPCIs', '同制式邻区 PCI') +
+      '</span><small data-reading="cellUnavailable" hidden></small>', 'mobile');
   const interfaces = liveCard('network-status', 'interfaces', '网络接口',
       '<span class="zte-overview-interfaces" data-monitor-rows="overview-interfaces"></span><small data-reading="interfaceSummary" hidden></small>');
   root.innerHTML = '<div class="zte-overview-quick">' + quick + '</div><div class="zte-overview-details">' +
     '<div class="zte-overview-connectivity">' + connectivity + '</div>' +
     '<div class="zte-overview-primary">' + powerTrafficAndCPU + '</div>' +
     '<div class="zte-overview-secondary">' + resources + baseStation + interfaces + '</div></div>';
+  if (zte) mountOverviewPower(root);
+}
+
+function mountOverviewPower(root) {
+  const buttons = root.querySelectorAll('[data-overview-power]');
+  const status = root.querySelector('.zte-overview-power-status');
+  for (const button of buttons) {
+    button.addEventListener('click', async () => {
+      const action = button.dataset.overviewPower;
+      const restarting = action === 'reboot';
+      const label = restarting ? '重启' : '关机';
+      if (!window.confirm(restarting ? '确认重启设备？管理连接会短暂中断。' : '确认关机？关机后需按设备电源键开机。')) return;
+      for (const control of buttons) control.disabled = true;
+      setText(status, '正在' + label + '…');
+      try {
+        await post('device/power', {action, confirmed:true});
+        setText(status, '已发送' + label + '指令');
+      } catch (error) {
+        if (error.name === 'TypeError' || error.name === 'TimeoutError' || error.name === 'AbortError') {
+          setText(status, '连接已中断，请核对设备' + label + '状态');
+        } else {
+          setText(status, error.message);
+          for (const control of buttons) control.disabled = false;
+        }
+      }
+    });
+  }
 }
 
 function networkStatusTabs(mobile) {
@@ -1727,8 +1777,12 @@ function renderTraffic(container, traffic = {}, quotaAlerts) {
 
 function renderWfcOperator(node, name, wfc, suffix = '') {
   if (!node) return;
-  const level = wfc?.enabled ? (wfc.state === 'ready' ? 'ready' : 'unavailable') : '';
-  const parts = [name, suffix, level].join('|');
+  const {registered, received, delivered, nativeIMS, tunnel} = wfcSignals(wfc);
+  const level = wfc?.enabled ? (received || delivered ? 'ready' : registered || nativeIMS || tunnel ? 'waiting' : 'unavailable') : '';
+  const title = received && delivered ? '本次连接已验收件及送达' : received ? '本次连接已收到 Wi-Fi 短信' :
+    delivered ? '本次连接有 Wi-Fi 短信已送达' : registered ? 'IMS 已注册，短信待验证' :
+    nativeIMS ? '系统 IMS 已注册，通话待验证' : tunnel ? 'ePDG 已建立，IMS 待注册' : 'Wi-Fi Calling 未就绪';
+  const parts = [name, suffix, level, title].join('|');
   if (node.dataset.wfcOperator === parts) return;
   node.dataset.wfcOperator = parts;
   node.replaceChildren(document.createTextNode(name || (!suffix && !level ? '—' : '')));
@@ -1736,13 +1790,24 @@ function renderWfcOperator(node, name, wfc, suffix = '') {
     const badge = document.createElement('span');
     badge.className = 'zte-wfc-badge';
     badge.dataset.state = level;
-    badge.title = level === 'ready' ? 'Wi-Fi Calling 已连接' : 'Wi-Fi Calling 未就绪';
+    badge.title = title;
     badge.setAttribute('role', 'img');
     badge.setAttribute('aria-label', badge.title);
     badge.innerHTML = glyph('wifi-calling');
     node.append(badge);
   }
   if (suffix) node.append(document.createTextNode((name || level ? ' · ' : '') + suffix));
+}
+
+function wfcSignals(wfc) {
+  const wifi = wfc?.wifiConnected;
+  const connected = wifi === true;
+  const sms = wfc?.wifiSMS || {};
+  const tunnel = connected && (sms.tunnel === true || wfc.tunnelAttached === true);
+  const registered = connected && sms.registered === true;
+  const nativeIMS = connected && wfc.tunnelAttached === true && wfc.imsRegistered === true;
+  return {wifi, connected, sms, tunnel, registered, nativeIMS,
+    received: registered && sms.receivedAt > 0, delivered: registered && sms.sendState === 'delivered'};
 }
 
 function renderLive() {
@@ -1766,8 +1831,12 @@ function renderLive() {
   if (!zte) renderNetworkRates(panel, rates);
   const clock = amount => String(Math.floor(amount)).padStart(2, '0');
   const days = Math.floor(uptime / 86400);
-  set('uptime', Number.isFinite(uptime) ? (days ? days + ' 天 ' : '') +
-    [uptime / 3600 % 24, uptime / 60 % 60, uptime % 60].map(clock).join(':') : '—');
+  const uptimeDays = Number.isFinite(uptime) && days > 0 ? days + ' 天' : '';
+  const uptimeClock = Number.isFinite(uptime)
+    ? [uptime / 3600 % 24, uptime / 60 % 60, uptime % 60].map(clock).join(':')
+    : '—';
+  set('uptimeDays', uptimeDays);
+  set('uptime', !zte && uptimeDays ? uptimeDays + ' ' + uptimeClock : uptimeClock);
   for (const [index, minutes] of loadPeriods.entries()) {
     const average = load?.[index];
     const perCore = Number.isFinite(average) && cpuOnline > 0 ? average / cpuOnline : null;
@@ -1853,12 +1922,11 @@ function renderLive() {
   const planRates = [['↓',qos?.ambrDownKbps], ['↑',qos?.ambrUpKbps]];
   set('cellAMBR', planRates.filter(([, rate]) => Number.isFinite(rate))
     .map(([direction, rate]) => direction + formatNetworkRate(rate, true)).join(' ') || '—');
-  optional('rsrq', Number.isFinite(signal.rsrq) ? 'RSRQ ' + signal.rsrq + ' dB' : '');
-  optional('sinr', Number.isFinite(signal.sinr) ? 'SINR ' + signal.sinr + ' dB' : '');
   const cell = radio.serving || {};
   const neighbors = reportedNeighbors(radio);
   const neighborCount = neighbors.length || Array.isArray(radio.modemNeighbors) ? neighbors.length + ' 个' : '';
-  const cellSummary = [['servingPCI', 'PCI', cell.pci], ['servingARFCN', 'ARFCN', cell.channel],
+  const pcis = [...new Set(neighbors.filter(item => item.rat === cell.rat && item.pci != null).map(item => item.pci))];
+  const cellSummary = [['servingARFCN', 'ARFCN', cell.channel],
     ['servingBand', '频段', radio.band], ['servingBandwidth', '带宽', radio.bandwidth]];
   for (const [name, label, value] of cellSummary) {
     optional(name, value != null && value !== '' ? label + ' ' + value : '');
@@ -1866,7 +1934,8 @@ function renderLive() {
   const radioFields = [['cellBand', radio.band], ['cellBandwidth', radio.bandwidth], ['cellID', cell.id],
     ['cellPCI', cell.pci], ['cellARFCN', cell.channel], ['cellArea', cell.area], ['cellAPN', radio.c_apn],
     ['cellPLMN', cell.mcc && cell.mnc ? cell.mcc + cell.mnc : ''],
-    ['cellRAT', cell.rat === 'NR' ? '5G NR' : cell.rat], ['cellNeighbors', neighborCount || (cell.rat ? '设备未报告' : '')]];
+    ['cellRAT', cell.rat === 'NR' ? '5G NR' : cell.rat], ['cellNeighbors', neighborCount || (cell.rat ? '设备未报告' : '')],
+    ['neighborPCIs', pcis.length ? pcis.slice(0, 4).join(' · ') + (pcis.length > 4 ? ' 等' : '') : '']];
   let hasRadio = false;
   for (const [name, value] of radioFields) {
     const known = value != null && value !== '';
@@ -1877,8 +1946,6 @@ function renderLive() {
   }
   panel.querySelector('[data-live-card="radio"] .zte-overview-readings').hidden = !hasRadio;
   optional('cellUnavailable', hasRadio ? '' : cellular.state === 'airplane' ? '飞行模式已开启' : '当前未读到基站数据');
-  const pcis = [...new Set(neighbors.filter(item => item.rat === cell.rat && item.pci != null).map(item => item.pci))];
-  optional('neighborPCIs', pcis.length ? '同制式邻区 PCI ' + pcis.slice(0, 4).join(' · ') + (pcis.length > 4 ? ' 等' : '') : '');
   const addresses = interfaces.slice(0, 4).map(({name, addresses, rx, tx}) => {
     const address = addresses.find(ip => !ip.includes(':')) || addresses[0];
     const totals = [['收', rx], ['发', tx]].filter(([, value]) => Number.isFinite(value))
@@ -1964,7 +2031,10 @@ function render() {
     ]);
   }
   if (zte && panel.dataset.mode === 'mobile') {
-    if (telemetry.wifiCalling) app.querySelector('#zte-sim-profiles .advanced-content')?.applyWiFiCalling?.(telemetry.wifiCalling);
+    const wfc = telemetry.selectedWiFiCalling || telemetry.wifiCalling;
+    const wfcCard = app.querySelector('#zte-sim-profiles .advanced-content');
+    if (wfc && String(wfc.slot) === wfcCard?.dataset.wfcSlot) wfcCard.applyWiFiCalling?.(wfc);
+    else wfcCard?.markWiFiCallingStale?.();
     const carrier = app.querySelector('[data-zte-operator]');
     if (carrier) carrier.hidden = !telemetry.wifiCalling?.operator;
     renderWfcOperator(carrier, telemetry.wifiCalling?.operator, telemetry.wifiCalling);
@@ -2044,9 +2114,10 @@ async function sample() {
     const traffic = source.dataset.mode === 'traffic';
     const indicators = source.dataset.mode === 'indicators';
     const mobile = source.dataset.mode === 'mobile' && zte;
+    const wifiCallingSlot = mobile ? app.querySelector('#zte-sim-profiles .advanced-content')?.dataset.wfcSlot : undefined;
     const connection = source.dataset.mode === 'network-status' && zte;
     const response = await nativeFetch(overview ? '/v1/live' : traffic ? '/v1/traffic' : indicators ? '/v1/indicators/scheme' : mobile ? '/v1/mobile/radio' : '/v1/telemetry', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({password:auth, ...(connection ? {connection:true} : {}),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({password:auth, wifiCallingSlot, ...(connection ? {connection:true} : {}),
         ...(zte && source.dataset.mode === 'battery' ? {powerSaving:true} : {})}),
       signal: controller.signal,
     });
@@ -2060,9 +2131,11 @@ async function sample() {
       render();
     } else {
       if (overview) liveText(telemetry, '状态查询失败，正在重试');
+      markWiFiCallingStale(source);
     }
   } catch {
     if (overview && source === panel && canSample()) liveText(telemetry, '采样延迟，正在重试');
+    markWiFiCallingStale(source);
   } finally {
     clearTimeout(timeout);
     pendingSample = undefined;
@@ -2071,6 +2144,20 @@ async function sample() {
     const delay = overview && (telemetry?.refreshing || telemetry?.qosRefreshing) ? 500
       : source.dataset.mode === 'mobile' && telemetry?.refreshing ? 1200 : usual;
     setSampling(source === panel ? delay : 0);
+  }
+}
+
+function markWiFiCallingStale(source) {
+  if (!zte || source !== panel || !canSample()) return;
+  if (source.dataset.mode === 'mobile') app.querySelector('#zte-sim-profiles .advanced-content')?.markWiFiCallingStale?.();
+  if (source.dataset.mode === 'overview' || source.dataset.mode === 'mobile') {
+    for (const badge of source.querySelectorAll('.zte-wfc-badge')) {
+      if (badge.title === '实时状态暂不可读') continue;
+      badge.dataset.state = 'waiting';
+      badge.title = '实时状态暂不可读';
+      badge.setAttribute('aria-label', badge.title);
+      delete badge.parentElement.dataset.wfcOperator;
+    }
   }
 }
 
@@ -3871,12 +3958,27 @@ function mountZTEMobileSettings(page) {
   const request = async (action, fields) => (await post('mobile/settings', {action, ...fields}, ['apply-bands','auto-operator'].includes(action) ? 60000 : undefined)).json();
   const profiles = zteSettingsCard(page, 'sim-profiles', 'SIM 管理');
   if (profiles) {
+    profiles.classList.add('zte-sim-layout');
     const first = profiles.closest('#zte-sim-profiles');
     if (first) first.parentElement.prepend(first);
+    const overview = document.createElement('div');
+    overview.className = 'zte-sim-overview';
+    const overviewLine = document.createElement('div');
+    overviewLine.className = 'zte-sim-overview-line';
     const summary = document.createElement('p');
-    summary.className = 'field-note';
-    profiles.append(summary);
-    tip(profiles, '新 SIM 或 Profile 默认关闭移动数据，已设置的开关按卡保存。');
+    summary.className = 'zte-sim-summary';
+    const counts = document.createElement('div');
+    counts.className = 'zte-sim-counts';
+    counts.hidden = true;
+    const eidCount = document.createElement('span');
+    const profileCount = document.createElement('span');
+    counts.append(eidCount, profileCount);
+    const inventoryNotice = document.createElement('output');
+    inventoryNotice.className = 'zte-sim-inventory-notice';
+    inventoryNotice.setAttribute('aria-live', 'polite');
+    overviewLine.append(summary, counts);
+    overview.append(overviewLine, inventoryNotice);
+    tip(overview, '新 SIM 或 Profile 默认关闭移动数据，已设置的开关按卡保存。');
     const slot = document.createElement('select');
     slot.append(new Option('卡槽 1','0'),new Option('卡槽 2','1'));
     const eid = document.createElement('select');
@@ -3915,12 +4017,7 @@ function mountZTEMobileSettings(page) {
     const wfcProgress = document.createElement('ol');
     wfcProgress.className = 'zte-wfc-progress';
     wfcProgress.setAttribute('aria-label', 'Wi-Fi Calling 连接进度');
-    const wfcStages = [
-      ['wifiConnected','Wi-Fi','已连接','未连接'],
-      ['tunnelAttached','ePDG 通道','已建立','未建立'],
-      ['imsRegistered','IMS 注册','已注册','未注册'],
-      ['wifiVoiceAvailable','语音能力','可用','未就绪'],
-    ].map(([key, title, ready, failed]) => {
+    const wfcStages = ['Wi-Fi','ePDG 通道','IMS 注册','收短信','发短信','通话'].map(title => {
       const marker = document.createElement('li');
       const label = document.createElement('span');
       const detail = document.createElement('small');
@@ -3928,24 +4025,38 @@ function mountZTEMobileSettings(page) {
       detail.textContent = '读取中';
       marker.append(label, detail);
       wfcProgress.append(marker);
-      return {key, ready, failed, marker, detail};
+      return {marker, detail};
     });
     const wfcEvidence = document.createElement('p');
     wfcEvidence.className = 'field-note';
     wfcEvidence.hidden = true;
     const registrationActions = document.createElement('div');
     registrationActions.className = 'advanced-actions';
-    profiles.append(identifiers, fields, switchRow('系统 Wi-Fi Calling', wfc), wfcStatus, wfcProgress, wfcEvidence,
-      registrationActions, switchRow('飞行模式', airplane));
-    tip(profiles, '飞行模式独立设置，开启后可手动打开 Wi-Fi。');
-
-    const {action,status,available} = zteSettingActions(profiles);
+    const profileControls = document.createElement('div');
+    profileControls.className = 'zte-sim-profile-controls';
+    profileControls.append(identifiers, fields);
+    const {action,status,available} = zteSettingActions(profileControls);
+    status.className = 'zte-sim-operation';
+    const wifiCalling = document.createElement('div');
+    wifiCalling.className = 'zte-sim-wfc';
+    wifiCalling.append(switchRow('Wi-Fi Calling', wfc), wfcStatus, wfcProgress, wfcEvidence, registrationActions);
+    const airplaneRow = switchRow('飞行模式', airplane);
+    airplaneRow.classList.add('zte-sim-airplane');
+    const airplaneText = document.createElement('div');
+    const airplaneNote = document.createElement('p');
+    airplaneNote.id = 'zte-sim-airplane-note';
+    airplaneNote.textContent = '飞行模式独立设置，开启后可手动打开 Wi-Fi。';
+    airplaneText.append(airplaneRow.firstElementChild, airplaneNote);
+    airplaneRow.prepend(airplaneText);
+    airplane.setAttribute('aria-describedby', airplaneNote.id);
+    profiles.append(overview, profileControls, wifiCalling, airplaneRow);
     let inventory;
     let reading = false;
     let editing = false;
     let requestID = 0;
     const esim = async (operation, targetSlot, values = {}) =>
-      (await post('esim', {action:operation, slot:targetSlot, ...values}, operation === 'list' ? 19000 : 100000)).json();
+      (await post('esim', {action:operation, slot:targetSlot, ...values}, operation === 'list' ? 19000 : 445000)).json();
+    const simMissing = data => ['ABSENT','NOT_READY','CARD_IO_ERROR'].includes(data?.simState);
     const currentCard = () => inventory?.cards?.find(card => card.eid === eid.value);
     const currentProfile = () => currentCard()?.profiles?.find(entry => entry.iccid === list.value);
     const aidKey = () => 'zte-selected-aid:' + slot.value;
@@ -3962,6 +4073,15 @@ function mountZTEMobileSettings(page) {
     const showInventory = data => {
       inventory = data;
       const cards = data?.cards || [];
+      counts.hidden = !cards.length;
+      if (cards.length) {
+        setText(eidCount, cards.length + ' 个 EID');
+        setText(profileCount, cards.reduce((total, card) => total + (card.profiles?.length || 0), 0) + ' 个 Profile');
+      }
+      const message = !data ? '' : data.simLocked ? '已识别 SIM，请输入 SIM PIN 解锁' :
+        !cards.length ? (simMissing(data) ? '基带暂未识别 SIM' : '此卡槽未读取到 eSIM') :
+        cards.some(card => card.error) ? '部分读取未完成' : '';
+      setText(inventoryNotice, message);
       syncOptions(eid, cards.map(card => new Option(
         card.eid + (card.eid === data.activeEid ? ' · 当前使用' : ''), card.eid)));
       let remembered;
@@ -3978,7 +4098,7 @@ function mountZTEMobileSettings(page) {
       const id = ++requestID;
       reading = true;
       updateActions();
-      if (!inventory?.cards?.length) setText(status, '正在读取卡片和 Profile');
+      setText(inventoryNotice, '正在读取卡片和 Profile');
       try {
         let data;
         try {
@@ -3986,10 +4106,10 @@ function mountZTEMobileSettings(page) {
         } catch (error) {
           if (!error.message.includes('基带忙') || id !== requestID) throw error;
           await new Promise(resolve => setTimeout(resolve, 500));
-          if (id !== requestID) return '';
+          if (id !== requestID) return;
           data = await esim('list', requestedSlot);
         }
-        if (id !== requestID || !profiles.isConnected) return '';
+        if (id !== requestID || !profiles.isConnected) return;
         const previous = zteProfileInventory.get(requestedSlot);
         for (const card of data.cards || []) {
           if (!card.profiles && card.error) {
@@ -3999,33 +4119,43 @@ function mountZTEMobileSettings(page) {
         }
         zteProfileInventory.set(requestedSlot, data);
         showInventory(data);
-        const cards = data.cards || [];
-        return cards.length ? cards.length + ' 个 EID · ' + cards.reduce((count, card) => count + (card.profiles?.length || 0), 0) +
-          ' 个 Profile' + (cards.some(card => card.error) ? ' · 部分读取未完成' : '') : '此卡槽未读取到 eSIM';
       } catch (error) {
         if (id === requestID && profiles.isConnected) {
           if (error.message.includes('基带忙')) {
-            setText(status, '正在等待 SIM 响应');
+            setText(inventoryNotice, '正在等待 SIM 响应');
             queueInventory(1300);
-          } else setText(status, error.message);
+          } else setText(inventoryNotice, error.message);
         }
-        return '';
       } finally {
         if (id === requestID) { reading = false; updateActions(); }
       }
     };
-    const refresh = registerRefresh(profiles, () => editing ? '' : load());
+    const refresh = registerRefresh(profiles, () => { if (!editing) return load(); });
     let inventoryTimer;
     const queueInventory = (delay = 550) => {
       clearTimeout(inventoryTimer);
-      inventoryTimer = setTimeout(async () => {
+      inventoryTimer = setTimeout(() => {
         if (!profiles.isConnected || document.hidden) return;
         if (editing || reading) return queueInventory();
-        const message = await refresh();
-        if (message && profiles.isConnected) setText(status, message);
+        void refresh();
       }, delay);
     };
     const refreshButton = action('刷新列表', () => refresh());
+    const recover = action('恢复识别', async () => {
+      editing = slot.disabled = true;
+      syncPickers.get(slot)?.();
+      updateActions();
+      try {
+        const result = await esim('recover', Number(slot.value));
+        void refreshWfc();
+        return result.notice || (result.simLocked ? '已识别 SIM，请输入 SIM PIN 解锁' : 'SIM 已恢复识别');
+      } finally {
+        editing = slot.disabled = false;
+        syncPickers.get(slot)?.();
+        updateActions();
+        queueInventory();
+      }
+    });
     const edit = async (operation, values, message) => {
       const card = currentCard();
       if (!card || card.error || editing || reading || savingRadio) return '';
@@ -4033,15 +4163,18 @@ function mountZTEMobileSettings(page) {
       syncPickers.get(slot)?.();
       updateActions();
       try {
+        if (operation === 'enable' || operation === 'disable') setText(status, '正在切换 Profile，等待 SIM 和管理通道就绪');
         const result = await esim(operation, Number(slot.value), {eid:card.eid, aid:card.aid, ...values});
         if (operation === 'download') activation.value = confirmation.value = '';
         if (operation === 'enable' || operation === 'disable') {
-          inventory = {...inventory, iccid:result.iccid, activeEid:result.active ? card.eid : ''};
+          inventory = {...inventory, iccid:result.iccid, activeEid:result.active ? card.eid : '',
+            phoneNumber:result.iccid === inventory?.iccid ? inventory.phoneNumber : undefined};
           selectRows();
           void refreshWfc();
           setSampling(0);
         }
-        return operation === 'enable' && result.active === false ? 'Profile 已启用，系统尚未确认切换' : message;
+        if (result.notice) return result.notice;
+        return result.simLocked ? '已识别 SIM，请输入 SIM PIN 解锁' : message;
       } finally {
         editing = slot.disabled = false;
         syncPickers.get(slot)?.();
@@ -4068,12 +4201,16 @@ function mountZTEMobileSettings(page) {
       const entry = currentProfile();
       const canEdit = !!card && !card.error && !editing && !reading && !savingRadio;
       available(refreshButton, !editing && !reading);
+      recover.hidden = !simMissing(inventory);
+      available(recover, !editing && !reading && !savingRadio);
       available(add, canEdit);
       available(enable, canEdit && !!entry && entry.state !== 'enabled');
       available(disable, canEdit && !!entry && entry.state === 'enabled');
       available(rename, canEdit && !!entry);
       available(remove, canEdit && !!entry && entry.state !== 'enabled');
-      const values = [['IMEI', inventory?.imei], ['ICCID', entry?.iccid || inventory?.iccid], ['EID', card?.eid]];
+      const activeNumber = !card || card.eid === inventory?.activeEid ? inventory?.phoneNumber : '';
+      const number = entry ? entry.phoneNumber : activeNumber;
+      const values = [['IMEI', inventory?.imei], ['ICCID', entry?.iccid || inventory?.iccid], ['EID', card?.eid], ['手机号码', number]];
       identifiers.replaceChildren(...values.filter(([, value]) => value).map(([label,value]) => {
         const row = document.createElement('div');
         row.textContent = label + '  ' + value;
@@ -4085,44 +4222,35 @@ function mountZTEMobileSettings(page) {
     let wfcState;
     let lastSubscription;
     let savingRadio = false;
-    const wfcQuery = {slot:0};
-    const showIndependent = (data, history) => {
+    profiles.dataset.wfcSlot = slot.value;
+    const showWFCHistory = history => {
       const registration = history?.registration;
       const tunnel = history?.tunnel;
-      const probe = (registration?.checkedAt || 0) >= (tunnel?.checkedAt || 0) ? registration : tunnel;
-      const records = [
-        ['wifiConnected', data.wifiConnected === true ? '已连接' : data.wifiConnected === false ? '未连接' :
-          probe?.wifiReached ? '上次已连接' : '等待验证', data.wifiConnected],
-        ['tunnelAttached', probe ? (probe.tunnelEstablished ? '已验证' : '验证未通过') : '等待验证', probe?.tunnelEstablished],
-        ['imsRegistered', registration ? (registration.imsBinding ? '已验证' :
-          registration.imsStatus ? '响应 ' + registration.imsStatus : '验证未通过') : '等待验证', registration?.imsBinding ?? (registration ? false : undefined)],
-        ['wifiVoiceAvailable', '尚不可用', false],
-      ];
-      for (const {key, marker, detail} of wfcStages) {
-        const [, label, proven] = records.find(record => record[0] === key);
-        marker.dataset.state = proven === true ? 'ready' : proven === false ? 'unavailable' : 'waiting';
-        setText(detail, label);
-      }
-      const passed = registration?.imsBinding && registration.imsDeregister === 200;
-      setText(wfcStatus, passed ? '独立通路验证通过 · 语音通话尚不可用' :
-        probe?.tunnelEstablished ? '独立 ePDG 已验证 · 语音通话尚不可用' : '独立通路 · 等待验证');
-      const checked = probe ? new Date(probe.checkedAt).toLocaleString() : '';
       const details = [];
-      if (checked) details.push('ePDG 验证 ' + checked);
-      if (probe?.ikeAuthenticated) details.push('SIM 鉴权通过');
-      if (registration && registration !== probe) details.push('IMS 验证 ' + new Date(registration.checkedAt).toLocaleString());
-      if (registration?.imsBinding) {
-        details.push(registration.imsDeregister === 200 ? '临时注册已注销（200）' : '临时注册注销未确认');
-      }
+      if (tunnel) details.push('历史 ePDG 验证 ' + new Date(tunnel.checkedAt).toLocaleString() +
+        (tunnel.tunnelEstablished ? ' 已通过' : ' 未通过'));
+      if (registration) details.push('历史 IMS 验证 ' + new Date(registration.checkedAt).toLocaleString() +
+        (registration.imsBinding ? ' 注册通过' : ' 未通过'));
       setText(wfcEvidence, details.join(' · '));
       wfcEvidence.hidden = !details.length;
+    };
+    const updateWfcProgress = (label, readings = []) => {
+      setText(wfcStatus, label);
+      wfcStages.forEach(({marker, detail}, index) => {
+        const [state, text] = readings[index] || ['idle', '—'];
+        if (marker.dataset.state !== state) marker.dataset.state = state;
+        setText(detail, text);
+      });
+    };
+    profiles.markWiFiCallingStale = () => {
+      if (!savingRadio) updateWfcProgress('实时状态暂不可读，正在重试');
     };
     const showWfc = data => {
       if (data.slot !== Number(slot.value)) return;
       if (!editing && lastSubscription !== undefined && lastSubscription !== data.subscription &&
           (lastSubscription || data.subscription)) {
         if (!data.active && inventory) {
-          inventory = {...inventory, iccid:undefined, activeEid:''};
+          inventory = {...inventory, iccid:undefined, activeEid:'', phoneNumber:undefined};
           selectRows();
         }
         queueInventory();
@@ -4134,35 +4262,54 @@ function mountZTEMobileSettings(page) {
       wfc.disabled = !data.active || savingRadio;
       airplane.checked = data.airplane === true;
       airplane.disabled = typeof data.airplane !== 'boolean' || savingRadio;
-      if (data.active && data.state !== 'ready' &&
-          (data.carrierTunnelEngineMissing || data.independentVerification)) {
-        showIndependent(data, data.independentVerification);
+      showWFCHistory(data.independentVerification);
+      if (!data.active || !data.enabled) {
+        updateWfcProgress(data.state === 'switching' ? '正在切换 Profile' :
+          !data.active ? '等待活动 SIM 或 Profile 就绪' : 'Wi-Fi Calling 已关闭');
         return;
       }
-      wfcEvidence.hidden = true;
-      const labels = {'no-sim':'等待活动 SIM 或 Profile 就绪',switching:'正在切换 Profile',off:'Wi-Fi Calling 已关闭',
-        'wifi-required':'未连接上联 Wi-Fi', 'tunnel-pending':'Wi-Fi 已连接，ePDG 通道未建立',
-        'tunnel-unavailable':'系统通话未启动',
-        'ims-pending':'ePDG 已接通，等待 IMS 注册', 'voice-unavailable':'IMS 已通过 Wi-Fi 注册，语音尚未就绪',
-        ready:'Wi-Fi Calling 已连接',checking:'正在确认 Wi-Fi Calling 连接状态'};
-      setText(wfcStatus, labels[data.state] || labels.checking);
-      let blocked = !data.enabled;
-      for (const {key, ready, failed, marker, detail} of wfcStages) {
-        const proven = data.enabled && data[key] === true;
-        const stopped = !blocked && data[key] === false;
-        marker.dataset.state = proven ? 'ready' : stopped ? 'unavailable' : 'waiting';
-        setText(detail, proven ? ready : !data.enabled ? '未开启' : stopped ? failed : '等待');
-        blocked ||= !proven;
+      const {wifi, connected, sms, registered, nativeIMS, tunnel, received, delivered} = wfcSignals(data);
+      const wait = ['idle', '等待上联'];
+      const clock = at => new Date(at).toLocaleTimeString();
+      let sending = registered ? ['waiting', '待实测'] : ['idle', '未就绪'];
+      if (registered) {
+        const at = sms.sentAt ? ' · ' + clock(sms.sentAt) : '';
+        if (delivered) sending = ['ready', '已送达' + at];
+        if (sms.sendState === 'sent' || sms.sendState === 'sent-unfiled') sending = ['waiting', '已受理，待送达' + at];
+        if (sms.sendState === 'uncertain') sending = ['waiting', '结果待确认' + at];
+        if (sms.sendState === 'failed') sending = ['unavailable', (sms.sendCode ? '失败（' + sms.sendCode + '）' : '失败') + at];
       }
+      const voice = nativeIMS && data.wifiVoiceAvailable === true;
+      const label = wifi === false ? '未连接上联 Wi-Fi' : !connected ? '正在确认上联状态' :
+        registered ? 'IMS 已注册 · ' + (received ? '本次已收到 Wi-Fi 短信' : '等待实际收件') :
+        nativeIMS ? '系统 IMS 已注册 · 等待服务验证' :
+        sms.state === 'unavailable' ? '独立短信服务暂不可用' : sms.state === 'connecting' ?
+          (tunnel ? 'ePDG 已建立 · 正在注册 IMS' : '正在建立 ePDG 通道') :
+          sms.state === 'checking' ? '实时状态暂不可读' : '等待 Wi-Fi Calling 会话';
+      updateWfcProgress(label, [
+        connected ? ['ready', '已连接'] : wifi === false ? ['unavailable', '未连接'] : ['idle', '待确认'],
+        tunnel ? ['ready', '已建立'] : connected ? ['waiting', '未建立'] : wait,
+        registered || nativeIMS ? ['ready', '已注册'] : connected ? ['waiting', '未注册'] : wait,
+        received ? ['ready', '已收件 · ' + clock(sms.receivedAt)] : registered ? ['waiting', '待实测'] : ['idle', '未就绪'],
+        sending,
+        voice ? ['waiting', '系统就绪，待实测'] : ['idle', '未就绪'],
+      ]);
     };
     profiles.applyWiFiCalling = data => { if (!savingRadio) showWfc(data); };
-    const refreshWfc = readCard(wfcStatus, 'mobile/wfc', data => {
-      if (!savingRadio) showWfc(data);
-    }, wfcStatus, wfcQuery);
-    mountWFCTransport(profiles, slot, registrationActions, (requestedSlot, result) => {
+    const refreshWfc = registerRefresh(wfcStatus, async () => {
+      const requestedSlot = slot.value;
+      try {
+        const data = await (await post('mobile/wfc', {slot:requestedSlot})).json();
+        if (profiles.isConnected && !savingRadio) showWfc(data);
+      } catch {
+        if (profiles.isConnected && requestedSlot === slot.value) profiles.markWiFiCallingStale();
+      }
+    });
+    void refreshWfc();
+    mountWFCTransport(wifiCalling, slot, registrationActions, (requestedSlot, result) => {
       if (wfcState && requestedSlot === slot.value && result.subscription === wfcState.subscription &&
           result.independentVerification) {
-        showWfc({...wfcState, independentVerification:result.independentVerification});
+        showWFCHistory(result.independentVerification);
       }
     });
     const saveRadio = async (kind, enabled) => {
@@ -4172,10 +4319,10 @@ function mountZTEMobileSettings(page) {
       updateActions();
       try {
         if (kind === 'wfc') {
-          wfcState = await (await post('mobile/wfc', {...wfcQuery, enabled, subscription:wfcState.subscription})).json();
+          wfcState = await (await post('mobile/wfc', {slot:slot.value, enabled, subscription:wfcState.subscription})).json();
         } else {
           const data = await (await post('stock/set', {cmd:168, airplane_state:enabled ? '1' : '0'})).json();
-          wfcState = {...wfcState, airplane:String(data.airplane_state) === '1'};
+          wfcState = {...wfcState, airplane:String(data.airplane_state) === '1', wifiConnected:undefined, wifiSMS:undefined};
         }
         setTimeout(() => { if (profiles.isConnected) void refreshWfc(); }, 1800);
       } catch (error) {
@@ -4197,18 +4344,16 @@ function mountZTEMobileSettings(page) {
     slot.addEventListener('change', () => {
       ++requestID;
       const selectedSlot = Number(slot.value);
+      setText(status, '');
       showInventory(zteProfileInventory.get(selectedSlot));
-      void load().then(message => { if (message && selectedSlot === Number(slot.value)) setText(status, message); });
+      void load();
       wfcState = undefined;
       wfc.disabled = airplane.disabled = true;
       wfc.checked = false;
-      wfcQuery.slot = selectedSlot;
-      setText(wfcStatus, '正在读取 Wi-Fi Calling 状态');
+      profiles.dataset.wfcSlot = String(selectedSlot);
+      updateWfcProgress('正在读取 Wi-Fi Calling 状态');
       wfcEvidence.hidden = true;
-      for (const {marker, detail} of wfcStages) {
-        marker.dataset.state = 'waiting';
-        setText(detail, '读取中');
-      }
+      setSampling();
       void refreshWfc().then(() => {
         if (profiles.isConnected && !wfcState && selectedSlot === Number(slot.value)) return refreshWfc();
       });
@@ -4222,7 +4367,7 @@ function mountZTEMobileSettings(page) {
     });
     list.addEventListener('change', updateActions);
     showInventory(zteProfileInventory.get(Number(slot.value)));
-    void refresh().then(message => { if (message && profiles.isConnected) setText(status, message); });
+    void refresh();
     const refreshSummary = readCard(summary, 'mobile/settings', data => {
       setText(summary, data.switching ? '正在切换 Profile' : data.active
         ? '活动 SIM 已就绪 · 移动数据' + (data.enabled ? '开启' : '关闭') : '暂未读取到活动 SIM');
@@ -5723,7 +5868,6 @@ function mountWifiUplink(page) {
   const select = document.createElement('select');
   const picker = themedSelect(select, '选择已保存或可用网络');
   picker.querySelector('.select-value').textContent = '选择已保存或可用网络';
-  const trigger = picker.querySelector('.select-trigger');
   const scan = actionButton('扫描网络');
   const connect = actionButton('连接');
   connect.type = 'submit';
@@ -5754,7 +5898,13 @@ function mountWifiUplink(page) {
   let busy = false;
   let checking = true;
   let currentStatus = false;
-  const selected = () => networks[select.value];
+  let operation = '';
+  const networkKey = network => network.id ? 'id:' + network.id : JSON.stringify([network.ssid, network.security || '']);
+  const selected = () => networks.find(network => networkKey(network) === select.value);
+  const matches = (first, other) => first.ssid === other.ssid && (first.security === other.security ||
+    [first.security, other.security].every(mode => mode === 'wpa2' || mode === 'wpa3'));
+  const connectedTo = (network, current = state) => current.connected === true && !!network && network.ssid === current.ssid &&
+    (network.id && current.networkID ? network.id === current.networkID : !current.security || matches(network, current));
   const acceptStatus = (latest, keepLast = true) => {
     currentStatus = latest.available === false || typeof latest.connected === 'boolean';
     if (!currentStatus && keepLast && typeof state.connected === 'boolean') return;
@@ -5766,7 +5916,7 @@ function mountWifiUplink(page) {
         return;
       }
       const snapshot = {};
-      for (const key of ['enabled','connected','hotspotOn','switchHotspot','ssid','standard','frequency','rssi','linkSpeed','ip','security']) {
+      for (const key of ['enabled','connected','hotspotOn','switchHotspot','ssid','networkID','standard','frequency','rssi','linkSpeed','ip','security']) {
         const value = latest[key];
         if (typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') snapshot[key] = value;
       }
@@ -5779,14 +5929,17 @@ function mountWifiUplink(page) {
     const needsPassword = mode === 'wpa2' || mode === 'wpa3';
     const enabled = state.enabled === true;
     const inactive = busy || checking || !currentStatus;
+    const disconnecting = connectedTo(network);
     toggle.checked = enabled;
     toggle.disabled = inactive || state.available === false || (typeof state.enabled !== 'boolean' && state.hotspotOn !== false);
     controls.hidden = !enabled;
     scan.disabled = inactive;
-    trigger.disabled = inactive || !select.options.length;
-    connect.disabled = inactive || !network || (!network.id && !securityName[network.security]);
+    select.disabled = inactive || !select.options.length;
+    syncPickers.get(select)?.();
+    connect.disabled = inactive || !network || (!disconnecting && !network.id && !securityName[network.security]);
+    setText(connect, operation || (disconnecting ? '断开连接' : state.connected === true && network ? '切换网络' : '连接'));
     passwordBox.hidden = !needsPassword;
-    passphrase.required = needsPassword && !network?.id;
+    passphrase.required = needsPassword && !network?.id && !disconnecting;
     passphrase.placeholder = network?.id ? '留空使用已保存密码' : '';
     passphrase.disabled = inactive;
     reveal.disabled = inactive || !passphrase.value;
@@ -5830,23 +5983,36 @@ function mountWifiUplink(page) {
       showPassword(false);
     }
   };
-  const setNetworks = (result, preferred) => {
+  const setNetworks = (result, preferCurrent = false) => {
+    const previous = selected();
+    const active = state.connected === true && state.ssid ? result.find(network => connectedTo(network)) : undefined;
+    let current = active;
+    if (!current && state.connected === true && state.ssid) {
+      current = {ssid:state.ssid, id:state.networkID, security:state.security || credential?.security,
+        frequency:state.frequency, rssi:state.rssi};
+      result = [current, ...result];
+    }
     networks = result;
-    select.replaceChildren(...networks.map((network, index) => {
-      const details = [network.id ? '已保存' : '', securityName[network.security], wifiBand(network.frequency), number(network.rssi, ' dBm')].filter(Boolean);
-      return new Option([network.ssid, ...details].join(' · '), index);
+    const keep = previous && (networks.find(network => networkKey(network) === networkKey(previous)) ||
+      networks.find(network => matches(network, previous)));
+    const next = (preferCurrent ? current : keep) || keep || current;
+    syncOptions(select, networks.map(network => {
+      const details = [currentStatus && network === current ? '已连接' : '',
+        network.id && saved.some(item => item.id === network.id) ? '已保存' : '', securityName[network.security],
+        wifiBand(network.frequency), number(network.rssi, ' dBm')].filter(Boolean);
+      return new Option([network.ssid, ...details].join(' · '), networkKey(network));
     }));
-    select.selectedIndex = preferred ? networks.findIndex(network => network.ssid === preferred && (network.id || !state.security || network.security === state.security)) : -1;
-    passphrase.value = state.connected === true && selected()?.ssid === credential?.ssid ? credential?.passphrase || '' : '';
-    editing = false;
-    showPassword(false);
+    select.value = next ? networkKey(next) : '';
+    if (!editing || keep !== next) {
+      passphrase.value = connectedTo(next) && next.ssid === credential?.ssid ? credential.passphrase || '' : '';
+      editing = false;
+      showPassword(false);
+    }
     syncPickers.get(select)?.();
   };
-  const mergeNetworks = (preferred) => {
-    const matches = (first, other) => first.ssid === other.ssid && (first.security === other.security ||
-      [first.security, other.security].every(mode => mode === 'wpa2' || mode === 'wpa3'));
+  const mergeNetworks = (preferCurrent = false) => {
     setNetworks([...saved.map(network => ({...discovered.find(item => matches(network, item)), ...network})),
-      ...discovered.filter(network => !saved.some(item => matches(item, network)))], preferred);
+      ...discovered.filter(network => !saved.some(item => matches(item, network)))], preferCurrent);
   };
   const loadSaved = async () => {
     if (state.savedNetworks === true && state.enabled === true) {
@@ -5855,15 +6021,9 @@ function mountWifiUplink(page) {
       loadedSaved = true;
     }
   };
-  const selectCurrentNetwork = () => {
-    if (!editing && !selected() && state.connected === true && state.ssid) {
-      const current = {ssid:state.ssid, security:state.security || credential?.security, frequency:state.frequency, rssi:state.rssi};
-      const existing = networks.some(network => network.ssid === current.ssid && (network.id || network.security === current.security));
-      setNetworks(existing ? networks : [current, ...networks], current.ssid);
-    }
-  };
-  const run = async (message, action) => {
+  const run = async (message, action, label = '') => {
     busy = true;
+    operation = label;
     feedback.textContent = message;
     syncControls();
     try {
@@ -5872,14 +6032,14 @@ function mountWifiUplink(page) {
       feedback.textContent = error.message;
     } finally {
       busy = false;
+      operation = '';
       syncControls();
     }
   };
   const scanNetworks = async () => {
     const result = await request({ action:'scan' });
     discovered = (result.networks || []).filter(network => securityName[network.security]);
-    mergeNetworks(selected()?.ssid || (state.connected ? state.ssid : null));
-    selectCurrentNetwork();
+    mergeNetworks();
     feedback.textContent = discovered.length ? '找到 ' + discovered.length + ' 个可用网络' : '未发现新网络，可选择已保存网络';
   };
   toggle.addEventListener('change', () => {
@@ -5895,14 +6055,14 @@ function mountWifiUplink(page) {
       saved = [];
       loadedSaved = false;
       discovered = [];
+      editing = false;
       setNetworks([]);
       feedback.textContent = '';
       if (zte) refreshPageData(page);
       if (enabled) {
         await loadCredentials();
         await loadSaved();
-        mergeNetworks(state.ssid);
-        selectCurrentNetwork();
+        mergeNetworks(true);
         syncControls();
         if (!saved.length) {
           feedback.textContent = '正在扫描网络';
@@ -5913,7 +6073,8 @@ function mountWifiUplink(page) {
   });
   select.addEventListener('change', () => {
     editing = false;
-    passphrase.value = selected()?.ssid === credential?.ssid ? credential?.passphrase || '' : '';
+    const network = selected();
+    passphrase.value = connectedTo(network) && network.ssid === credential?.ssid ? credential.passphrase || '' : '';
     showPassword(false);
     syncControls();
   });
@@ -5922,43 +6083,65 @@ function mountWifiUplink(page) {
     reveal.disabled = !passphrase.value;
   });
   scan.addEventListener('click', () => run('正在扫描网络', scanNetworks));
+  const waitForLink = async (confirmed, latest) => {
+    for (let attempt = 0; attempt < 12 && card.isConnected; attempt++) {
+      if (typeof latest?.connected !== 'boolean') latest = await request({refresh:true});
+      acceptStatus(latest);
+      mergeNetworks();
+      syncControls();
+      if (currentStatus && confirmed(state)) return true;
+      latest = undefined;
+      await new Promise(resolve => setTimeout(resolve, 1250));
+    }
+    return false;
+  };
   controls.addEventListener('submit', event => {
     event.preventDefault();
     const network = selected();
-    if (busy || !network || (!network.id && !securityName[network.security])) return;
+    if (busy || checking || !currentStatus || !network) return;
+    if (connectedTo(network)) {
+      const {ssid, networkID} = state;
+      run('正在断开 ' + ssid, async () => {
+        const latest = await request({action:'disconnect', ssid, networkID});
+        const disconnected = await waitForLink(current => current.connected === false ||
+          current.connected === true && !connectedTo({ssid, id:networkID, security:network.security}, current), latest);
+        setText(feedback, disconnected ? (state.connected ? '已断开 · 当前连接 ' + state.ssid : '已断开连接') : '设备尚未确认断开，请刷新后再试');
+        if (disconnected) refreshPageData(page);
+      }, '断开中');
+      return;
+    }
+    if (!network.id && !securityName[network.security]) return;
     const password = passphrase.value;
     const connection = network.id && (!editing || !password) ? {networkID:network.id} :
       {ssid:network.ssid, security:network.security, passphrase:password};
     passphrase.value = '';
+    const target = connection.networkID ? network : {ssid:network.ssid, security:network.security};
     run('正在连接 ' + network.ssid, async () => {
-      await request({action:'connect', ...connection});
-      for (let attempt = 0; attempt < 12 && card.isConnected; attempt++) {
-        await new Promise(resolve => setTimeout(resolve, 1250));
-        acceptStatus(await request({refresh:true}), false);
-        syncControls();
-        if (currentStatus && state.connected === true && state.ssid === network.ssid) {
-          editing = false;
-          await loadCredentials();
-          await loadSaved();
-          mergeNetworks(state.ssid);
-          selectCurrentNetwork();
-          feedback.textContent = '已连接';
-          return;
-        }
+      const latest = await request({action:'connect', ...connection});
+      if (await waitForLink(current => connectedTo(target, current), latest)) {
+        editing = false;
+        await loadCredentials();
+        await loadSaved();
+        mergeNetworks(true);
+        setText(feedback, '已连接');
+        refreshPageData(page);
+      } else {
+        setText(feedback, '暂未连接到所选网络，请检查信号和密码');
       }
-      feedback.textContent = '暂未连接到所选网络，请检查信号和密码';
-    });
+    }, '连接中');
   });
   const refresh = registerRefresh(card, async () => {
     if (busy || !card.isConnected) return;
     checking = true;
     let accepted = false;
     try {
-      const previousSSID = state.ssid;
       const latest = await request({refresh:true});
       if (!card.isConnected || busy) return;
+      const current = selected();
+      const followCurrent = !editing && (!current || connectedTo(current));
       acceptStatus(latest);
       accepted = true;
+      mergeNetworks(followCurrent);
       syncControls();
       if (currentStatus) {
         try { await loadCredentials(); }
@@ -5966,12 +6149,8 @@ function mountWifiUplink(page) {
         if (!card.isConnected || busy) return;
         if (!editing && !loadedSaved && state.enabled === true) {
           await loadSaved();
-          mergeNetworks(selected()?.ssid || state.ssid);
+          mergeNetworks(followCurrent);
         }
-        if (previousSSID !== state.ssid && !editing && selected()?.ssid !== state.ssid && state.connected === true) {
-          select.selectedIndex = -1;
-        }
-        selectCurrentNetwork();
       }
     } catch (error) {
       if (!accepted) currentStatus = false;

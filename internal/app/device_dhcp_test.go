@@ -111,3 +111,23 @@ func TestClientHostsFile(t *testing.T) {
 		}
 	}
 }
+
+func TestZTEOnlineClientAddressesUseBridgeAndLiveLeases(t *testing.T) {
+	const first, second, third = "02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03"
+	neighbors := parseNeighborIPs("192.168.0.20 dev br0 lladdr " + first + " REACHABLE\n" +
+		"192.168.0.22 lladdr " + first + " STALE\n" +
+		"192.168.0.23 lladdr " + second + " FAILED\n" +
+		"192.168.49.10 lladdr " + third + " REACHABLE")
+	leases := parseHotspotLeases("1200 "+first+" 192.168.0.22 Tablet *\n"+
+		"1300 "+second+" 192.168.0.24 * *\n"+
+		"1000 "+third+" 192.168.0.25 old *", 1000)
+	subnet := &net.IPNet{IP: net.IPv4(192, 168, 0, 1).To4(), Mask: net.CIDRMask(24, 32)}
+	rows := []any{object{"mac": first}, object{"mac": second}, object{"mac": third, "ip": "0.0.0.0"}}
+	applyHotspotClientIPs(rows, subnet, neighbors, leases)
+	for index, address := range []string{"192.168.0.20", "192.168.0.24", ""} {
+		row := asObject(rows[index])
+		if row["ip"] != address || row["ipv4"] != address {
+			t.Fatalf("client %d address = %v, want %q", index, row, address)
+		}
+	}
+}

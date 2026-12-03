@@ -227,6 +227,7 @@ func openWFCSOCKS(ctx context.Context, dialer *net.Dialer, proxy wfcProxy, targe
 		return nil, err
 	}
 	ready = true
+	_ = control.SetDeadline(time.Time{})
 	return &wfcSOCKSPacket{Conn: data, control: control, target: target}, nil
 }
 
@@ -336,7 +337,10 @@ func openWFCMASQUE(ctx context.Context, dialer *net.Dialer, proxy wfcProxy, targ
 			if peer.Is4() {
 				network = "udp4"
 			}
-			listen := net.ListenConfig{Control: dialer.Control}
+			listen := net.ListenConfig{}
+			if !peer.IsLoopback() {
+				listen.Control = dialer.Control
+			}
 			socket, err = listen.ListenPacket(ctx, network, ":0")
 			if err != nil {
 				lastErr = err
@@ -510,6 +514,10 @@ func (u *webUI) wfcTransport(ctx context.Context, input object) (object, error) 
 		return u.zteWFCCheckSIM(ctx, stockText(input, "slot"))
 	}
 	if action == "test-tunnel" || action == "test-registration" {
+		slot, _ := strconv.Atoi(stockText(input, "slot"))
+		if action == "test-registration" && u.wfcSMS.ownsRegistration(slot) {
+			return nil, fmt.Errorf("Wi-Fi 短信正在使用运营商注册")
+		}
 		return u.testZTEWFCTunnel(ctx, stockText(input, "slot"), action == "test-registration")
 	}
 	if utf8.RuneCountInString(name) > 40 || strings.ContainsAny(name, "\r\n\x00") {
@@ -928,32 +936,11 @@ func (u *webUI) probeCarrierEPDG(ctx context.Context, slot string, proxy wfcProx
 		return nil, fmt.Errorf("无法确认该 SIM 的运营商 ePDG")
 	}
 	host := carrierEPDG(fields[current])
-	link, err := run(ctx, "/system/bin/dumpsys", "-t", "2", "connectivity")
-	var servers []string
-	for line := range strings.SplitSeq(string(link), "\n") {
-		if strings.Contains(line, "InterfaceName: wlan0 ") && strings.Contains(line, "DnsAddresses: [") {
-			servers = linkDNS(line, "DnsAddresses")
-			if len(servers) > 0 {
-				break
-			}
-		}
+	servers, err := zteWiFiDNSServers(ctx, run)
+	if err != nil {
+		return nil, err
 	}
-	if err != nil || len(servers) == 0 {
-		return nil, fmt.Errorf("无法读取上联 Wi-Fi 的 DNS")
-	}
-	dialer := &net.Dialer{Control: zteBindWiFi, Timeout: 3 * time.Second}
-	dialer.Resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		dns := net.Dialer{Control: zteBindWiFi, Timeout: 2 * time.Second}
-		for _, server := range servers {
-			if ip, err := netip.ParseAddr(server); err == nil && ip.Is6() && ip.IsLinkLocalUnicast() && ip.Zone() == "" {
-				server = ip.WithZone("wlan0").String()
-			}
-			if conn, err := dns.DialContext(ctx, network, net.JoinHostPort(server, "53")); err == nil {
-				return conn, nil
-			}
-		}
-		return nil, fmt.Errorf("无法连接上联 Wi-Fi 的 DNS")
-	}}
+	dialer := zteNewWiFiDialer(servers)
 	dns, done := context.WithTimeout(ctx, 4*time.Second)
 	addresses, err := dialer.Resolver.LookupNetIP(dns, "ip", host)
 	done()

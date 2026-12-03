@@ -15,6 +15,29 @@ import (
 
 const otaSetting = "ota_disable_automatic_update"
 
+func requestDevicePower(ctx context.Context, run commandFunc, input object) (object, error) {
+	if input["confirmed"] != true {
+		return nil, fmt.Errorf("请先确认电源操作")
+	}
+	var command string
+	var args []string
+	switch stockText(input, "action") {
+	case "reboot":
+		command = "/system/bin/reboot"
+	case "shutdown":
+		command = "/system/bin/svc"
+		args = []string{"power", "shutdown"}
+	default:
+		return nil, fmt.Errorf("无效的电源操作")
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+	defer cancel()
+	if _, err := run(ctx, command, args...); err != nil {
+		return nil, fmt.Errorf("系统未接收电源指令：%w", err)
+	}
+	return object{"accepted": true}, nil
+}
+
 type otaSettings struct {
 	Disabled      bool   `json:"disabled,omitempty"`
 	Captured      bool   `json:"captured,omitempty"`

@@ -69,7 +69,7 @@ public final class WfcTunnel {
         System.exit(status);
     }
 
-    private static int probe(int slot, int subscription) throws Exception {
+    static Context systemContext() throws Exception {
         Class<?> telephonyInit = Class.forName("android.telephony.TelephonyFrameworkInitializer");
         if (telephonyInit.getMethod("getTelephonyServiceManager").invoke(null) == null) {
             Class<?> service = Class.forName("android.os.TelephonyServiceManager");
@@ -79,7 +79,11 @@ public final class WfcTunnel {
         Looper.prepareMainLooper();
         Class<?> activity = Class.forName("android.app.ActivityThread");
         Object thread = activity.getMethod("systemMain").invoke(null);
-        Context context = (Context) activity.getMethod("getSystemContext").invoke(thread);
+        return (Context) activity.getMethod("getSystemContext").invoke(thread);
+    }
+
+    private static int probe(int slot, int subscription) throws Exception {
+        Context context = systemContext();
 
         stage = "subscription";
         SubscriptionManager subscriptions = context.getSystemService(SubscriptionManager.class);
@@ -255,7 +259,7 @@ public final class WfcTunnel {
         }
     }
 
-    private static String gateway(PersistableBundle config, boolean roaming, String realm) {
+    static String gateway(PersistableBundle config, boolean roaming, String realm) {
         String standard = "epdg.epc." + realm + ".pub.3gppnetwork.org";
         String configured = staticGateway(config, roaming);
         int[] priority = config.getIntArray("iwlan.epdg_address_priority_int_array");

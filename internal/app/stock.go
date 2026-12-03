@@ -132,6 +132,10 @@ func (u *webUI) readDeviceLists(ctx context.Context, password string, view objec
 		}
 		view["conn_sum"] = len(online)
 	} else if u.stock.zte != nil {
+		if withIPs && len(online) != 0 {
+			subnet, _ := hotspotIPv4(zteLAN)
+			applyHotspotClientIPs(online, subnet, neighborIPs(ctx, zteLAN), hotspotLeases())
+		}
 		view["conn_sum"] = len(online)
 	} else if stations, verified := hotspotStations(ctx); verified {
 		var ips map[string]string
@@ -155,6 +159,13 @@ func zteRelayDeviceLists(ctx context.Context, relay *zteRepeaterInfo, stations m
 	slices.Sort(macs)
 	online := make([]any, 0, len(macs))
 	var neighbors map[string]string
+	if withIPs && len(macs) != 0 {
+		neighbors = neighborIPs(ctx, relay.iface)
+	}
+	var subnet *net.IPNet
+	if gateway := relay.network.Gateway; gateway.IsValid() {
+		subnet = &net.IPNet{IP: gateway.Addr().AsSlice(), Mask: net.CIDRMask(gateway.Bits(), 32)}
+	}
 	for _, mac := range macs {
 		lease := relay.lease(mac)
 		name, ip := lease.name, ""
@@ -163,12 +174,8 @@ func zteRelayDeviceLists(ctx context.Context, relay *zteRepeaterInfo, stations m
 		}
 		if lease.address != nil {
 			ip = lease.address.String()
-		} else if withIPs {
-			if neighbors == nil {
-				neighbors = neighborIPs(ctx, relay.iface)
-			}
-			ip = neighbors[mac]
 		}
+		ip = usableClientIPv4(subnet, neighbors[mac], ip)
 		online = append(online, object{"mac": mac, "name": name, "ip": ip, "ipv4": ip,
 			"iface": relay.iface, "access": "repeater", "forbid": "0"})
 	}

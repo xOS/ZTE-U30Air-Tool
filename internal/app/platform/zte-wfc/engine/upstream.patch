@@ -1,0 +1,124 @@
+--- a/config.go
++++ b/config.go
+@@ -1,6 +1,7 @@
+ package ims
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"fmt"
+ 	"log/slog"
+@@ -30,6 +31,8 @@
+ 	Terminal          TerminalInfo
+ 	Access            AccessConfig
+ 	IMS               ServiceConfig
++	AcceptSMS         func(context.Context, imssms.Incoming) error
++	SMSOnly           bool
+ 
+ 	smsRequestStatusReport bool
+ }
+--- a/ims.go
++++ b/ims.go
+@@ -60,6 +60,7 @@
+ 		ServiceCenter:         setup.imsCfg.ServiceCenter,
+ 		DeliveryReportTimeout: setup.imsCfg.SMSDeliveryReportTimeout,
+ 		RequestStatusReport:   c.cfg.smsRequestStatusReport,
++		AcceptIncoming:        c.cfg.AcceptSMS,
+ 		OnIncoming:            c.handleSMS,
+ 		OnStatusReport:        c.handleSMSStatusReport,
+ 		OnError:               c.emitError,
+@@ -78,6 +79,9 @@
+ 	c.connectionStage(setup.progressAttempt, stageIMSStarting)
+ 	if err := reg.Subscribe(ctx); err != nil {
+ 		return err
++	}
++	if c.cfg.SMSOnly {
++		return nil
+ 	}
+ 
+ 	ussd, err := imsussd.New(imsussd.Config{
+@@ -158,6 +162,7 @@
+ 		RegisterExpires:           cfg.RegisterExpires,
+ 		IMEI:                      cfg.IMEI,
+ 		AuthAlgorithm:             cfg.AuthAlgorithm,
++		SMSOnly:                   c.cfg.SMSOnly,
+ 		RegistrationGroup:         cfg.RegistrationGroup,
+ 		RegistrationID:            cfg.RegistrationID,
+ 		RegistrationPreference:    cfg.RegistrationPreference,
+--- a/ims/registration/registrar.go
++++ b/ims/registration/registrar.go
+@@ -55,6 +55,7 @@
+ 	RegisterExpires           time.Duration
+ 	IMEI                      string
+ 	AuthAlgorithm             string
++	SMSOnly                   bool
+ 	RegistrationGroup         *Group
+ 	RegistrationID            uint32
+ 	RegistrationPreference    int
+@@ -1032,6 +1033,16 @@
+ 		*challenged = true
+ 		return false, nil
+ 	default:
++		if s.cfg.SMSOnly {
++			if delay, ok := retryAfterDelay(resp); ok {
++				return false, fmt.Errorf("%w: %w", &registrationRetryDelay{delay}, sip.NewResponseError(resp))
++			}
++		}
+ 		return false, fmt.Errorf("unexpected response: %w", sip.NewResponseError(resp))
+ 	}
+ }
++
++type registrationRetryDelay struct{ delay time.Duration }
++
++func (e *registrationRetryDelay) Error() string { return "IMS registration retry requested by network" }
++func (e *registrationRetryDelay) retryAfterDelay() time.Duration { return e.delay }
+--- a/ims/registration/request.go
++++ b/ims/registration/request.go
+@@ -49,7 +49,7 @@
+ 		}
+ 	}
+ 	contact := "*"
+-	if s.cfg.RegistrationGroup != nil {
++	if s.cfg.RegistrationGroup != nil || s.cfg.SMSOnly {
+ 		contact = s.registerContactValueForFlow(flow, contactPort) + ";expires=0"
+ 	}
+ 	return s.buildRegisterRequestForFlow(auth, "", verify, flow, contact, 0, viaPort, s.currentAuthorizationHeaderName())
+@@ -406,6 +406,9 @@
+ 		`+g.3gpp.smsip-msisdn-less`,
+ 		`+g.3gpp.srvcc-alerting`,
+ 	}
++	if s.cfg.SMSOnly {
++		params = []string{`+g.3gpp.smsip`, `+g.3gpp.smsip-msisdn-less`}
++	}
+ 	if s.cfg.IMEI != "" {
+ 		params = append(params, fmt.Sprintf(`+sip.instance="<%s>"`, imeiURN(s.cfg.IMEI)))
+ 	}
+--- /dev/null
++++ b/android_reference.go
+@@ -0,0 +1,26 @@
++package ims
++
++import "context"
++
++// NewAndroidReference starts the client with a caller-owned Android UICC adapter.
++func NewAndroidReference(card Card, config *Config) (*Client, error) {
++	ready, err := cloneConfig(config).normalized(card)
++	if err != nil {
++		return nil, err
++	}
++	client := newClient(ready)
++	client.card = card
++	return client, nil
++}
++
++func (c *Client) DeregisterAndroidReference(ctx context.Context) error {
++	active, err := c.currentActive()
++	if err != nil {
++		return err
++	}
++	reg := c.state.imsSnapshot(active).reg
++	if reg == nil || !reg.State().Registered {
++		return nil
++	}
++	return reg.DeregisterForShutdown(ctx)
++}

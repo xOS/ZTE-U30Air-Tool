@@ -19,12 +19,14 @@ import (
 
 	"local/zte-u30air-tool/internal/jsonvalue"
 	"local/zte-u30air-tool/internal/moduleinfo"
+	"local/zte-u30air-tool/internal/statefile"
 )
 
 const reservationConfig = "dhcp-hostsfile=" + moduleinfo.ClientHosts
 const clientRecordPrefix = "# " + moduleinfo.ID + " "
 
 const hotspotAP = "ap0"
+const hotspotLeaseFile = "/data/misc/dhcp/dnsmasq.leases"
 
 func hotspotCommand(ctx context.Context, command string) (string, error) {
 	probe, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
@@ -225,19 +227,82 @@ func neighborIPs(ctx context.Context, iface string) map[string]string {
 	probe, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	output, _ := exec.CommandContext(probe, "/system/bin/ip", "-4", "neigh", "show", "dev", iface).Output()
+	return parseNeighborIPs(string(output))
+}
+
+func parseNeighborIPs(output string) map[string]string {
 	addresses := map[string]string{}
-	for line := range strings.SplitSeq(string(output), "\n") {
+	ranks := map[string]int{}
+	for line := range strings.SplitSeq(output, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 4 || fields[1] != "lladdr" {
+		index := slices.Index(fields, "lladdr")
+		if index <= 0 || index+1 >= len(fields) {
 			continue
 		}
-		addr, err := netip.ParseAddr(fields[0])
-		if mac := normalMAC(fields[2]); mac != "" && err == nil && addr.Is4() &&
-			fields[len(fields)-1] != "FAILED" && fields[len(fields)-1] != "INCOMPLETE" {
-			addresses[mac] = addr.String()
+		mac, address := normalMAC(fields[index+1]), usableClientIPv4(nil, fields[0])
+		if mac == "" || address == "" || slices.Contains(fields, "FAILED") || slices.Contains(fields, "INCOMPLETE") {
+			continue
+		}
+		rank := 1
+		if slices.Contains(fields, "REACHABLE") || slices.Contains(fields, "PERMANENT") {
+			rank = 3
+		} else if slices.Contains(fields, "DELAY") || slices.Contains(fields, "PROBE") {
+			rank = 2
+		}
+		if rank > ranks[mac] {
+			addresses[mac], ranks[mac] = address, rank
 		}
 	}
 	return addresses
+}
+
+type hotspotLease struct{ ip, name string }
+
+func hotspotLeases() map[string]hotspotLease {
+	return parseHotspotLeases(statefile.ReadText(hotspotLeaseFile), time.Now().Unix())
+}
+
+func parseHotspotLeases(input string, now int64) map[string]hotspotLease {
+	leases := map[string]hotspotLease{}
+	for line := range strings.SplitSeq(input, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		expires, err := strconv.ParseInt(fields[0], 10, 64)
+		mac, ip := normalMAC(fields[1]), usableClientIPv4(nil, fields[2])
+		if err != nil || (expires != 0 && expires <= now) || mac == "" || ip == "" {
+			continue
+		}
+		name := fields[3]
+		if name == "*" {
+			name = ""
+		}
+		leases[mac] = hotspotLease{ip, name}
+	}
+	return leases
+}
+
+func usableClientIPv4(subnet *net.IPNet, candidates ...string) string {
+	for _, candidate := range candidates {
+		ip, err := netip.ParseAddr(strings.TrimSpace(candidate))
+		if err == nil && ip.Is4() && ip.IsGlobalUnicast() && (subnet == nil || validClientIP(ip, subnet)) {
+			return ip.String()
+		}
+	}
+	return ""
+}
+
+func applyHotspotClientIPs(online []any, subnet *net.IPNet, neighbors map[string]string, leases map[string]hotspotLease) {
+	for _, item := range online {
+		row := asObject(item)
+		mac := normalMAC(stockText(row, "mac"))
+		if mac == "" {
+			continue
+		}
+		address := usableClientIPv4(subnet, neighbors[mac], leases[mac].ip, stockText(row, "ipv4", "ip"))
+		row["ip"], row["ipv4"] = address, address
+	}
 }
 
 func reconcileStations(online, offline []any, stations []string, ips map[string]string) ([]any, []any) {
@@ -314,7 +379,7 @@ func (c *clientSettings) read() map[string]clientPreference {
 			line, branded = strings.CutPrefix(line, "# "+strings.ToUpper(legacyConsolePrefix)+"-Tool ")
 		}
 		mac, record, ok := strings.Cut(line, " ")
-		if !branded || !ok || normalMAC(mac) == "" {
+		if mac = normalMAC(mac); !branded || !ok || mac == "" {
 			continue
 		}
 		var value clientPreference

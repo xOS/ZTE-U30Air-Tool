@@ -70,6 +70,18 @@ func dialNumber(input object) (string, error) {
 	return result, nil
 }
 
+func formatSIMPhoneNumber(raw, country string) string {
+	number := callNumber(raw)
+	if number == "" {
+		return ""
+	}
+	parsed, err := phonenumbers.Parse(number, strings.ToUpper(strings.TrimSpace(country)))
+	if err != nil || !phonenumbers.IsValidNumber(parsed) {
+		return ""
+	}
+	return fmt.Sprintf("+%d %s", parsed.GetCountryCode(), phonenumbers.GetNationalSignificantNumber(parsed))
+}
+
 func dialPhone(ctx context.Context, run commandFunc, number string) error {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()

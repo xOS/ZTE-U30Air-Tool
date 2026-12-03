@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"strconv"
@@ -201,23 +202,32 @@ func (c *volteControl) restore(ctx context.Context, run commandFunc) {
 }
 
 func zteWiFiCallingSubscription(ctx context.Context, run commandFunc, slot int) (string, error) {
+	id, _, err := zteWFCActiveSIM(ctx, run, slot)
+	if err != nil {
+		return "", err
+	}
+	return strconv.Itoa(id), nil
+}
+
+func zteWFCActiveSIM(ctx context.Context, run commandFunc, slot int, extraColumns ...string) (int, map[string]string, error) {
 	out, err := run(ctx, getpropPath, "gsm.sim.state")
 	states := strings.Split(strings.TrimSpace(string(out)), ",")
-	if err != nil || slot >= len(states) || (states[slot] != "LOADED" && states[slot] != "READY") {
-		return "", errVoLTENoSIM
+	if err != nil || slot < 0 || slot >= len(states) || (states[slot] != "LOADED" && states[slot] != "READY") {
+		return 0, nil, errVoLTENoSIM
 	}
 	slotID := strconv.Itoa(slot)
+	columns := append([]string{"_id", "sim_id"}, extraColumns...)
 	out, err = run(ctx, "/system/bin/content", "query", "--uri", "content://telephony/siminfo",
-		"--projection", "_id:sim_id", "--where", "sim_id="+slotID)
-	rows := contentRows(string(out), []string{"_id", "sim_id"})
+		"--projection", strings.Join(columns, ":"), "--where", "sim_id="+slotID)
+	rows := contentRows(string(out), columns)
 	if err != nil || len(rows) != 1 || rows[0]["sim_id"] != slotID {
-		return "", errVoLTENoSIM
+		return 0, nil, errVoLTENoSIM
 	}
 	id, err := strconv.ParseInt(rows[0]["_id"], 10, 32)
 	if err != nil || id < 0 {
-		return "", errVoLTENoSIM
+		return 0, nil, errVoLTENoSIM
 	}
-	return strconv.FormatInt(id, 10), nil
+	return int(id), rows[0], nil
 }
 
 func (u *webUI) zteWiFiCalling(ctx context.Context, input object) (object, error) {
@@ -228,7 +238,8 @@ func (u *webUI) zteWiFiCalling(ctx context.Context, input object) (object, error
 	if err != nil || (slot != 0 && slot != 1) {
 		return nil, errors.New("请选择有效的 SIM 卡槽")
 	}
-	return u.zteWiFiCallingState(ctx, slot, input, false)
+	data, err := u.zteWiFiCallingState(ctx, slot, input, false)
+	return u.withLiveWFCSMS(data), err
 }
 
 func (u *webUI) sampleZTEWiFiCalling(ctx context.Context, slot int) object {
@@ -324,6 +335,7 @@ func (u *webUI) zteWiFiCallingState(ctx context.Context, slot int, input object,
 			}
 			return nil, fmt.Errorf("无法保存 Profile 的 Wi-Fi Calling 设置：%w", err)
 		}
+		u.wfcSMS.refresh()
 	}
 	current, err := zteWiFiCallingSubscription(ctx, run, slot)
 	if err != nil || current != sub {
@@ -361,6 +373,17 @@ func (u *webUI) zteWiFiCallingState(ctx context.Context, slot int, input object,
 	}
 	u.volte.wfcAt[slot], u.volte.wfc[slot] = time.Now(), result
 	return result, nil
+}
+
+func (u *webUI) withLiveWFCSMS(result object) object {
+	if result["enabled"] == true && result["active"] == true && result["wifiConnected"] == true {
+		if live := u.wfcSMS.liveStatus(stockInt(result, "slot"), stockText(result, "subscription")); live != nil {
+			copy := maps.Clone(result)
+			copy["wifiSMS"] = live
+			return copy
+		}
+	}
+	return result
 }
 
 func (u *webUI) loadWiFiCallingPolicies(ctx context.Context, run commandFunc) (map[string]bool, error) {

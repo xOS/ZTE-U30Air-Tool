@@ -42,6 +42,7 @@ var (
 	wifiAddress      = regexp.MustCompile(`\bIP:\s*/?([^,\s]+)`)
 	wifiSecurityType = regexp.MustCompile(`\bSecurity type:\s*(\d+)`)
 	wifiStandard     = regexp.MustCompile(`\bWi-Fi standard:\s*(\d+)`)
+	wifiNetworkID    = regexp.MustCompile(`, Net ID:\s*([0-9]+), Metered hint:`)
 	wifiSavedColumns = regexp.MustCompile(`^\s*(\d+)\s+(.+?)\s+(\S+)\s*$`)
 )
 
@@ -149,6 +150,9 @@ func wifiInfo(output string) map[string]any {
 		case line == "Wifi is not connected":
 			state["connected"] = false
 		case strings.HasPrefix(line, "WifiInfo: "):
+			if match := wifiNetworkID.FindStringSubmatch(line); match != nil && state["networkID"] == nil {
+				state["networkID"] = match[1]
+			}
 			if match := wifiStandard.FindStringSubmatch(line); match != nil {
 				if standard := map[string]string{"1": "旧版 Wi-Fi", "4": "Wi-Fi 4", "5": "Wi-Fi 5", "6": "Wi-Fi 6", "7": "WiGig", "8": "Wi-Fi 7"}[match[1]]; standard != "" {
 					state["standard"] = standard
@@ -177,7 +181,7 @@ func wifiInfo(output string) map[string]any {
 		state["connected"] = false
 	}
 	if state["connected"] != true {
-		for _, key := range []string{"ssid", "frequency", "rssi", "linkSpeed", "ip", "security", "standard"} {
+		for _, key := range []string{"ssid", "networkID", "frequency", "rssi", "linkSpeed", "ip", "security", "standard"} {
 			delete(state, key)
 		}
 	}
@@ -378,15 +382,23 @@ func connectSavedNetwork(ctx context.Context, id string) error {
 		return fmt.Errorf("该网络已不在 Android 的保存列表中")
 	}
 	// B14 IWifiManager.enableNetwork(int, boolean, String) selects the existing profile.
+	if err := b14WifiRequest(ctx, "23", "i32", id, "i32", "1"); err != nil {
+		return fmt.Errorf("无法连接已保存的网络：%w", err)
+	}
+	return nil
+}
+
+func b14WifiRequest(ctx context.Context, transaction string, args ...string) error {
 	framework, err := os.ReadFile("/apex/com.android.wifi/javalib/framework-wifi.jar")
 	if err != nil || fmt.Sprintf("%x", sha256.Sum256(framework)) != "f4a358056dcf9954f2b887546608535fa72996ce4267272b9d90feba5203883c" {
-		return fmt.Errorf("此版本的 Android 重连接口尚未核对")
+		return fmt.Errorf("此版本的 Android 网络接口尚未核对")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	result, err := exec.CommandContext(ctx, "/system/bin/service", "call", "wifi", "23", "i32", id, "i32", "1", "s16", "com.android.shell").Output()
+	command := append([]string{"call", "wifi", transaction}, args...)
+	result, err := exec.CommandContext(ctx, "/system/bin/service", append(command, "s16", "com.android.shell")...).Output()
 	if err != nil || !strings.Contains(string(result), "Parcel(00000000 00000001") {
-		return fmt.Errorf("Android 未接受已保存网络的连接请求")
+		return fmt.Errorf("Android 未接受 Wi-Fi 请求")
 	}
 	return nil
 }
@@ -646,10 +658,34 @@ func (w *Uplink) Route(ctx context.Context, input map[string]any) (map[string]an
 		}
 		return w.Status(ctx, true), nil
 	}
-	if w.Status(ctx, true)["enabled"] != true {
+	current := w.Status(ctx, true)
+	if current["enabled"] != true {
 		return nil, fmt.Errorf("请先开启 Wi-Fi 上联")
 	}
 	switch action {
+	case "disconnect":
+		if current["connected"] == false {
+			return current, nil
+		}
+		ssid, id := jsonvalue.Text(input["ssid"]), jsonvalue.Text(input["networkID"])
+		if current["connected"] != true || ssid == "" || current["ssid"] != ssid || id != "" && current["networkID"] != id {
+			return nil, fmt.Errorf("当前上联网络已变化，请刷新后再试")
+		}
+		if w.station {
+			id = jsonvalue.Text(current["networkID"])
+			// Disable just this saved network so Android can keep Wi-Fi on without
+			// immediately rejoining it. An explicit connect enables it again.
+			if id != "" {
+				if err := b14WifiRequest(ctx, "24", "i32", id); err != nil {
+					return nil, err
+				}
+			} else if err := b14WifiRequest(ctx, "33"); err != nil {
+				return nil, err
+			}
+		} else if err := supplicantUplink(ctx, "DISCONNECT"); err != nil {
+			return nil, err
+		}
+		return w.Status(ctx, true), nil
 	case "scan":
 		if out, err := androidWifi(ctx, "start-scan"); err != nil || strings.Contains(out, "Exception") {
 			return nil, fmt.Errorf("设备无法开始扫描 Wi-Fi")

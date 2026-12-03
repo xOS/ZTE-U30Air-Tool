@@ -7,9 +7,10 @@ import (
 
 func TestWifiUplinkStatus(t *testing.T) {
 	got := wifiInfo("Wifi is enabled\nWifi is connected to \"测试网络\"\n" +
-		"WifiInfo: SSID: \"测试网络\", IP: /192.168.7.5, RSSI: -61, Link speed: 433Mbps, Frequency: 5180MHz\n")
+		"WifiInfo: SSID: \"测试网络\", IP: /192.168.7.5, RSSI: -61, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 19, Metered hint: false\n" +
+		"WifiInfo: SSID: <unknown ssid>, Net ID: -1, Metered hint: false\n")
 	want := map[string]any{"enabled": true, "connected": true, "ssid": "测试网络", "ip": "192.168.7.5",
-		"rssi": -61, "linkSpeed": 433, "frequency": 5180}
+		"rssi": -61, "linkSpeed": 433, "frequency": 5180, "networkID": "19"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("status = %#v, want %#v", got, want)
 	}
@@ -18,10 +19,10 @@ func TestWifiUplinkStatus(t *testing.T) {
 func TestWifiUplinkDoesNotExposeStaleDetailsWhenDisconnected(t *testing.T) {
 	for _, output := range []string{
 		"Wifi is disabled\nWifi is connected to \"Old AP\"\nWifiInfo: RSSI: -60, Frequency: 5180MHz",
-		"Wifi is enabled\nWifi is not connected\nWifiInfo: RSSI: -60, Frequency: 5180MHz",
+		"Wifi is enabled\nWifi is not connected\nWifiInfo: RSSI: -60, Frequency: 5180MHz, Net ID: 19, Metered hint: false",
 	} {
 		state := wifiInfo(output)
-		if state["connected"] != false || state["ssid"] != nil || state["frequency"] != nil || state["rssi"] != nil {
+		if state["connected"] != false || state["ssid"] != nil || state["frequency"] != nil || state["rssi"] != nil || state["networkID"] != nil {
 			t.Fatalf("stale connection state: %v", state)
 		}
 	}

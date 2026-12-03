@@ -162,6 +162,9 @@ func Run() {
 	ui.simDataPath = filepath.Join(*dir, "sim-data.json")
 	ui.lpacPath = filepath.Join(filepath.Dir(executable), "lpac")
 	ui.wfcTunnelPath = filepath.Join(filepath.Dir(executable), "zte-wfc-tunnel.jar")
+	ui.wfcSMS.engine = filepath.Join(filepath.Dir(executable), "zte-ims-sms")
+	ui.wfcSMS.directory = filepath.Join(*dir, "wfc-sms")
+	ui.wfcSMS.wake = make(chan struct{}, 1)
 	ui.volte.path = filepath.Join(*dir, "volte.json")
 	var androidTuningConfig commandFunc
 	if zteB14 {
@@ -187,6 +190,7 @@ func Run() {
 	smsCtx, cancelSMS := context.WithCancel(context.Background())
 	defer cancelSMS()
 	var repeaterWorker sync.WaitGroup
+	var wfcSMSWorker sync.WaitGroup
 	if ui.zteB14Station && zteRelayListen != nil {
 		repeaterWorker.Go(func() { ui.keepZTERepeater(smsCtx) })
 	}
@@ -194,6 +198,8 @@ func Run() {
 		go ui.followZTESystemWiFi(smsCtx)
 	}
 	if zteB14 {
+		wfcSMSWorker.Go(func() { ui.runWFCSMS(smsCtx) })
+		go ui.recoverZTEESIMAtBoot(smsCtx)
 		go ui.keepZTEWiredADB(smsCtx)
 		// The vendor's late boot services can restore their own TCP defaults.
 		go func() {
@@ -261,6 +267,7 @@ func Run() {
 		log.Print(err)
 	}
 	cancelSMS()
+	wfcSMSWorker.Wait()
 	repeaterWorker.Wait()
 	if ui.zteB14Station {
 		ui.repeater.mu.Lock()

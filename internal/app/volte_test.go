@@ -3,10 +3,14 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"local/zte-u30air-tool/internal/statefile"
 )
 
 func TestVoLTEPolicyDefaultsOnAndPreservesExplicitOff(t *testing.T) {
@@ -167,5 +171,143 @@ func TestZTEWiFiCallingKeepsExplicitProfileSettingsAndDefaultsOff(t *testing.T) 
 	if err != nil || !policy[zteSIMKey("89123456789000000001")] || policy[zteSIMKey("89123456789000000002")] ||
 		policy[zteSIMKey("89123456789000000003")] {
 		t.Fatalf("incorrect migrated profile settings: %v, %v", policy, err)
+	}
+}
+
+func TestZTEWiFiCallingLiveSMSEvidence(t *testing.T) {
+	profile := wfcSMSProfile{slot: 1, subscription: 4, key: "active-profile"}
+	process := &wfcSMSProcess{profile: profile, pending: map[string]chan wfcSMSEvent{"submit-1": make(chan wfcSMSEvent, 1)}}
+	ui := &webUI{wfcSMS: zteWFCSMS{profile: profile, process: process}}
+	state := object{"slot": 1, "subscription": "4", "active": true, "enabled": true, "wifiConnected": true}
+	now := time.Now()
+	sample := func() object { return asObject(ui.withLiveWFCSMS(state)["wifiSMS"]) }
+	apply := func(event wfcSMSEvent) { ui.wfcSMS.applyLiveEvent(process, event, now) }
+	apply(wfcSMSEvent{Kind: "state", Attempt: 1, State: "connecting", Tunnel: true})
+	if got := sample(); got["tunnel"] != true || got["registered"] != false || got["receivedAt"] != nil {
+		t.Fatalf("a tunnel alone cannot verify registration or delivery: %v", got)
+	}
+	apply(wfcSMSEvent{Kind: "state", Attempt: 1, State: "ready", Tunnel: true})
+	apply(wfcSMSEvent{Kind: "received", Attempt: 1})
+	apply(wfcSMSEvent{Kind: "result", Attempt: 1, ID: "prior", State: "sent"})
+	if got := sample(); got["receivedAt"] != now.UnixMilli() || got["sendState"] != "sent" || state["wifiSMS"] != nil {
+		t.Fatalf("inbox evidence or accepted send missing, or cached state mutated: %v", got)
+	}
+	apply(wfcSMSEvent{Kind: "delivery", Attempt: 1, ID: "submit-1", State: "delivered"})
+	apply(wfcSMSEvent{Kind: "result", Attempt: 1, ID: "submit-1", State: "sent"})
+	if got := sample(); got["sendState"] != "delivered" {
+		t.Fatalf("an early delivery receipt was overwritten by acceptance: %v", got)
+	}
+	state["wifiConnected"] = false
+	if got := sample(); got != nil {
+		t.Fatalf("a disconnected Wi-Fi network showed live SMS evidence: %v", got)
+	}
+	state["wifiConnected"], state["subscription"] = true, "5"
+	if got := sample(); got != nil {
+		t.Fatalf("a different subscription inherited live SMS evidence: %v", got)
+	}
+	state["subscription"] = "4"
+	process.live.heartbeat = now.Add(-wfcSMSHeartbeatLimit - time.Second)
+	if got := sample(); got["state"] != "checking" || got["registered"] != nil || got["receivedAt"] != nil {
+		t.Fatalf("a stale engine still looked live: %v", got)
+	}
+	apply(wfcSMSEvent{Kind: "state", Attempt: 2, State: "ready", Tunnel: true})
+	apply(wfcSMSEvent{Kind: "received", Attempt: 1})
+	if got := sample(); got["receivedAt"] != int64(0) || got["sendState"] != "" {
+		t.Fatalf("a new connection inherited the previous connection's results: %v", got)
+	}
+}
+
+func TestZTEESIMRequiresFreshModemAndAndroidProfile(t *testing.T) {
+	const target = "8912345678900000001"
+	const previous = "8912345678900000002"
+	for _, tc := range []struct {
+		name, state, android, modem string
+		matched, locked             bool
+	}{
+		{"same profile", "LOADED", target, target, true, false},
+		{"modem adds BCD padding", "LOADED", target, target + "F", true, false},
+		{"stale Android subscription", "LOADED", previous, target, false, false},
+		{"stale modem", "READY", target, previous, false, false},
+		{"missing SIM", "ABSENT", target, target, false, false},
+		{"SIM PIN required", "PIN_REQUIRED", "", target, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(_ context.Context, tool string, args ...string) ([]byte, error) {
+				switch tool {
+				case getpropPath:
+					return []byte(tc.state + ",ABSENT\n"), nil
+				case "/system/bin/content":
+					return fmt.Appendf(nil, "Row: 0 icc_id=%s", tc.android), nil
+				case "/system/bin/service":
+					if args[len(args)-1] != "sendAt 0 AT+CCID" {
+						t.Fatalf("unexpected modem command: %v", args)
+					}
+					answer := "+CCID: \"" + tc.modem + "\"\r\nOK"
+					parcel := fmt.Appendf(nil, "Result: Parcel(00000000 %08x", len(answer))
+					for i := 0; i < len(answer); i += 2 {
+						word := uint32(answer[i])
+						if i+1 < len(answer) {
+							word |= uint32(answer[i+1]) << 16
+						}
+						parcel = fmt.Appendf(parcel, " %08x", word)
+					}
+					return append(parcel, ')'), nil
+				}
+				return nil, fmt.Errorf("unexpected tool %s", tool)
+			}
+			matched, locked := zteESIMSubscriptionMatches(context.Background(), run, 0, target)
+			if matched != tc.matched || locked != tc.locked {
+				t.Fatalf("matched=%t locked=%t, want %t %t", matched, locked, tc.matched, tc.locked)
+			}
+		})
+	}
+}
+
+func TestZTEESIMRestoresDefaultSIMSelection(t *testing.T) {
+	settings := map[string]string{"multi_sim_data_call": "2", "multi_sim_voice_call": "2", "multi_sim_sms": "2"}
+	run := func(_ context.Context, tool string, args ...string) ([]byte, error) {
+		switch tool {
+		case settingsPath:
+			return []byte(settings[args[2]]), nil
+		case "/system/bin/service":
+			if args[1] != "isub" {
+				t.Fatalf("unexpected Binder service: %v", args)
+			}
+			for _, pref := range zteESIMDefaultSettings {
+				if args[2] == pref.transaction {
+					settings[pref.setting] = args[4]
+					return []byte("Result: Parcel(00000000    '....')"), nil
+				}
+			}
+		}
+		return nil, fmt.Errorf("unexpected command: %s %v", tool, args)
+	}
+	if err := restoreZTEESIMDefaults(context.Background(), run, "11", "15", [3]string{"11", "-1", "2"}); err != nil {
+		t.Fatal(err)
+	}
+	if settings["multi_sim_data_call"] != "15" || settings["multi_sim_voice_call"] != "-1" || settings["multi_sim_sms"] != "2" {
+		t.Fatalf("selected slot or independent defaults were not restored: %#v", settings)
+	}
+}
+
+func TestZTEESIMRecoveryTracksOnlyManagedSlots(t *testing.T) {
+	ui := &webUI{simDataPath: filepath.Join(t.TempDir(), "sim-data.json")}
+	if err := ui.rememberZTEESIM(0, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := ui.rememberZTEESIM(1, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := ui.rememberZTEESIM(0, false); err != nil {
+		t.Fatal(err)
+	}
+	var slots [2]bool
+	if err := statefile.ReadJSON(ui.simDataPath+".esim-slots", &slots); err != nil || slots != [2]bool{false, true} {
+		t.Fatalf("managed slots = %v, %v", slots, err)
+	}
+	for _, state := range []string{"READY", "LOADED", "PIN_REQUIRED", "PUK_REQUIRED", "UNKNOWN", ""} {
+		if zteESIMMissing(state) {
+			t.Fatalf("automatic recovery should not treat %q as missing", state)
+		}
 	}
 }

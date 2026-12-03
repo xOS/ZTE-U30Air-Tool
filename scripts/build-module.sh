@@ -67,6 +67,7 @@ javac --release 11 -classpath "$android_jar" -d "$work/wfc-classes" "$root/inter
 jar cf "$work/wfc-classes.jar" -C "$work/wfc-classes" .
 java -cp "$d8_jar" com.android.tools.r8.D8 --min-api 33 --lib "$android_jar" \
   --output "$package/bin/zte-wfc-tunnel.jar" "$work/wfc-classes.jar"
+sh "$root/scripts/build-ims-sms.sh" "$root/internal/app/platform/zte-wfc/engine" "$work" "$package" "$cache"
 
 cd "$root"
 GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' \

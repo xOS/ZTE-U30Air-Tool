@@ -1344,9 +1344,82 @@ html, body { background: var(--canvas); }
   gap: 4px;
   padding-block: 7px;
 }
-.zte-overview-quick .zte-uptime { font-size: clamp(16px, calc(8cqi + 4px), 32px); }
+.zte-overview-quick :is(.zte-uptime, .zte-rate-grid) {
+  margin-block: auto;
+  text-align: center;
+}
+.zte-overview-quick .zte-uptime {
+  font-size: clamp(18px, calc(9cqi + 5px), 36px);
+  line-height: 1.25;
+}
 .zte-overview-quick .zte-rate { gap: 2px; font-size: clamp(12px, 4.2cqi, 16px); line-height: 1.25; }
-.zte-overview-quick .zte-rate-value { font-size: clamp(11px, calc(9cqi - 3px), 28px); }
+.zte-overview-quick .zte-rate-value {
+  justify-content: center;
+  font-size: clamp(11px, calc(9cqi - 3px), 28px);
+}
+.zte-uptime-main {
+  margin-block: auto;
+  text-align: center;
+}
+.zte-uptime-days {
+  display: block;
+  color: var(--muted);
+  font-size: clamp(12px, 6cqi, 20px);
+  font-weight: 630;
+  line-height: 1.2;
+}
+.zte-uptime-days:empty { display: none; }
+.zte-overview-power {
+  --uptime-action-size: clamp(28px, 17cqi, 48px);
+  --uptime-action-gap: clamp(4px, calc(9cqi - 6.5px), 13px);
+  --uptime-readout-size: clamp(14px, calc(.24 * (100cqi + 18px - 2 * (var(--uptime-action-size) + var(--uptime-action-gap)))), 48px);
+  display: grid;
+  grid-template-columns: auto minmax(0, max-content) auto;
+  justify-content: center;
+  align-items: center;
+  gap: var(--uptime-action-gap);
+  margin-inline: -9px;
+}
+.zte-overview-power > button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.zte-uptime-link {
+  grid-template-columns: minmax(0, 1fr);
+  min-inline-size: 0;
+}
+.zte-overview-quick .zte-uptime-link > .zte-uptime {
+  font-size: var(--uptime-readout-size);
+  letter-spacing: -.04em;
+  line-height: 1.14;
+  white-space: nowrap;
+}
+.zte-overview-power > [data-overview-power] {
+  inline-size: var(--uptime-action-size);
+  aspect-ratio: 1;
+  border-radius: 50%;
+}
+.zte-overview-power > [data-overview-power]:disabled { opacity: .55; cursor: default; }
+.zte-overview-power > [data-overview-power="reboot"] { --glyph-foreground: var(--action-accent); }
+.zte-overview-power > [data-overview-power="shutdown"] { --glyph-foreground: var(--red); }
+.zte-overview-power .icon { inline-size: var(--uptime-readout-size); block-size: var(--uptime-readout-size); }
+.zte-overview-power > button:focus-visible {
+  outline: 2px solid var(--glyph-foreground, var(--primary));
+  outline-offset: 1px;
+}
+.zte-overview-power-status {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.zte-overview-power-status:empty { display: none; }
 .zte-load-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .zte-load-summary .zte-chart-metric { gap: 2px; }
 .zte-load-summary .zte-gauge { width: 45px; }
@@ -1510,6 +1583,11 @@ html, body { background: var(--canvas); }
   min-width: 0;
 }
 .zte-live-reading strong { font-size: 13px; overflow-wrap: anywhere; }
+.zte-base-station-readings {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 6px;
+}
+.zte-base-station-readings .zte-live-reading { gap: 2px; }
 .zte-quota {
   align-content: start;
   gap: 6px;
@@ -2562,17 +2640,63 @@ aside > #zte-wifi-qr {
 .zte-call-elapsed:empty { display: none; }
 #app .zte-call-session .zte-call-hangup { color: #fff; background: #df1111; }
 
+/* SIM inventory, profile actions and radio controls each have their own rows. */
+.zte-sim-layout { display: grid; gap: 18px; }
+.zte-sim-overview, .zte-sim-profile-controls { display: grid; gap: 10px; min-inline-size: 0; }
+.zte-sim-overview-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.zte-sim-summary { margin: 0; font-size: 13px; font-weight: 650; line-height: 1.55; }
+.zte-sim-counts:not([hidden]) { display: flex; flex-wrap: wrap; gap: 6px; }
+.zte-sim-counts > span {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface-low);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.zte-sim-layout :is(.zte-sim-inventory-notice, .zte-sim-operation, .zte-sim-overview > .hint, .zte-sim-airplane p) {
+  display: block;
+  min-inline-size: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.zte-sim-layout :is(.zte-sim-summary, .zte-sim-inventory-notice, .zte-sim-operation):empty { display: none; }
+.zte-sim-profile-controls > .field-note { margin: 0; }
+.zte-sim-profile-controls .advanced-fields { gap: 10px 16px; }
+.zte-sim-profile-controls .advanced-fields > .field { margin: 0; }
+.zte-sim-profile-controls > .advanced-actions { margin: 2px 0 0; }
+.zte-sim-wfc, .zte-sim-airplane {
+  min-inline-size: 0;
+  margin-block-start: 10px;
+  padding-block-start: 14px;
+  border-block-start: 1px solid var(--outline-variant);
+}
+.zte-sim-wfc > .advanced-content { padding-inline: 0; padding-block-end: 0; }
+.zte-sim-layout .zte-switch-row h3 { margin: 0; font-size: 14px; line-height: 1.45; }
+.zte-sim-airplane p { margin-block-start: 3px; }
+
 .zte-wfc-badge {
+  display: inline-flex;
+  vertical-align: middle;
   margin-inline-start: .45em;
   white-space: nowrap;
   font-size: .82em;
   font-weight: 650;
   color: var(--red, #f33);
 }
-.zte-wfc-badge[data-state="ready"] { color: var(--green, #00c951); }
 .zte-wfc-progress {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   list-style: none;
   padding: 0;
   margin: 4px 0 10px;
@@ -2591,7 +2715,7 @@ aside > #zte-wifi-qr {
   inset: 3px auto auto 50%;
   width: 100%;
   height: 2px;
-  background: var(--step-color);
+  background: var(--outline-variant, #dfe6ee);
 }
 .zte-wfc-progress li:last-child::before { display: none; }
 .zte-wfc-progress li::after {
@@ -2605,18 +2729,18 @@ aside > #zte-wifi-qr {
 }
 .zte-wfc-progress li[data-state="ready"] { --step-color: var(--green, #00c951); }
 .zte-wfc-progress li[data-state="unavailable"] { --step-color: var(--red, #f33); }
-.zte-wfc-progress li[data-state="unavailable"]::before { background: var(--outline-variant, #dfe6ee); }
+.zte-wfc-progress li[data-state="waiting"] { --step-color: #b05f04; }
 .zte-wfc-progress small {
   display: block;
   margin-top: 2px;
   font-size: .9em;
 }
-.zte-wfc-progress li:is([data-state="ready"],[data-state="unavailable"]) small { color: var(--step-color); }
-
-.zte-wfc-badge {
-  display: inline-flex;
-  vertical-align: middle;
+.zte-wfc-progress li:not([data-state="idle"]) small { color: var(--step-color); }
+@media (max-width: 600px) {
+  .zte-wfc-progress { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 10px; }
+  .zte-wfc-progress li:nth-child(3)::before { display: none; }
 }
+
 .zte-wfc-badge > svg { width: 1.2em; height: 1.2em; }
 .page-heading h1 > svg[data-glyph="sim"] {
   width: .85em;
@@ -2627,7 +2751,7 @@ aside > #zte-wifi-qr {
 }
 
 #app .zte-wfc-badge[data-state="ready"] { color: var(--green, #00c951); }
-#app .zte-wfc-badge[data-state="unavailable"] { color: var(--red, #ff0000); }
+#app .zte-wfc-badge[data-state="waiting"] { color: #b05f04; }
 #app .zte-wfc-badge > svg[data-glyph="wifi-calling"] { color: inherit; stroke: currentColor; }
 [data-zte-settings] {
   --settings-gap: 12px;

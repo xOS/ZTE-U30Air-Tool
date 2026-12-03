@@ -19,6 +19,28 @@ import (
 	"local/zte-u30air-tool/internal/statefile"
 )
 
+func TestDevicePowerCommandRequiresConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		input object
+		want  string
+	}{
+		{object{"action": "reboot"}, ""},
+		{object{"action": "shutdown", "confirmed": "true"}, ""},
+		{object{"action": "unknown", "confirmed": true}, ""},
+		{object{"action": "reboot", "confirmed": true}, "/system/bin/reboot"},
+		{object{"action": "shutdown", "confirmed": true}, "/system/bin/svc power shutdown"},
+	} {
+		var command string
+		result, err := requestDevicePower(t.Context(), func(_ context.Context, executable string, args ...string) ([]byte, error) {
+			command = strings.Join(append([]string{executable}, args...), " ")
+			return nil, nil
+		}, tc.input)
+		if command != tc.want || (err == nil) != (tc.want != "") || (result["accepted"] == true) != (tc.want != "") {
+			t.Fatalf("input %v ran %q, got %v (%v), want %q", tc.input, command, result, err, tc.want)
+		}
+	}
+}
+
 func TestOTAProtectionDefaultAndRestore(t *testing.T) {
 	control := otaControl{path: filepath.Join(t.TempDir(), "policy.json")}
 	setting, service := "null", "running"

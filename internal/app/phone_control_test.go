@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -83,6 +84,32 @@ func TestPhoneRegionsDefaultsToSIM(t *testing.T) {
 		!slices.Contains(regions, dialRegion{ISO: "CN", Code: 86}) ||
 		!slices.Contains(regions, dialRegion{ISO: "GB", Code: 44}) {
 		t.Fatal("SIM region or international calling codes unavailable")
+	}
+}
+
+func TestZTESIMPhoneNumbersByICCID(t *testing.T) {
+	const query = "icc_id:iso_country_code:phone_number_source_carrier:number:phone_number_source_ims"
+	raw := strings.Join([]string{
+		"Row: 0 icc_id=8900000000000000001, iso_country_code=gb, phone_number_source_carrier=NULL, number=020 7946 0123, phone_number_source_ims=",
+		"Row: 1 icc_id=890000000000000000a, iso_country_code=cn, phone_number_source_carrier=, number=, phone_number_source_ims=+1 (202) 555-0123",
+		"Row: 2 icc_id=8900000000000000003, iso_country_code=it, phone_number_source_carrier=02 1234 5678, number=02 1234 5679, phone_number_source_ims=",
+		"Row: 3 icc_id=8900000000000000004, iso_country_code=, phone_number_source_carrier=, number=020 7946 0123, phone_number_source_ims=",
+		"Row: 4 icc_id=8900000000000000005, iso_country_code=cn, phone_number_source_carrier=, number=10086, phone_number_source_ims=",
+	}, "\n")
+	got := zteSIMPhoneNumbers(t.Context(), func(_ context.Context, command string, args ...string) ([]byte, error) {
+		if command != "/system/bin/content" ||
+			!slices.Equal(args, []string{"query", "--uri", "content://telephony/siminfo", "--projection", query}) {
+			t.Fatalf("unexpected SIM number query: %s %v", command, args)
+		}
+		return []byte(raw), nil
+	})
+	want := map[string]string{
+		"8900000000000000001": "+44 2079460123",
+		"890000000000000000A": "+1 2025550123",
+		"8900000000000000003": "+39 0212345678",
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("SIM numbers = %v; want %v", got, want)
 	}
 }
 

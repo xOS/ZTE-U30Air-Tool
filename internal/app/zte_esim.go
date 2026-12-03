@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -19,6 +20,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"local/zte-u30air-tool/internal/statefile"
 )
 
 const zteISDR = "A0000005591010FFFFFFFF8900000100"
@@ -150,7 +153,7 @@ func (u *webUI) esim(ctx context.Context, input object) (object, error) {
 	action, host := stockText(input, "action"), ""
 	var args []string
 	switch action {
-	case "", "list":
+	case "", "list", "recover":
 	case "download":
 		code := stockText(input, "activationCode")
 		fields := strings.Split(strings.TrimPrefix(code, "LPA:"), "$")
@@ -197,32 +200,159 @@ func (u *webUI) esim(ctx context.Context, input object) (object, error) {
 	if reading {
 		return u.esimInventory(ctx, slot), nil
 	}
+	if action == "recover" {
+		defer u.beginESIMChange(slot)()
+		return u.recoverZTEESIM(ctx, slot)
+	}
 	aid, eid := stockText(input, "aid"), stockText(input, "eid")
 	if !slices.Contains(zteESIMAIDs, aid) || !esimEID.MatchString(eid) {
 		return nil, fmt.Errorf("请选择有效的 EID")
 	}
-	actual := u.waitESIMEID(ctx, slot, aid)
-	if actual == "" {
-		return nil, fmt.Errorf("卡片管理接口暂未就绪，请稍候再试")
-	}
-	if actual != eid {
-		return nil, fmt.Errorf("卡片 EID 已变化，请刷新列表后重试")
-	}
 	current := zteActiveICCID(ctx, u.runner(), slot)
-	if action == "enable" || action == "disable" && strings.EqualFold(current, args[2]) {
-		u.esimChanging.Store(true)
-		u.invalidateZTESubscription()
-		defer func() {
-			u.invalidateZTESubscription()
-			u.esimChanging.Store(false)
-		}()
-		result, err := u.changeActiveESIM(ctx, slot, aid, eid, current, args)
-		if err == nil {
-			result["iccid"] = zteActiveICCID(ctx, u.runner(), slot)
+	changing := action == "enable" || action == "disable" && sameZTEESIMICCID(current, args[2])
+	if changing {
+		defer u.beginESIMChange(slot)()
+		if action == "enable" && zteESIMMissing(zteESIMSlotState(ctx, u.runner(), slot)) {
+			if _, err := u.recoverZTEESIM(ctx, slot); err != nil {
+				return nil, err
+			}
+			current = zteActiveICCID(ctx, u.runner(), slot)
 		}
-		return result, err
+	}
+	aid = u.resolveESIMAID(ctx, slot, aid, eid, 55*time.Second)
+	if aid == "" {
+		return nil, fmt.Errorf("暂未读到所选 EID，请刷新列表后再试")
+	}
+	if changing {
+		return u.changeActiveESIM(ctx, slot, aid, eid, current, args)
 	}
 	return u.runESIM(ctx, slot, aid, host, args)
+}
+
+func (u *webUI) beginESIMChange(slot int) func() {
+	u.simDataMu.Lock()
+	u.esimChanging.Store(true)
+	u.simDataMu.Unlock()
+	u.invalidateZTESubscription()
+	if u.wfcSMS.ownsRegistration(slot) {
+		u.wfcSMS.stop()
+	}
+	return func() {
+		u.invalidateZTESubscription()
+		u.esimChanging.Store(false)
+		u.wfcSMS.refresh()
+	}
+}
+
+func zteESIMMissing(state string) bool {
+	return state == "ABSENT" || state == "NOT_READY" || state == "CARD_IO_ERROR"
+}
+
+// Only a known eUICC slot is eligible for the one-time boot recovery.
+func (u *webUI) rememberZTEESIM(slot int, known bool) error {
+	if u.simDataPath == "" {
+		return nil
+	}
+	path := u.simDataPath + ".esim-slots"
+	var slots [2]bool
+	if err := statefile.ReadJSON(path, &slots); err != nil || slots[slot] == known {
+		return err
+	}
+	slots[slot] = known
+	return statefile.SaveJSON(path, slots)
+}
+
+func (u *webUI) recoverZTEESIMAtBoot(ctx context.Context) {
+	var slots [2]bool
+	if u.simDataPath == "" || statefile.ReadJSON(u.simDataPath+".esim-slots", &slots) != nil || !slices.Contains(slots[:], true) {
+		return
+	}
+	timer := time.NewTimer(18 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+	}
+	run := u.runner()
+	if !zteESIMSettingIs(ctx, run, "mobile_data", "0") || !zteESIMSettingIs(ctx, run, "airplane_mode_on", "0") {
+		return
+	}
+	dataSub, err := run(ctx, settingsPath, "get", "global", "multi_sim_data_call")
+	if err != nil {
+		return
+	}
+	if sub, err := strconv.Atoi(strings.TrimSpace(string(dataSub))); err == nil && sub >= 0 {
+		out, err := run(ctx, settingsPath, "get", "global", "mobile_data"+strconv.Itoa(sub))
+		if value := strings.TrimSpace(string(out)); err != nil || (value != "0" && value != "null") {
+			return
+		}
+	}
+	for slot, known := range slots {
+		if known && zteESIMMissing(zteESIMSlotState(ctx, run, slot)) {
+			id, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+			boot := strings.TrimSpace(string(id))
+			var attempted string
+			marker := u.simDataPath + ".esim-recovery-boot"
+			if err != nil || boot == "" || statefile.ReadJSON(marker, &attempted) != nil || boot == attempted ||
+				statefile.SaveJSON(marker, boot) != nil {
+				return
+			}
+			_, _ = u.esim(ctx, object{"action": "recover", "slot": slot})
+			return
+		}
+	}
+}
+
+func zteESIMSettingIs(ctx context.Context, run commandFunc, key, value string) bool {
+	out, err := run(ctx, settingsPath, "get", "global", key)
+	return err == nil && strings.TrimSpace(string(out)) == value
+}
+
+func (u *webUI) recoverZTEESIM(ctx context.Context, slot int) (object, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 85*time.Second)
+	defer cancel()
+	run := u.runner()
+	var iccid string
+	var locked bool
+	verify := func(ctx context.Context) bool {
+		switch zteESIMSlotState(ctx, run, slot) {
+		case "READY", "LOADED":
+			iccid = zteActiveICCID(ctx, run, slot)
+		case "PIN_REQUIRED":
+			iccid = zteESIMModemICCID(ctx, run, slot)
+		default:
+			return false
+		}
+		var matched bool
+		matched, locked = zteESIMSubscriptionMatches(ctx, run, slot, iccid)
+		return matched
+	}
+	if !verify(ctx) {
+		if !zteESIMMissing(zteESIMSlotState(ctx, run, slot)) {
+			return nil, fmt.Errorf("SIM 状态正在变化，请稍后再试")
+		}
+		defaults := readZTEESIMDefaults(ctx, run)
+		if err := zteReloadESIMRadio(ctx, run, slot); err != nil {
+			return nil, err
+		}
+		recovered := waitZTEESIMStable(ctx, 65*time.Second, verify)
+		if err := restoreZTEESIMDefaults(ctx, run, "", "", defaults); err != nil && recovered {
+			return object{"active": true, "iccid": iccid, "simLocked": locked, "notice": err.Error()}, nil
+		}
+		if !recovered {
+			return nil, fmt.Errorf("基带已重新初始化，仍未识别所选卡槽")
+		}
+	}
+	for _, aid := range zteESIMAIDs {
+		if u.readESIMEID(ctx, slot, aid) != "" {
+			if err := u.rememberZTEESIM(slot, true); err != nil {
+				return object{"active": true, "iccid": iccid, "simLocked": locked, "notice": "SIM 已识别，但无法保存开机恢复记录"}, nil
+			}
+			break
+		}
+	}
+	return object{"active": true, "iccid": iccid, "simLocked": locked}, nil
 }
 
 func (u *webUI) invalidateZTESubscription() {
@@ -247,21 +377,23 @@ func (u *webUI) invalidateZTESubscription() {
 	u.live.mu.Unlock()
 }
 
-func (u *webUI) changeActiveESIM(ctx context.Context, slot int, aid, eid, previous string, args []string) (object, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 75*time.Second)
+func (u *webUI) changeActiveESIM(ctx context.Context, slot int, aid, eid, previous string, args []string) (result object, changeErr error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 155*time.Second)
 	defer cancel()
 	run := u.runner()
 	enable := args[1] == "enable"
 	selected := args[2]
-	active := func(ctx context.Context, id string) bool {
-		if id == "" || !strings.EqualFold(zteActiveICCID(ctx, run, slot), id) {
-			return false
-		}
-		_, err := zteWiFiCallingSubscription(ctx, run, slot)
-		return err == nil
+	active := func(ctx context.Context, id string) (bool, bool) {
+		return zteESIMSubscriptionMatches(ctx, run, slot, id)
 	}
-	if enable && active(ctx, selected) {
-		return object{"applied": true, "active": true}, nil
+	if enable {
+		if matched, locked := active(ctx, selected); matched {
+			result := object{"applied": true, "active": true, "simLocked": locked, "iccid": selected}
+			if err := u.rememberZTEESIM(slot, true); err != nil {
+				result["notice"] = "SIM 已识别，但无法保存开机恢复记录"
+			}
+			return result, nil
+		}
 	}
 	airplane, err := run(ctx, settingsPath, "get", "global", "airplane_mode_on")
 	if err != nil || strings.TrimSpace(string(airplane)) != "0" {
@@ -272,85 +404,258 @@ func (u *webUI) changeActiveESIM(ctx context.Context, slot int, aid, eid, previo
 	}
 	var oldAid, oldEID string
 	if previous != "" {
-		inventory := u.esimInventory(ctx, slot)
-		oldEID = stockText(inventory, "activeEid")
-		cards, _ := inventory["cards"].([]object)
-		for _, card := range cards {
-			if oldEID != "" && stockText(card, "eid") == oldEID {
-				oldAid = stockText(card, "aid")
-				break
-			}
-		}
+		oldAid, oldEID = u.locateActiveESIM(ctx, slot, aid, eid, previous)
 		if oldAid == "" {
 			return nil, fmt.Errorf("无法确认原 Profile 所属的 EID，请刷新列表后再试")
 		}
 	}
+	if enable {
+		if err := u.rememberZTEESIM(slot, true); err != nil {
+			return nil, fmt.Errorf("无法保存 SIM 恢复记录：%w", err)
+		}
+	}
+	previousSub, _ := zteWiFiCallingSubscription(ctx, run, slot)
+	defaults := readZTEESIMDefaults(ctx, run)
+	defer func() {
+		restore, stop := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
+		defer stop()
+		currentSub, _ := zteWiFiCallingSubscription(restore, run, slot)
+		if err := restoreZTEESIMDefaults(restore, run, previousSub, currentSub, defaults); err != nil {
+			if changeErr != nil {
+				changeErr = errors.Join(changeErr, err)
+			} else {
+				result["notice"] = err.Error()
+			}
+		}
+	}()
+	// The eUICC can apply the write even when the response is lost. Read its
+	// state before restarting the modem, and never repeat an ambiguous write.
+	_, operationErr := u.runESIM(ctx, slot, aid, "", args)
+	wanted := "enabled"
+	if !enable {
+		wanted = "disabled"
+	}
+	cardState := u.esimProfileState(ctx, slot, aid, selected)
+	var current string
+	var locked bool
 	verify := func(ctx context.Context) bool {
 		if enable {
-			return active(ctx, selected)
+			matched, simLocked := active(ctx, selected)
+			current, locked = selected, simLocked
+			return matched
 		}
-		return !strings.EqualFold(zteActiveICCID(ctx, run, slot), previous)
+		current = zteActiveICCID(ctx, run, slot)
+		if current != "" && !sameZTEESIMICCID(current, previous) {
+			matched, simLocked := active(ctx, current)
+			locked = simLocked
+			return matched
+		}
+		// An explicitly disabled last profile naturally leaves the slot empty.
+		return cardState == wanted && current == "" && zteESIMSlotState(ctx, run, slot) == "ABSENT"
 	}
-	_, operationErr := u.runESIM(ctx, slot, aid, "", args)
-	if operationErr == nil && !verify(ctx) {
-		operationErr = zteReloadESIMRadio(ctx, run, slot)
-	}
-	if operationErr == nil && zteWait(ctx, 22*time.Second, func(ctx context.Context) bool {
-		return verify(ctx) && (!enable || u.readESIMEID(ctx, slot, aid) == eid)
-	}) {
-		return object{"applied": true, "active": enable}, nil
+	if cardState == "" || cardState == wanted {
+		if waitZTEESIMStable(ctx, 3*time.Second, verify) ||
+			(zteReloadESIMRadio(ctx, run, slot) == nil && waitZTEESIMStable(ctx, 65*time.Second, verify)) {
+			// On B14, Android can publish LOADED well before the card opens its
+			// management channels again. Keep the transaction open through that gap.
+			managementReady := !enable || u.resolveESIMAID(ctx, slot, aid, eid, 55*time.Second) != ""
+			if waitZTEESIMStable(ctx, 3*time.Second, verify) {
+				result := object{"applied": true, "active": enable, "simLocked": locked, "iccid": current}
+				if !managementReady {
+					result["notice"] = "SIM 已识别，eUICC 管理通道仍在恢复，请稍候再切换"
+				}
+				if !enable && current == "" {
+					if err := u.rememberZTEESIM(slot, false); err != nil {
+						result["notice"] = "Profile 已停用，但无法清除开机恢复记录"
+					}
+				}
+				return result, nil
+			}
+		}
 	}
 	if oldAid != "" {
-		restore, stop := context.WithTimeout(context.WithoutCancel(ctx), 26*time.Second)
+		restore, stop := context.WithTimeout(context.WithoutCancel(ctx), 115*time.Second)
 		defer stop()
-		if u.readESIMEID(restore, slot, oldAid) == oldEID {
-			_, err := u.runESIM(restore, slot, oldAid, "", []string{"profile", "enable", previous, "0"})
-			var restored bool
-			if err == nil {
-				restored = true
-			} else if data, err := u.runESIM(restore, slot, oldAid, "", []string{"profile", "list"}); err == nil {
-				entries, _ := data["profiles"].([]object)
-				restored = slices.ContainsFunc(entries, func(profile object) bool {
-					return strings.EqualFold(previous, stockText(profile, "iccid")) && profile["state"] == "enabled"
-				})
+		restored := func(ctx context.Context) bool {
+			matched, _ := active(ctx, previous)
+			return matched
+		}
+		if restored(restore) {
+			return nil, fmt.Errorf("目标 Profile 未获确认，原 Profile 仍在使用")
+		}
+		if oldAid = u.resolveESIMAID(restore, slot, oldAid, oldEID, 40*time.Second); oldAid != "" {
+			if u.esimProfileState(restore, slot, oldAid, previous) != "enabled" {
+				_, _ = u.runESIM(restore, slot, oldAid, "", []string{"profile", "enable", previous, "0"})
 			}
-			if restored && (active(restore, previous) || (zteReloadESIMRadio(restore, run, slot) == nil &&
-				zteWait(restore, 12*time.Second, func(ctx context.Context) bool { return active(ctx, previous) }))) {
-				return nil, fmt.Errorf("系统未确认目标 Profile，已恢复原 Profile")
+			if waitZTEESIMStable(restore, 2*time.Second, restored) || (zteReloadESIMRadio(restore, run, slot) == nil &&
+				waitZTEESIMStable(restore, 55*time.Second, restored)) {
+				return nil, fmt.Errorf("目标 Profile 未获确认，已恢复原 Profile")
 			}
 		}
 	}
 	if operationErr != nil {
 		return nil, fmt.Errorf("Profile 切换未确认：%w", operationErr)
 	}
-	return nil, fmt.Errorf("系统未确认 Profile 变更，SIM 状态需要恢复")
+	return nil, fmt.Errorf("基带未识别目标 Profile，自动恢复也未获确认")
+}
+
+// B14 ISub transactions verified against the firmware framework.jar.
+var zteESIMDefaultSettings = [...]struct{ setting, transaction string }{
+	{"multi_sim_data_call", "33"},
+	{"multi_sim_voice_call", "35"},
+	{"multi_sim_sms", "37"},
+}
+
+func readZTEESIMDefaults(ctx context.Context, run commandFunc) [len(zteESIMDefaultSettings)]string {
+	var defaults [len(zteESIMDefaultSettings)]string
+	for i, pref := range zteESIMDefaultSettings {
+		if out, err := run(ctx, settingsPath, "get", "global", pref.setting); err == nil {
+			value := strings.TrimSpace(string(out))
+			if sub, err := strconv.ParseInt(value, 10, 32); err == nil && sub >= -1 && sub < 2147483647 {
+				defaults[i] = value
+			}
+		}
+	}
+	return defaults
+}
+
+func restoreZTEESIMDefaults(ctx context.Context, run commandFunc, previous, current string, desired [len(zteESIMDefaultSettings)]string) error {
+	actual := readZTEESIMDefaults(ctx, run)
+	for i, pref := range zteESIMDefaultSettings {
+		if desired[i] != "" && desired[i] == previous {
+			// The default follows the user's chosen card slot after a profile change.
+			desired[i] = current
+		}
+		if desired[i] == "" || desired[i] == actual[i] || (i == 0 && desired[i] == "-1") {
+			continue
+		}
+		_, _ = serviceParcel(ctx, run, "isub", pref.transaction, "i32", desired[i])
+	}
+	confirmed := readZTEESIMDefaults(ctx, run)
+	for i, value := range desired {
+		if value != "" && value != confirmed[i] && (i != 0 || value != "-1") {
+			return fmt.Errorf("部分默认 SIM 选择未获系统确认，请检查默认数据、通话和短信卡")
+		}
+	}
+	return nil
+}
+
+func (u *webUI) locateActiveESIM(ctx context.Context, slot int, preferred, verifiedEID, iccid string) (string, string) {
+	aids := zteESIMAIDOrder(preferred)
+	var matched, eid string
+	zteWait(ctx, 24*time.Second, func(ctx context.Context) bool {
+		for _, aid := range aids {
+			if ctx.Err() != nil {
+				return false
+			}
+			if u.esimProfileState(ctx, slot, aid, iccid) != "enabled" {
+				continue
+			}
+			eid = verifiedEID
+			if aid != preferred {
+				eid = u.readESIMEID(ctx, slot, aid)
+			}
+			if eid != "" {
+				matched = aid
+				return true
+			}
+		}
+		return false
+	})
+	return matched, eid
+}
+
+func waitZTEESIMStable(ctx context.Context, timeout time.Duration, verify func(context.Context) bool) bool {
+	var matched time.Time
+	return zteWait(ctx, timeout, func(ctx context.Context) bool {
+		if !verify(ctx) {
+			matched = time.Time{}
+			return false
+		}
+		if matched.IsZero() {
+			matched = time.Now()
+		}
+		return time.Since(matched) >= time.Second
+	})
+}
+
+func (u *webUI) esimProfileState(ctx context.Context, slot int, aid, iccid string) string {
+	data, err := u.runESIM(ctx, slot, aid, "", []string{"profile", "list"})
+	if err == nil {
+		profiles, _ := data["profiles"].([]object)
+		for _, profile := range profiles {
+			if sameZTEESIMICCID(stockText(profile, "iccid"), iccid) {
+				return stockText(profile, "state")
+			}
+		}
+	}
+	return ""
+}
+
+func zteESIMSlotState(ctx context.Context, run commandFunc, slot int) string {
+	out, err := run(ctx, getpropPath, "gsm.sim.state")
+	states := strings.Split(strings.TrimSpace(string(out)), ",")
+	if err == nil && slot >= 0 && slot < len(states) {
+		return strings.TrimSpace(states[slot])
+	}
+	return ""
+}
+
+var zteESIMICCIDReply = regexp.MustCompile(`(?m)^\+CCID:[ \t]*"?([0-9A-Fa-f]{15,24})"?[ \t\r]*$`)
+
+func canonicalZTEESIMICCID(value string) string {
+	// AT+CCID can include a trailing BCD filler nibble that Android strips.
+	return strings.TrimRight(strings.ToUpper(value), "F")
+}
+
+func sameZTEESIMICCID(first, second string) bool {
+	return first != "" && second != "" && canonicalZTEESIMICCID(first) == canonicalZTEESIMICCID(second)
+}
+
+func zteESIMSubscriptionMatches(ctx context.Context, run commandFunc, slot int, iccid string) (matched, locked bool) {
+	if !zteICCID.MatchString(iccid) {
+		return false, false
+	}
+	switch zteESIMSlotState(ctx, run, slot) {
+	case "LOADED", "READY":
+		if !sameZTEESIMICCID(zteActiveICCID(ctx, run, slot), iccid) {
+			return false, false
+		}
+	case "PIN_REQUIRED":
+		locked = true
+	default:
+		return false, false
+	}
+	matched = sameZTEESIMICCID(zteESIMModemICCID(ctx, run, slot), iccid)
+	return matched, locked && matched
+}
+
+func zteESIMModemICCID(ctx context.Context, run commandFunc, slot int) string {
+	if raw, err := zteAT(ctx, run, slot, "AT+CCID"); err == nil {
+		if parts := zteESIMICCIDReply.FindStringSubmatch(raw); len(parts) == 2 {
+			return canonicalZTEESIMICCID(parts[1])
+		}
+	}
+	return ""
 }
 
 func zteReloadESIMRadio(ctx context.Context, run commandFunc, slot int) error {
-	mode, err := zteAT(ctx, run, slot, "AT+CFUN?")
-	if err != nil || !strings.HasPrefix(mode, "+CFUN: 1") {
-		return fmt.Errorf("基带未处于正常工作状态")
+	if !zteESIMSettingIs(ctx, run, "airplane_mode_on", "0") {
+		return fmt.Errorf("请关闭飞行模式后再恢复 SIM")
 	}
 	if state, err := phoneStatus(ctx, run); err != nil || state["state"] != "idle" {
 		return fmt.Errorf("当前无法安全重载蜂窝基带")
 	}
-	stopped, err := zteAT(ctx, run, slot, "AT+CFUN=0")
-	// Complete the radio restart even if the browser leaves the page.
-	reload, stop := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
-	defer stop()
-	timer := time.NewTimer(2500 * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case <-reload.Done():
-		return reload.Err()
-	case <-timer.C:
+	mode, err := zteAT(ctx, run, slot, "AT+CFUN?")
+	fields := strings.Fields(mode)
+	if err != nil || len(fields) < 2 || fields[0] != "+CFUN:" || fields[1] != "1" {
+		return fmt.Errorf("基带未处于正常工作状态")
 	}
-	started, startErr := zteAT(reload, run, slot, "AT+CFUN=1")
-	if startErr != nil || !strings.HasSuffix(started, "OK") {
-		return fmt.Errorf("基带未确认恢复")
-	}
-	if err != nil || !strings.HasSuffix(stopped, "OK") {
-		return fmt.Errorf("基带未确认重载")
+	// On B14 a CFUN 0/1 cycle can leave the card electrically undetected.
+	// The modem's reset operation reinitializes the UICC without changing Android Wi-Fi.
+	reply, err := zteAT(ctx, run, slot, "AT+CFUN=1,1")
+	if err != nil || !strings.HasSuffix(reply, "OK") {
+		return fmt.Errorf("基带未确认重新初始化")
 	}
 	return nil
 }
@@ -402,22 +707,64 @@ func (a *esimAPDU) readEID(ctx context.Context) string {
 	return ""
 }
 
-func (u *webUI) waitESIMEID(ctx context.Context, slot int, aid string) string {
-	var eid string
-	zteWait(ctx, 9*time.Second, func(ctx context.Context) bool {
-		eid = u.readESIMEID(ctx, slot, aid)
-		return eid != ""
+func zteESIMAIDOrder(preferred string) []string {
+	aids := []string{preferred}
+	for _, aid := range zteESIMAIDs {
+		if aid != preferred {
+			aids = append(aids, aid)
+		}
+	}
+	return aids
+}
+
+func (u *webUI) resolveESIMAID(ctx context.Context, slot int, preferred, eid string, timeout time.Duration) string {
+	aids := zteESIMAIDOrder(preferred)
+	var matched string
+	zteWait(ctx, timeout, func(ctx context.Context) bool {
+		for _, aid := range aids {
+			if ctx.Err() != nil {
+				return false
+			}
+			if u.readESIMEID(ctx, slot, aid) == eid {
+				matched = aid
+				return true
+			}
+		}
+		return false
 	})
-	return eid
+	return matched
 }
 
 func zteActiveICCID(ctx context.Context, run commandFunc, slot int) string {
 	raw, err := run(ctx, "/system/bin/content", "query", "--uri", "content://telephony/siminfo",
 		"--projection", "icc_id", "--where", "sim_id="+strconv.Itoa(slot))
 	if rows := contentRows(string(raw), []string{"icc_id"}); err == nil && len(rows) == 1 && zteICCID.MatchString(rows[0]["icc_id"]) {
-		return strings.ToUpper(rows[0]["icc_id"])
+		return canonicalZTEESIMICCID(rows[0]["icc_id"])
 	}
 	return ""
+}
+
+func zteSIMPhoneNumbers(ctx context.Context, run commandFunc) map[string]string {
+	columns := []string{"icc_id", "iso_country_code", "phone_number_source_carrier", "number", "phone_number_source_ims"}
+	raw, err := run(ctx, "/system/bin/content", "query", "--uri", "content://telephony/siminfo",
+		"--projection", strings.Join(columns, ":"))
+	if err != nil {
+		return nil
+	}
+	numbers := make(map[string]string)
+	for _, row := range contentRows(string(raw), columns) {
+		iccid := canonicalZTEESIMICCID(row["icc_id"])
+		if !zteICCID.MatchString(iccid) {
+			continue
+		}
+		for _, column := range columns[2:] {
+			if number := formatSIMPhoneNumber(row[column], row["iso_country_code"]); number != "" {
+				numbers[iccid] = number
+				break
+			}
+		}
+	}
+	return numbers
 }
 
 func (u *webUI) esimInventory(ctx context.Context, slot int) object {
@@ -425,18 +772,26 @@ func (u *webUI) esimInventory(ctx context.Context, slot int) object {
 	defer cancel()
 	run := u.runner()
 	result := object{"slot": slot}
+	result["simState"] = zteESIMSlotState(ctx, run, slot)
 	active := ""
 	if sub, err := zteWiFiCallingSubscription(ctx, run, slot); err == nil {
 		result["subscription"] = sub
 		active = zteActiveICCID(ctx, run, slot)
+	} else if zteESIMSlotState(ctx, run, slot) == "PIN_REQUIRED" {
+		result["simLocked"] = true
+		active = zteESIMModemICCID(ctx, run, slot)
 	}
 	if raw, err := zteAT(ctx, run, slot, "AT+CGSN"); err == nil {
 		if id := esimIMEI.FindStringSubmatch(raw); len(id) == 2 && id[1] != "000000000000000" {
 			result["imei"] = id[1]
 		}
 	}
+	numbers := zteSIMPhoneNumbers(ctx, run)
 	if active != "" {
 		result["iccid"] = active
+		if number := numbers[active]; number != "" {
+			result["phoneNumber"] = number
+		}
 	}
 	cards := make([]object, 0, len(zteESIMAIDs))
 	seen := make(map[string]bool)
@@ -452,7 +807,11 @@ func (u *webUI) esimInventory(ctx context.Context, slot int) object {
 			if profiles, ok := data["profiles"].([]object); ok {
 				card["profiles"] = profiles
 				for _, profile := range profiles {
-					if active != "" && strings.EqualFold(active, stockText(profile, "iccid")) {
+					iccid := stockText(profile, "iccid")
+					if number := numbers[iccid]; number != "" {
+						profile["phoneNumber"] = number
+					}
+					if active != "" && active == iccid {
 						selected = eid
 					}
 				}
@@ -482,6 +841,9 @@ func (u *webUI) runESIM(ctx context.Context, slot int, aid, host string, args []
 	if args[1] != "info" && args[1] != "list" {
 		ctx = context.WithoutCancel(ctx)
 		limit = 85 * time.Second
+		if args[1] == "enable" || args[1] == "disable" {
+			limit = 12 * time.Second
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
@@ -551,7 +913,7 @@ func (u *webUI) runESIM(ctx context.Context, slot int, aid, host string, args []
 		for _, entry := range asList(result["data"]) {
 			row := asObject(entry)
 			if id := stockText(row, "iccid"); zteICCID.MatchString(id) {
-				profiles = append(profiles, object{"iccid": id, "nickname": stockText(row, "profileNickname"),
+				profiles = append(profiles, object{"iccid": canonicalZTEESIMICCID(id), "nickname": stockText(row, "profileNickname"),
 					"name": stockText(row, "profileName", "serviceProviderName"), "state": stockText(row, "profileState")})
 			}
 		}

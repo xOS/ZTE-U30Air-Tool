@@ -68,6 +68,7 @@ type webUI struct {
 	simDataPath     string
 	lpacPath        string
 	wfcTunnelPath   string
+	wfcSMS          zteWFCSMS
 	simDataMu       sync.Mutex
 	atMutex         sync.Mutex
 	esimChanging    atomic.Bool
@@ -368,7 +369,7 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		if u.stock.zte != nil && input["connection"] == true {
 			wifi, _ := zteLiveHotspot(r.Context())
 			wfc := u.sampleZTEWiFiCalling(r.Context(), int(u.stock.zte.slot.Load()))
-			data = object{"wifi": wifi, "interfaces": interfaceStatus(true), "wifiCalling": wfc}
+			data = object{"wifi": wifi, "interfaces": interfaceStatus(true), "wifiCalling": u.withLiveWFCSMS(wfc)}
 			if u.zteB14Station {
 				u.repeater.applyStatus(data)
 			}
@@ -416,6 +417,15 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			err = fmt.Errorf("当前固件未提供中兴设备设置")
 		} else {
 			data, err = u.stock.zte.deviceSettings(r.Context(), password, input)
+		}
+	case "/v1/device/power":
+		if u.stock.zte == nil {
+			err = fmt.Errorf("当前设备未提供电源控制")
+		} else if !u.controlMu.TryLock() {
+			err = fmt.Errorf("设备正在执行其他操作，请稍后再试")
+		} else {
+			data, err = requestDevicePower(r.Context(), u.runner(), input)
+			u.controlMu.Unlock()
 		}
 	case "/v1/device/ota":
 		if u.ota == nil {
@@ -598,6 +608,10 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			data = u.telemetry(r.Context(), password)
 		} else {
 			data = u.mobileRadio(r.Context(), password)
+			if slot, err := strconv.Atoi(stockText(input, "wifiCallingSlot")); err == nil && slot >= 0 && slot <= 1 &&
+				slot != int(u.stock.zte.slot.Load()) {
+				data["selectedWiFiCalling"] = u.withLiveWFCSMS(u.sampleZTEWiFiCalling(r.Context(), slot))
+			}
 		}
 	case "/v1/mobile/volte":
 		var requested *bool
@@ -640,7 +654,7 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		if !u.zteB14 {
 			err = fmt.Errorf("当前固件未提供独立 eSIM 管理")
 		} else {
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(100 * time.Second))
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(440 * time.Second))
 			data, err = u.esim(r.Context(), input)
 		}
 	case "/v1/stock/query", "/v1/stock/set":
@@ -660,9 +674,14 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 	case "/v1/sms/list":
 		data, err = u.app.db.List(input)
 	case "/v1/sms/send":
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(35 * time.Second))
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
 		if u.stock.zte != nil {
-			data, err = u.stock.zte.sendSMS(r.Context(), password, jsonvalue.Text(input["number"]), jsonvalue.Text(input["message"]))
+			number, message := jsonvalue.Text(input["number"]), jsonvalue.Text(input["message"])
+			var handled bool
+			data, handled, err = u.wfcSMS.send(r.Context(), int(u.stock.zte.slot.Load()), number, message)
+			if !handled {
+				data, err = u.stock.zte.sendSMS(r.Context(), password, number, message)
+			}
 		} else {
 			err = fmt.Errorf("当前设备未提供中兴短信发送接口")
 		}

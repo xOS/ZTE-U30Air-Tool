@@ -6,9 +6,11 @@
 
 ## 构建
 
-需要 Go 1.26、`zip`、`unzip`，并提前将配套的 Android ARM64 OpenList 和 ARM64 Tailscale 可执行文件放在 `module/bin/`。独立 eSIM 管理所需的 ARM64 `lpac` 可通过 `sh scripts/build-lpac.sh` 构建，构建工具为 Zig、CMake 和 Python 3。
+需要 Go 1.26.3 或更新版本、`zip`、`unzip` 和 `patch`，并提前将配套的 Android ARM64 OpenList 和 ARM64 Tailscale 可执行文件放在 `module/bin/`。独立 eSIM 管理所需的 ARM64 `lpac` 可通过 `sh scripts/build-lpac.sh` 构建，构建工具为 Zig、CMake 和 Python 3。
 
 独立 Wi‑Fi Calling 隧道组件需要 JDK 17 或更新版本。构建脚本首次运行时下载并校验 Android 13 系统 API 桩和 D8。离线构建可用 `WFC_ANDROID_JAR` 和 `WFC_D8_JAR` 指定本地文件。
+
+独立 Wi‑Fi 短信引擎使用固定版本的 [ims-go](https://github.com/damonto/ims-go)，安装包包含其源码、补丁和 GPL-3.0 许可证。离线构建可用 `WFC_IMS_SOURCE` 指定已缓存的源码归档。
 
 ```sh
 go test ./...
@@ -24,6 +26,7 @@ sh scripts/build-module.sh
 - B14 使用当前启用的热点配置生成二维码。热点名称、加密、客户端上限、休眠和 MAC 名单保存后回读原厂接口。名单的地址由中兴固件管理，设备名称作为本地备注。NFC 碰一碰连网沿用 B14 热点管理接口。实际信道与 Wi-Fi 带宽读自 Android 运行状态。安装适配补丁后可设置已验证的 5 GHz 固定信道。B14 热点驱动自动选择带宽，实测拒绝手动更改。
 - 原厂 `network_information` 提供基站带宽、频段、PCI、ARFCN 和信号数据。Android 注册信息用于补充缺失值。蜂窝与基站卡片整合信号详情，按固件返回的 LTE / NR 能力显示可选频段。总览优先呈现本机指标，后台补充网络及流量。流量管理优先读取 Android 的蜂窝历史计数。每月流量额度使用原厂单位换算，每日额度保存在本模块配置里。
 - 短信发送遵循 B14 原厂编码、时间格式和状态轮询。通话状态使用展锐基带和 Android 电话服务，拨号弹窗和通话任务列表共享 Telecom、电话注册和展锐基带确认的状态。来电、未接及通话结束分别发送 Bark 通知。系统诊断使用本机 Ping、ICMP 路径追踪、原厂网络状态和 Android 日志缓冲区。
+- B14 在当前 SIM 或 Profile 已打开 Wi-Fi Calling 且上联已连接时，启动独立 Wi-Fi 短信服务。收件先持久保存，再写入 Android 短信库，沿用原有收件箱、已读、删除和 Bark 设置。成功提交的外发短信写入已发送，送达状态以运营商回执为准。每个 Profile 沿用原有 Wi-Fi Calling 开关设置，开机后自动应用。
 - CPU 调速组按固件实际目录识别。硬件状态读取覆盖电池、平台温度、接口和 RGB 电池灯。充电状态交叉读取电量计、USB 和 BQ 充电驱动。短信及通话历史使用内置 SQLite。已读和未读操作同步更新 Android 短信及会话状态，删除通过中兴原厂接口并回读短信库。
 - Bark、SSH／SFTP、Tailscale 和 OpenList 沿用现有模块。升级迁移本模块的设置和开机启动策略。设备上独立安装的服务仍由各自模块管理。Bark 配置后默认通知 Wi-Fi 热点新接入事件，包含在线数、名称、IP、MAC 和时间。终端详情有赖于设备和 DHCP 数据，可在「通知配置」中关闭。
 - B14 的 VoLTE 读取和开关按已确认的固件指纹调用 Android 电话服务。IMS 短信状态采用系统当前报告的能力。电源键短按交给系统，按住至少 3 秒后松开关机，持续按住 5 秒重启。在「设备设置」分别配置电源键与 Wi-Fi 键。默认屏蔽双击切卡和 Wi-Fi 切频段。Wi-Fi 键默认只执行长按 5 秒重启，可单独停用。

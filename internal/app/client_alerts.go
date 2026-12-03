@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"local/zte-u30air-tool/internal/statefile"
 )
 
 const clientAlertGroup = "ZTE U30 Air 设备接入"
@@ -277,10 +275,6 @@ func (u *webUI) enrichClientArrival(ctx context.Context, event clientArrival) cl
 			event.count = count
 		}
 	}
-	u.clients.mu.Lock()
-	preferred := u.clients.read()[event.mac]
-	u.clients.mu.Unlock()
-	event.name = preferred.Name
 	if relay := event.relay; relay != nil {
 		lease := relay.lease(event.mac)
 		if event.name == "" {
@@ -293,21 +287,14 @@ func (u *webUI) enrichClientArrival(ctx context.Context, event clientArrival) cl
 		}
 		return event
 	}
-	for line := range strings.SplitSeq(statefile.ReadText("/data/misc/dhcp/dnsmasq.leases"), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 4 || normalMAC(fields[1]) != event.mac {
-			continue
+	if event.name == "" || event.ip == "" {
+		lease := hotspotLeases()[event.mac]
+		if event.name == "" {
+			event.name = lease.name
 		}
-		if expires, err := strconv.ParseInt(fields[0], 10, 64); err != nil || (expires != 0 && expires < time.Now().Unix()) {
-			continue
+		if event.ip == "" {
+			event.ip = lease.ip
 		}
-		if addr, err := netip.ParseAddr(fields[2]); err == nil && addr.Is4() {
-			event.ip = addr.String()
-		}
-		if event.name == "" && fields[3] != "*" {
-			event.name = fields[3]
-		}
-		break
 	}
 	if event.ip == "" {
 		event.ip = neighborIPs(ctx, zteLAN)[event.mac]
@@ -406,8 +393,14 @@ func (u *webUI) deliverClientArrivals(ctx context.Context, arrivals <-chan clien
 				pending = nil
 				continue
 			}
+			u.clients.mu.Lock()
+			preferences := u.clients.read()
+			u.clients.mu.Unlock()
 			remaining := pending[:0]
 			for _, item := range pending {
+				if strings.TrimSpace(preferences[item.event.mac].Name) != "" {
+					continue
+				}
 				if now.Before(item.next) {
 					remaining = append(remaining, item)
 					continue

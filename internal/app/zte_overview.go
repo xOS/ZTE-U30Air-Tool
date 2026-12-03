@@ -55,6 +55,9 @@ func (u *webUI) zteLiveStatus(ctx context.Context, password string) object {
 		applyZTESIMView(view, object{"state": "switching"})
 		return view
 	}
+	if wfc := asObject(view["wifiCalling"]); wfc != nil {
+		view["wifiCalling"] = u.withLiveWFCSMS(wfc)
+	}
 	// The modem can finish after the shared network snapshot was published.
 	// Publish its latest reading without waiting for the next Wi-Fi/traffic refresh.
 	if radio := maps.Clone(asObject(view["radio"])); radio != nil {
