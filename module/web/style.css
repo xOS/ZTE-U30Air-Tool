@@ -2053,7 +2053,8 @@ form button[type="submit"] ~ :is(output, [aria-live="polite"]) { clear: both; }
   block-size: 34px;
   min-block-size: 34px;
 }
-#app .topbar :is(.brand-mark > .icon, .header-actions .icon-button > svg, #header-battery > .battery-svg) { width: 18px; height: 18px; }
+#app .topbar :is(.header-actions .icon-button > svg, #header-battery > .battery-svg) { width: 18px; height: 18px; }
+#app .topbar .brand-mark > .icon { width: 22px; height: 22px; }
 #app .header-actions [data-action="nav:sms"] > svg { color: var(--glyph-green); }
 #app .header-actions [data-action="logout"] > svg { color: var(--glyph-coral); }
 #app .page-heading .refresh > svg { color: var(--action-accent); }
@@ -2403,15 +2404,13 @@ aside > #zte-wifi-qr {
 }
 
 #app .login-symbol {
-  --glyph-foreground: #167bc4;
-  width: 52px;
-  height: 52px;
+  inline-size: 68px;
+  block-size: 68px;
 }
-
-#app .login-symbol > svg {
-  width: 27px;
-  height: 27px;
-  stroke-width: 2;
+#app .login-symbol > .zte-login-icon {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
 }
 
 [data-module="hosts"] {

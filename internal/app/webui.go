@@ -291,7 +291,10 @@ func (u *webUI) static(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(monitorJS)
-	case "/favicon.ico", "/favicon.svg", "/style.css", "/pkg/m2a_ui.js", "/pkg/m2a_ui_bg.wasm":
+	case "/favicon.ico", "/favicon.svg", "/zte-site-icon.png", "/apple-touch-icon.png", "/zte-pinned-tab.svg":
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		http.ServeFile(w, r, filepath.Join(u.assets, strings.TrimPrefix(r.URL.Path, "/")))
+	case "/style.css", "/pkg/m2a_ui.js", "/pkg/m2a_ui_bg.wasm":
 		http.ServeFile(w, r, filepath.Join(u.assets, strings.TrimPrefix(r.URL.Path, "/")))
 	default:
 		http.NotFound(w, r)

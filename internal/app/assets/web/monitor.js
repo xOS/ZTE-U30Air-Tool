@@ -837,6 +837,16 @@ function refreshSymbols() {
   for (const mark of app.querySelectorAll('.brand-mark')) {
     if (!mark.querySelector('.zte-glyph')) mark.innerHTML = glyph('wifi');
   }
+  const loginMark = app.querySelector('.login-symbol');
+  if (loginMark && !loginMark.querySelector('.zte-login-icon')) {
+    const icon = document.createElement('img');
+    icon.src = document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.href || '/favicon.svg';
+    icon.alt = '';
+    icon.width = 68;
+    icon.height = 68;
+    icon.className = 'zte-login-icon';
+    loginMark.replaceChildren(icon);
+  }
   for (const svg of app.querySelectorAll('svg[data-icon]')) {
     const name = svg.dataset.icon;
     if (!Object.hasOwn(glyphPaths, name) || (!svg.classList.contains('material-symbol') && svg.dataset.zteSymbol === name)) continue;
