@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -134,5 +136,114 @@ func TestSpeedRoutesKeepJSONAndSupportBoundedBinarySamples(t *testing.T) {
 	legacy = send("upload", "application/json", strings.NewReader(`{"password":"fixture","payload":"YWJj"}`), false)
 	if legacy.Code != http.StatusOK || !strings.Contains(legacy.Body.String(), `"bytes":3`) {
 		t.Fatalf("legacy upload: %d, %s", legacy.Code, legacy.Body)
+	}
+}
+
+func TestInternetSpeedMeasuresRemoteTrafficAndReportsPartialResults(t *testing.T) {
+	var downloaded, uploaded atomic.Int64
+	var failUpload atomic.Bool
+	chunk := make([]byte, 32<<10)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		size, err := strconv.Atoi(r.URL.Query().Get("bytes"))
+		if err != nil || size < 0 {
+			t.Errorf("invalid sample request: %v", r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/__down" && size <= internetDownloadMax:
+			w.Header().Set("Content-Length", strconv.Itoa(size))
+			_, _ = io.Copy(w, &internetUploadSample{block: chunk, remaining: size})
+			downloaded.Add(int64(size))
+		case r.Method == http.MethodPost && r.URL.Path == "/__up" && size <= internetUploadMax:
+			n, err := io.Copy(io.Discard, r.Body)
+			if err != nil || n != int64(size) || n != r.ContentLength {
+				t.Errorf("incomplete upload: got %d of %d (%v)", n, size, err)
+			}
+			uploaded.Add(n)
+			if failUpload.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		default:
+			t.Errorf("unexpected measurement request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	target := internetSpeedServer{"Cloudflare", server.URL, "/__down", "/__down", "/__up", 1}
+	for _, fail := range []bool{false, true} {
+		failUpload.Store(fail)
+		view, err := measureInternetSpeed(t.Context(), server.Client(), target)
+		if err != nil || view["latencyMs"] == nil || view["downloadMbps"] == nil {
+			t.Fatalf("download result and latency were lost: %v (%v)", view, err)
+		}
+		if fail && (view["uploadMbps"] != nil || !strings.Contains(stockText(view, "uploadError"), "503")) {
+			t.Fatalf("upload failure was not reported independently: %v", view)
+		}
+		if !fail && (view["uploadMbps"] == nil || downloaded.Load() <= 1<<20 || uploaded.Load() <= 512<<10) {
+			t.Fatalf("internet test did not transfer samples in both directions: %v", view)
+		}
+	}
+}
+
+func TestInternetSpeedMeasuresReceivedBytesWhenDownloadTimesOut(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/__up" {
+			_, _ = io.Copy(io.Discard, r.Body)
+			return
+		}
+		size, _ := strconv.Atoi(r.URL.Query().Get("bytes"))
+		w.Header().Set("Content-Length", strconv.Itoa(size))
+		if size > 0 {
+			_, _ = w.Write(make([]byte, 48<<10))
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}
+	}))
+	defer server.Close()
+	client := server.Client()
+	client.Timeout = 1200 * time.Millisecond
+	target := internetSpeedServer{"Cloudflare", server.URL, "/__down", "/__down", "/__up", 1}
+	view, err := measureInternetSpeed(t.Context(), client, target)
+	rate, ok := view["downloadMbps"].(float64)
+	if err != nil || !ok || rate <= 0 || rate >= 1 || view["downloadNote"] != "按限时样本计算" {
+		t.Fatalf("slow download did not report measured bytes: %v (%v)", view, err)
+	}
+}
+
+func TestInternetSpeedUsesLibreSpeedWholeMiBDownloads(t *testing.T) {
+	const unit = 1 << 20
+	var downloaded, uploaded atomic.Int64
+	chunk := make([]byte, 32<<10)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("r") == "" {
+			t.Error("missing LibreSpeed cache-busting query")
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/backend/garbage.php":
+			units, err := strconv.Atoi(r.URL.Query().Get("ckSize"))
+			if err != nil || units < 1 || units > internetDownloadMax/unit {
+				t.Errorf("invalid LibreSpeed sample size: %s", r.URL)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", strconv.Itoa(units*unit))
+			n, _ := io.Copy(w, &internetUploadSample{block: chunk, remaining: units * unit})
+			downloaded.Add(n)
+		case r.Method == http.MethodPost && r.URL.Path == "/backend/empty.php":
+			n, _ := io.Copy(io.Discard, r.Body)
+			uploaded.Add(n)
+		case r.Method == http.MethodGet && r.URL.Path == "/backend/empty.php":
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	target := internetSpeedServer{"齐鲁工业大学", server.URL, "/backend/empty.php", "/backend/garbage.php", "/backend/empty.php", unit}
+	view, err := measureInternetSpeed(t.Context(), server.Client(), target)
+	if err != nil || view["target"] != target.name || view["latencyMs"] == nil || view["downloadMbps"] == nil || view["uploadMbps"] == nil || downloaded.Load() < unit || uploaded.Load() < 256<<10 {
+		t.Fatalf("LibreSpeed did not measure both directions: %v (%v)", view, err)
 	}
 }

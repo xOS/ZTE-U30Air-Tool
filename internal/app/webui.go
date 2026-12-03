@@ -63,6 +63,7 @@ type webUI struct {
 	zteLogStarted   time.Time
 	tailscale       services.Tailscale
 	adbMutex        sync.Mutex
+	internetSpeedMu sync.Mutex
 	wiredADBPath    string
 	simDataPath     string
 	lpacPath        string
@@ -382,6 +383,9 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		data, err = u.setRuntime(input)
 	case "/v1/speed/ping":
 		data = object{}
+	case "/v1/speed/internet":
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(50 * time.Second))
+		data, err = u.internetSpeed(r.Context(), stockText(input, "node"))
 	case "/v1/speed/download":
 		speedDownload(w, input)
 		return

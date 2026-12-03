@@ -2670,6 +2670,20 @@ aside > #zte-wifi-qr {
 }
 .zte-settings-title > small { margin-inline-start: auto; font-size: 11px; color: var(--muted); font-weight: 400; }
 [data-zte-settings] .advanced-panel > .advanced-content { padding-inline: 17px; }
+.zte-module-panel > [data-monitor-rows="speed"] { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.zte-speed-actions, .zte-speed-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.zte-speed-actions { justify-content: space-between; }
+.zte-speed-actions .hint { margin: 0; }
+.zte-speed-controls .zte-picker { min-width: 128px; }
+.zte-speed-controls .button { white-space: nowrap; }
+.zte-speed-result { min-width: 0; overflow-wrap: anywhere; }
+.zte-speed-result > span { display: block; color: var(--muted); font-size: 12px; }
+.zte-speed-result > span[data-failed="true"] { color: var(--error); }
+.zte-speed-result:has(> span:empty), .zte-speed-metrics[hidden] { display: none; }
+.zte-speed-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 8px 0 0; }
+.zte-speed-metrics dt { color: var(--muted); font-size: 12px; }
+.zte-speed-metrics dd { margin: 2px 0 0; font-size: clamp(15px, 3.8vw, 21px); font-weight: 700; font-variant-numeric: tabular-nums; }
+.zte-speed-metrics .zte-speed-note { color: var(--muted); font-size: 11px; font-weight: 400; }
 [data-zte-settings="wifi"] > .form-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

@@ -132,7 +132,8 @@ func (u *webUI) refreshZTEOverview(ctx context.Context, password string) {
 	if state, err := zteAirplaneMode(ctx, ""); err == nil {
 		raw["airplane_state"] = state
 	}
-	wfc := u.sampleZTEWiFiCalling(ctx, int(z.slot.Load()))
+	slot := int(z.slot.Load())
+	wfc := u.sampleZTEWiFiCalling(ctx, slot)
 	network := u.liveNetworkStatus(ctx, raw)
 	network["wifi"], network["wifiUplink"] = wifi, uplink
 	if u.zteB14 {
@@ -141,18 +142,17 @@ func (u *webUI) refreshZTEOverview(ctx context.Context, password string) {
 		}
 		applyZTESIMView(network, wfc)
 		if wfc["registered"] == true {
-			if registered := u.registry.sample(ctx, strconv.Itoa(int(z.slot.Load()))); registered["registered"] == true {
+			slotID := strconv.Itoa(slot)
+			if registered := u.registry.sample(ctx, slotID); registered["registered"] == true {
 				radio := asObject(network["radio"])
 				for _, key := range []string{"serving", "cells"} {
 					radio[key] = registered[key]
 				}
-				signal := object{}
-				for _, key := range []string{"rsrp", "rsrq", "sinr"} {
-					if value := registered[key]; value != nil {
-						signal[key] = value
-					}
+				var factorySignal object
+				if fresh && stockText(raw, "simselect") == slotID {
+					factorySignal = raw
 				}
-				network["signal"] = signal
+				network["signal"] = zteOverviewSignal(registered, factorySignal)
 			}
 		}
 	}
@@ -165,6 +165,29 @@ func (u *webUI) refreshZTEOverview(ctx context.Context, password string) {
 	m.nextNetwork = time.Now().Add(interval)
 	m.networkBusy = false
 	m.factory, m.network = raw, network
+}
+
+func zteOverviewSignal(registry, factory object) object {
+	signal := object{}
+	var prefix string
+	switch asObject(registry["serving"])["rat"] {
+	case "NR":
+		prefix = "ss_"
+	case "LTE":
+	default:
+		return signal
+	}
+	for _, field := range []string{"rsrp", "rsrq", "sinr"} {
+		key := prefix + field
+		for _, source := range []object{registry, factory} {
+			value, err := strconv.Atoi(stockText(source, key))
+			if err == nil && value > -200 && value < 100 && (field != "rsrp" || value < 0) {
+				signal[field] = value
+				break
+			}
+		}
+	}
+	return signal
 }
 
 func zteOverviewHotspotState(observed, uplink object, actual, fallback string, b14 bool) string {

@@ -4,18 +4,23 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"local/zte-u30air-tool/internal/httpclient"
 	"local/zte-u30air-tool/internal/jsonvalue"
 	"local/zte-u30air-tool/internal/statefile"
 )
@@ -279,4 +284,198 @@ func speedUpload(input object) (object, error) {
 		return nil, fmt.Errorf("测速数据格式无效")
 	}
 	return object{"bytes": len(data)}, nil
+}
+
+const (
+	internetDownloadMax = 48 << 20
+	internetUploadMax   = 16 << 20
+)
+
+type internetSpeedServer struct {
+	name, url, ping, download, upload string
+	downloadUnit                      int
+}
+
+func (u *webUI) internetSpeed(ctx context.Context, node string) (object, error) {
+	if node != "" && node != "auto" && node != "cloudflare" {
+		return nil, fmt.Errorf("请选择有效的测速节点")
+	}
+	if !u.internetSpeedMu.TryLock() {
+		return nil, fmt.Errorf("设备正在进行公网测速")
+	}
+	defer u.internetSpeedMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 44*time.Second)
+	defer cancel()
+	client := httpclient.New()
+	defer client.CloseIdleConnections()
+	var domesticErr error
+	if node != "cloudflare" {
+		// The university's public LibreSpeed service publishes HTTP endpoints.
+		domestic := internetSpeedServer{"齐鲁工业大学", "http://speed.qlu.edu.cn", "/backend/empty.php", "/backend/garbage.php", "/backend/empty.php", 1 << 20}
+		result, err := measureInternetSpeed(ctx, client, domestic)
+		if err == nil {
+			return result, nil
+		}
+		// A preflight failure hasn't transferred a throughput sample yet.
+		domesticErr = err
+	}
+	cloudflare := internetSpeedServer{"Cloudflare", "https://speed.cloudflare.com", "/__down", "/__down", "/__up", 1}
+	result, err := measureInternetSpeed(ctx, client, cloudflare)
+	if domesticErr != nil {
+		if err != nil {
+			return nil, fmt.Errorf("境内和 Cloudflare 节点均无法完成连接检测：%w", err)
+		}
+		result["targetNote"] = "境内节点不可用，已切换"
+	}
+	return result, err
+}
+
+type internetUploadSample struct {
+	block     []byte
+	remaining int
+	complete  atomic.Bool
+}
+
+func (s *internetUploadSample) Read(dst []byte) (int, error) {
+	if s.remaining == 0 {
+		return 0, io.EOF
+	}
+	n := copy(dst, s.block[:min(s.remaining, len(s.block))])
+	s.remaining -= n
+	if s.remaining == 0 {
+		s.complete.Store(true)
+	}
+	return n, nil
+}
+
+type internetSample struct {
+	bytes    int64
+	elapsed  time.Duration
+	timedOut bool
+}
+
+func measureInternetSpeed(ctx context.Context, client *http.Client, server internetSpeedServer) (object, error) {
+	block := make([]byte, 64<<10)
+	if _, err := rand.Read(block); err != nil {
+		return nil, fmt.Errorf("无法生成测速样本：%w", err)
+	}
+	transfer := func(ctx context.Context, method, path string, size int, latency time.Duration) (internetSample, error) {
+		var body io.Reader
+		var sample *internetUploadSample
+		if method == http.MethodPost {
+			sample = &internetUploadSample{block: block, remaining: size}
+			body = sample
+		}
+		query := "?bytes=" + strconv.Itoa(size)
+		if server.downloadUnit > 1 {
+			query = "?r=" + strconv.FormatInt(time.Now().UnixNano(), 10) + "&ckSize=" + strconv.Itoa(size/server.downloadUnit)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, server.url+path+query, body)
+		if err != nil {
+			return internetSample{}, err
+		}
+		req.Header.Set("Cache-Control", "no-cache")
+		req.Header.Set("Accept-Encoding", "identity")
+		if body != nil {
+			req.ContentLength = int64(size)
+			req.Header.Set("Content-Type", "application/octet-stream")
+		}
+		start := time.Now()
+		var wroteAt, firstByte atomic.Int64
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					wroteAt.Store(int64(time.Since(start)))
+				}
+			},
+			GotFirstResponseByte: func() { firstByte.Store(int64(time.Since(start))) },
+		}))
+		res, err := client.Do(req)
+		if err != nil {
+			return internetSample{}, err
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			return internetSample{}, fmt.Errorf("测速点返回 HTTP %d", res.StatusCode)
+		}
+		if body == nil {
+			if server.downloadUnit > 1 && size > 0 && !strings.HasPrefix(res.Header.Get("Content-Type"), "application/octet-stream") {
+				return internetSample{}, fmt.Errorf("测速点未返回下载样本")
+			}
+			bytes, err := io.Copy(io.Discard, io.LimitReader(res.Body, int64(size)+1))
+			first, wrote := time.Duration(firstByte.Load()), time.Duration(wroteAt.Load())
+			elapsed := max(time.Since(start)-first, time.Microsecond)
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && bytes >= 32<<10 && elapsed >= time.Second {
+					return internetSample{bytes: bytes, elapsed: elapsed, timedOut: true}, nil
+				}
+				return internetSample{}, fmt.Errorf("下载中断（收到 %d 字节）：%w", bytes, err)
+			}
+			if bytes != int64(size) {
+				return internetSample{}, fmt.Errorf("测速点返回 %d 字节，预期 %d 字节", bytes, size)
+			}
+			if size == 0 {
+				if first > wrote && wrote > 0 {
+					elapsed = first - wrote
+				} else {
+					elapsed = max(first, time.Since(start))
+				}
+			}
+			return internetSample{bytes: bytes, elapsed: elapsed}, nil
+		}
+		if _, err := io.Copy(io.Discard, io.LimitReader(res.Body, 4<<10)); err != nil || !sample.complete.Load() {
+			return internetSample{}, fmt.Errorf("未收到公网测速点的上传确认")
+		}
+		elapsed := time.Since(start)
+		elapsed = max(elapsed-latency, elapsed/4, time.Microsecond)
+		return internetSample{bytes: int64(size), elapsed: elapsed}, nil
+	}
+
+	// Establish the connection before sampling round-trip time.
+	probeCtx, stopProbe := context.WithTimeout(ctx, 8*time.Second)
+	defer stopProbe()
+	if _, err := transfer(probeCtx, http.MethodGet, server.ping, 0, 0); err != nil {
+		return nil, fmt.Errorf("设备无法连接公网测速点：%w", err)
+	}
+	pings := make([]time.Duration, 0, 3)
+	for range 3 {
+		probe, err := transfer(probeCtx, http.MethodGet, server.ping, 0, 0)
+		if err != nil {
+			return nil, fmt.Errorf("公网延迟测试失败：%w", err)
+		}
+		pings = append(pings, probe.elapsed)
+	}
+	stopProbe()
+	slices.Sort(pings)
+	latency := pings[len(pings)/2]
+	result := object{"target": server.name, "latencyMs": float64(latency) / float64(time.Millisecond)}
+	for _, test := range []struct {
+		key, method, path string
+		probe, max, unit  int
+	}{
+		{"download", http.MethodGet, server.download, max(256<<10, server.downloadUnit), internetDownloadMax, server.downloadUnit},
+		{"upload", http.MethodPost, server.upload, 256 << 10, internetUploadMax, 1},
+	} {
+		sample, err := transfer(ctx, test.method, test.path, test.probe, latency)
+		if err != nil {
+			result[test.key+"Error"] = err.Error()
+			continue
+		}
+		if !sample.timedOut && sample.elapsed < 2*time.Second {
+			// Match the sample size to the link while bounding traffic and RAM.
+			size := int(min(float64(test.max), max(float64(test.probe*2), float64(test.probe)*float64(2*time.Second)/float64(sample.elapsed))))
+			size -= size % test.unit
+			longSample, err := transfer(ctx, test.method, test.path, size, latency)
+			if err == nil {
+				sample = longSample
+			} else {
+				result[test.key+"Note"] = "长样本中断，按短样本计算"
+			}
+		}
+		if sample.timedOut {
+			result[test.key+"Note"] = "按限时样本计算"
+		}
+		result[test.key+"Mbps"] = float64(sample.bytes) * 8 / sample.elapsed.Seconds() / 1e6
+	}
+	return result, nil
 }

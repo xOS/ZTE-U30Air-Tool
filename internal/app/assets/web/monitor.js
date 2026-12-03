@@ -80,7 +80,8 @@ let rateTimer;
 let pendingRate;
 let syncQueued = false;
 let speedRunning = false;
-let speedResult = '';
+let speedResult;
+let speedNode = 'auto';
 let headerStatus;
 let powerSavingActive = false;
 let headerTimer;
@@ -1250,16 +1251,27 @@ function networkStatusTabs(mobile) {
 }
 
 function speedPanel() {
-  const speed = block('本地连接测速', 'speed');
-  const test = actionButton('开始测速');
-  const result = document.createElement('output');
-  test.disabled = speedRunning;
-  result.textContent = speedResult;
-  result.setAttribute('aria-live', 'polite');
-  test.addEventListener('click', () => { void speedTest(); });
+  const speed = block('公网测速', 'speed');
   const content = speed.querySelector('.advanced-content');
-  tip(content, '测量当前浏览器与 ZTE U30 Air 之间的局域网速率和延迟。');
-  content.append(test, result);
+  content.innerHTML = '<div class="zte-speed-actions"><div class="zte-speed-controls"></div>' +
+    '<small class="hint">设备直连 · 单次最多约 66 MiB</small></div>' +
+    '<div class="zte-speed-result" role="status"><span data-speed-status></span>' +
+    '<dl class="zte-speed-metrics" hidden></dl></div>';
+  const select = document.createElement('select');
+  select.append(new Option('优先境内', 'auto'), new Option('Cloudflare', 'cloudflare'));
+  select.value = speedNode;
+  select.addEventListener('change', () => {
+    speedNode = select.value;
+    speedResult = undefined;
+    updateSpeedPanel(content);
+  });
+  const picker = themedSelect(select, '测速节点');
+  picker.querySelector('button').setAttribute('aria-label', '测速节点');
+  const test = actionButton('开始测速');
+  test.dataset.speedTest = '';
+  test.addEventListener('click', () => { void speedTest(); });
+  content.querySelector('.zte-speed-controls').append(picker, test);
+  updateSpeedPanel(content);
   return speed;
 }
 
@@ -1505,73 +1517,52 @@ function bindControls(details, group) {
   }, status);
 }
 
-const speedProbeBytes = 256 * 1024;
-const speedSampleLimit = 16 * 1024 * 1024;
-
-async function downloadSpeedSample(size) {
-  const response = await post('speed/download', {bytes:size});
-  const start = performance.now();
-  const reader = response.body.getReader();
-  let bytes = 0;
-  for (;;) {
-    const {value, done} = await reader.read();
-    if (done) break;
-    bytes += value.byteLength;
-  }
-  if (bytes !== size) throw new Error('未收到完整的测速样本');
-  return {bytes, durationMs:Math.max(performance.now() - start, 1)};
-}
-
-async function uploadSpeedSample(size, block) {
-  const parts = [];
-  for (let left = size; left > 0; left -= block.length) {
-    parts.push(block.subarray(0, Math.min(left, block.length)));
-  }
-  const response = await nativeFetch('/v1/speed/upload', {
-    method:'POST', body:new Blob(parts, {type:'application/octet-stream'}),
-    signal:AbortSignal.timeout(18000),
-  });
-  checkSession(response);
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || '上传测速失败');
-  if (data.bytes !== size || !(data.durationMs > 0)) throw new Error('未收到完整的测速样本');
-  return data;
-}
-
-async function measureLinkSpeed(transfer) {
-  const probe = await transfer(speedProbeBytes);
-  const targetMs = 1200;
-  const size = Math.min(speedSampleLimit, Math.round(probe.bytes * targetMs / probe.durationMs));
-  const sample = size > speedProbeBytes ? await transfer(size) : probe;
-  return sample.bytes * 8 / sample.durationMs / 1000;
-}
-
-function updateSpeedPanel() {
-  const panel = app.querySelector('[data-monitor-rows="speed"]');
+function updateSpeedPanel(panel = app.querySelector('[data-monitor-rows="speed"]')) {
   if (!panel) return;
-  panel.querySelector('button').disabled = speedRunning;
-  panel.querySelector('output').textContent = speedResult;
+  panel.querySelector('[data-speed-test]').disabled = speedRunning;
+  const select = panel.querySelector('select');
+  select.disabled = speedRunning;
+  syncPickers.get(select)?.();
+  const status = panel.querySelector('[data-speed-status]');
+  const metrics = panel.querySelector('.zte-speed-metrics');
+  const data = speedResult;
+  status.dataset.failed = String(Boolean(data?.error));
+  setText(status, speedRunning ? '正在测速…' : data?.error || [data?.target, data?.targetNote].filter(Boolean).join(' · '));
+  metrics.hidden = !data?.target;
+  if (!data?.target) return;
+  metrics.replaceChildren(...[
+    ['延迟', number(data.latencyMs, ' ms', 1)],
+    ...[['下载', 'download'], ['上传', 'upload']].map(([label, key]) => {
+      const measured = Number.isFinite(data[key + 'Mbps']);
+      return [label, measured ? formatNetworkRate(data[key + 'Mbps'] * 1000) : '未测得',
+        data[key + (measured ? 'Note' : 'Error')]];
+    }),
+  ].map(([label, value, note]) => {
+    const row = document.createElement('div');
+    const title = document.createElement('dt');
+    const reading = document.createElement('dd');
+    title.textContent = label;
+    reading.textContent = value || '—';
+    row.append(title, reading);
+    if (note) {
+      const detail = document.createElement('dd');
+      detail.className = 'zte-speed-note';
+      detail.textContent = note;
+      row.append(detail);
+    }
+    return row;
+  }));
 }
 
 async function speedTest() {
   if (speedRunning) return;
   speedRunning = true;
-  speedResult = '测速中';
+  speedResult = undefined;
   updateSpeedPanel();
   try {
-    const pings = [];
-    for (let i = 0; i < 3; i++) {
-      const start = performance.now();
-      await (await post('speed/ping')).json();
-      pings.push(performance.now() - start);
-    }
-    const rtt = pings.sort((a, b) => a - b)[1];
-    const down = await measureLinkSpeed(downloadSpeedSample);
-    const block = crypto.getRandomValues(new Uint8Array(64 * 1024));
-    const up = await measureLinkSpeed(size => uploadSpeedSample(size, block));
-    speedResult = '延迟 ' + number(rtt, ' ms') + ' · 下载 ' + number(down, ' Mbps', 1) + ' · 上传 ' + number(up, ' Mbps', 1);
+    speedResult = await (await post('speed/internet', {node:speedNode}, 47000)).json();
   } catch (error) {
-    speedResult = error.message;
+    speedResult = {error:error.message || '测速失败，请稍后再试'};
   } finally {
     speedRunning = false;
     updateSpeedPanel();

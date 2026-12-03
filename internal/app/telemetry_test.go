@@ -81,6 +81,25 @@ func TestMobileRadioUsesRegistryWhileFactoryRefreshes(t *testing.T) {
 	}
 }
 
+func TestZTEOverviewUsesSignalForServingRadio(t *testing.T) {
+	const dump = `Phone Id=0
+ mServiceState={mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=HOME cellIdentity=CellIdentityNr:{ mNci=1234 } }]}
+ mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rsrp=-95 rsrq=-13, mNr=CellSignalStrengthNr:{ ssRsrp=-90 ssRsrq=2147483647 ssSinr=18 }}
+ Phone Id=1
+ mServiceState={mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=HOME cellIdentity=CellIdentityLte:{ mCi=4321 } }]}
+ mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rsrp=-98 rsrq=-11 rssnr=2147483647}`
+	nr := parseRegistry(dump, "0")
+	if got := zteOverviewSignal(nr, object{"rsrq": "-13", "ss_rsrp": "-104"}); got["rsrp"] != -90 || got["sinr"] != 18 || got["rsrq"] != nil {
+		t.Fatalf("NR signal mixed in LTE readings or lost a registry measurement: %v", got)
+	}
+	if got := zteOverviewSignal(nr, object{"ss_rsrq": "-14"}); got["rsrq"] != -14 {
+		t.Fatalf("valid NR measurement from the factory API was lost: %v", got)
+	}
+	if got := zteOverviewSignal(parseRegistry(dump, "1"), object{"ss_sinr": "18"}); got["rsrp"] != -98 || got["rsrq"] != -11 || got["sinr"] != nil {
+		t.Fatalf("LTE signal used the wrong SIM or an NR measurement: %v", got)
+	}
+}
+
 func TestZTEOverviewReturnsQoSAsSoonAsModemResponds(t *testing.T) {
 	now := time.Now()
 	radio := object{"serving": object{"rat": "NR"}}
