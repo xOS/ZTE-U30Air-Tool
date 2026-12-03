@@ -42,6 +42,7 @@ var (
 	wifiAddress      = regexp.MustCompile(`\bIP:\s*/?([^,\s]+)`)
 	wifiSecurityType = regexp.MustCompile(`\bSecurity type:\s*(\d+)`)
 	wifiStandard     = regexp.MustCompile(`\bWi-Fi standard:\s*(\d+)`)
+	wifiSavedColumns = regexp.MustCompile(`^\s*(\d+)\s+(.+?)\s+(\S+)\s*$`)
 )
 
 // New constructs the Wi-Fi uplink controller with its persistent policy path.
@@ -320,6 +321,74 @@ type availableWifi struct {
 	Security  string `json:"security"`
 	Frequency int    `json:"frequency"`
 	RSSI      int    `json:"rssi"`
+}
+
+type savedNetwork struct {
+	ID       string `json:"id"`
+	SSID     string `json:"ssid"`
+	Security string `json:"security"`
+}
+
+func savedNetworks(output string) []savedNetwork {
+	networks := make([]savedNetwork, 0)
+	index := map[string]int{}
+	for line := range strings.SplitSeq(output, "\n") {
+		fields := wifiSavedColumns.FindStringSubmatch(line)
+		if fields == nil || fields[2] == "" {
+			continue
+		}
+		security := strings.ToLower(fields[3])
+		switch {
+		case strings.Contains(security, "sae"):
+			security = "wpa3"
+		case strings.Contains(security, "psk"):
+			security = "wpa2"
+		case strings.Contains(security, "owe"):
+			security = "owe"
+		case security == "open" || security == "none":
+			security = "open"
+		}
+		if known, ok := index[fields[1]]; ok {
+			if security == "wpa3" {
+				networks[known].Security = security
+			}
+			continue
+		}
+		index[fields[1]] = len(networks)
+		networks = append(networks, savedNetwork{fields[1], fields[2], security})
+	}
+	return networks
+}
+
+func (w *Uplink) Saved(ctx context.Context) (map[string]any, error) {
+	out, err := androidWifi(ctx, "list-networks")
+	if err != nil || !(strings.Contains(out, "Security type") || strings.TrimSpace(out) == "No networks") {
+		return nil, fmt.Errorf("无法读取 Android 已保存的上联网络")
+	}
+	return map[string]any{"saved": savedNetworks(out)}, nil
+}
+
+func connectSavedNetwork(ctx context.Context, id string) error {
+	n, err := strconv.ParseUint(id, 10, 31)
+	if err != nil || strconv.FormatUint(n, 10) != id {
+		return fmt.Errorf("无效的已保存 Wi-Fi 网络")
+	}
+	out, err := androidWifi(ctx, "list-networks")
+	if err != nil || !slices.ContainsFunc(savedNetworks(out), func(network savedNetwork) bool { return network.ID == id }) {
+		return fmt.Errorf("该网络已不在 Android 的保存列表中")
+	}
+	// B14 IWifiManager.enableNetwork(int, boolean, String) selects the existing profile.
+	framework, err := os.ReadFile("/apex/com.android.wifi/javalib/framework-wifi.jar")
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(framework)) != "f4a358056dcf9954f2b887546608535fa72996ce4267272b9d90feba5203883c" {
+		return fmt.Errorf("此版本的 Android 重连接口尚未核对")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	result, err := exec.CommandContext(ctx, "/system/bin/service", "call", "wifi", "23", "i32", id, "i32", "1", "s16", "com.android.shell").Output()
+	if err != nil || !strings.Contains(string(result), "Parcel(00000000 00000001") {
+		return fmt.Errorf("Android 未接受已保存网络的连接请求")
+	}
+	return nil
 }
 
 func wifiSecurity(flags string) string {
@@ -605,6 +674,12 @@ func (w *Uplink) Route(ctx context.Context, input map[string]any) (map[string]an
 		}
 		return map[string]any{"networks": networks}, nil
 	case "connect":
+		if id := jsonvalue.Text(input["networkID"]); w.station && id != "" {
+			if err := connectSavedNetwork(ctx, id); err != nil {
+				return nil, err
+			}
+			return map[string]any{"requested": true, "saved": true}, nil
+		}
 		args, err := wifiConnectArgs(input)
 		if err != nil {
 			return nil, err

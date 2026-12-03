@@ -35,6 +35,39 @@ for binary in openlist tailscale tailscaled lpac; do
   cp -p "$root/module/bin/$binary" "$package/bin/$binary"
 done
 
+# Compile the independent Android IKE client from source. Keep SDK and D8 out
+# of the module and allow offline builds with preinstalled tools.
+cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/zte-u30air-tool
+mkdir -p "$cache" "$work/wfc-classes"
+android_jar=${WFC_ANDROID_JAR:-"$cache/android-33-system.jar"}
+d8_jar=${WFC_D8_JAR:-"$cache/r8-8.3.37.jar"}
+verify_build_tool() {
+  printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c -
+}
+if [ -z "${WFC_ANDROID_JAR:-}" ]; then
+  sdk_sha=a71eb5eea6dfa4152a64e80f6afa3cd2fdd9b09bb533501b09ed8bfe1b1000ff
+  if [ ! -f "$android_jar" ]; then
+    curl -fsSL --retry 2 'https://android.googlesource.com/platform/prebuilts/sdk/+/refs/tags/android-13.0.0_r83/33/system/android.jar?format=TEXT' -o "$work/android.txt"
+    base64 --decode < "$work/android.txt" > "$work/android.jar"
+    verify_build_tool "$sdk_sha" "$work/android.jar"
+    mv -f "$work/android.jar" "$android_jar"
+  fi
+  verify_build_tool "$sdk_sha" "$android_jar"
+fi
+if [ -z "${WFC_D8_JAR:-}" ]; then
+  d8_sha=59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439
+  if [ ! -f "$d8_jar" ]; then
+    curl -fsSL --retry 2 'https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.3.37/r8-8.3.37.jar' -o "$work/r8.jar"
+    verify_build_tool "$d8_sha" "$work/r8.jar"
+    mv -f "$work/r8.jar" "$d8_jar"
+  fi
+  verify_build_tool "$d8_sha" "$d8_jar"
+fi
+javac --release 11 -classpath "$android_jar" -d "$work/wfc-classes" "$root/internal/app/platform/zte-wfc/"*.java
+jar cf "$work/wfc-classes.jar" -C "$work/wfc-classes" .
+java -cp "$d8_jar" com.android.tools.r8.D8 --min-api 33 --lib "$android_jar" \
+  --output "$package/bin/zte-wfc-tunnel.jar" "$work/wfc-classes.jar"
+
 cd "$root"
 GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' \
   -o "$package/bin/zte-u30air-tool" ./cmd/zte-u30air-tool

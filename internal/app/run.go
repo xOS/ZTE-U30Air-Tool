@@ -45,12 +45,19 @@ func Run() {
 	bind := flag.String("bind", "127.0.0.1", "listen address")
 	leases := flag.String("client-hosts", moduleinfo.ClientHosts, "DNSmasq static leases")
 	prepareDHCP := flag.Bool("prepare-dhcp-range", false, "prepare the hotspot DHCP range and exit")
+	prepareNativeDHCP := flag.Bool("prepare-native-dhcp", false, "prepare the staged B14 hotspot DHCP configuration and exit")
 	flag.Parse()
 	if *device != "u30air" {
 		log.Fatal("此项目只支持 U30 Air")
 	}
 	if *prepareDHCP {
 		if err := prepareZTEDHCP(context.Background(), systemCommand, hotspotDHCPConfig); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *prepareNativeDHCP {
+		if err := prepareNativeHotspotDHCP(context.Background(), systemCommand); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -154,6 +161,7 @@ func Run() {
 	ui.wiredADBPath = filepath.Join(*dir, "wired-adb.json")
 	ui.simDataPath = filepath.Join(*dir, "sim-data.json")
 	ui.lpacPath = filepath.Join(filepath.Dir(executable), "lpac")
+	ui.wfcTunnelPath = filepath.Join(filepath.Dir(executable), "zte-wfc-tunnel.jar")
 	ui.volte.path = filepath.Join(*dir, "volte.json")
 	var androidTuningConfig commandFunc
 	if zteB14 {

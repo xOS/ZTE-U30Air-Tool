@@ -18,6 +18,157 @@ import (
 
 const hotspotDHCPConfig = moduleinfo.HotspotDir + "/hotspot-dhcp.conf"
 const hotspotDHCPDirective = "conf-file=" + hotspotDHCPConfig
+const nativeDHCPProperty = "tether_enable_legacy_dhcp_server"
+const nativeDHCPState = moduleinfo.StateDir + "/native-hotspot-dhcp.json"
+
+type nativeDHCPSettings struct {
+	Previous string `json:"previous"`
+	Gateway  string `json:"gateway"`
+	Mask     string `json:"mask"`
+	Start    string `json:"start"`
+	End      string `json:"end"`
+	Lease    string `json:"lease"`
+}
+
+func (settings nativeDHCPSettings) rangeConfig() (string, error) {
+	for _, address := range []string{settings.Gateway, settings.Mask, settings.Start, settings.End} {
+		ip, err := netip.ParseAddr(address)
+		if err != nil || !ip.Is4() {
+			return "", fmt.Errorf("无法确认原厂热点的 IPv4 地址池")
+		}
+	}
+	gateway, _ := netip.ParseAddr(settings.Gateway)
+	mask := net.ParseIP(settings.Mask).To4()
+	bits, _ := net.IPMask(mask).Size()
+	if bits < 16 || bits > 30 {
+		return "", fmt.Errorf("原厂热点的 DHCP 子网掩码无效")
+	}
+	subnet := &net.IPNet{IP: gateway.AsSlice(), Mask: net.IPMask(mask)}
+	first, _ := netip.ParseAddr(settings.Start)
+	last, _ := netip.ParseAddr(settings.End)
+	if !validClientIP(first, subnet) || !validClientIP(last, subnet) || first.Compare(last) > 0 ||
+		(first.Compare(gateway) <= 0 && last.Compare(gateway) >= 0) {
+		return "", fmt.Errorf("原厂热点没有返回有效的 DHCP 地址池")
+	}
+	return zteDHCPRange(settings.Gateway, settings.Mask, settings.Start, settings.End, settings.Lease)
+}
+
+func persistedNativeDHCP(data []byte) bool {
+	var config struct {
+		Settings []struct {
+			Name  string `xml:"name,attr"`
+			Value string `xml:"value,attr"`
+		} `xml:"setting"`
+	}
+	if err := xml.Unmarshal(data, &config); err != nil {
+		return false
+	}
+	for _, entry := range config.Settings {
+		if entry.Name == "connectivity/"+nativeDHCPProperty && entry.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
+
+func prepareNativeHotspotDHCP(ctx context.Context, run commandFunc) error {
+	const empty = "# Android DHCP manages the hotspot"
+	var settings nativeDHCPSettings
+	if statefile.ReadJSON(nativeDHCPState, &settings) != nil || settings.Gateway == "" {
+		return writeDHCPRange(hotspotDHCPConfig, empty)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	config, err := run(ctx, "/system/bin/abx2xml", "/data/system/users/0/settings_config.xml", "-")
+	if err != nil || !persistedNativeDHCP(config) {
+		return writeDHCPRange(hotspotDHCPConfig, empty)
+	}
+	line, err := settings.rangeConfig()
+	if err != nil {
+		return writeDHCPRange(hotspotDHCPConfig, empty)
+	}
+	return writeDHCPRange(hotspotDHCPConfig, line)
+}
+
+func (u *webUI) nativeHotspotDHCP(ctx context.Context, password, action string) (object, error) {
+	if !u.zteB14 || u.stock.zte == nil {
+		return nil, fmt.Errorf("仅支持核对过 DHCP 接口的 U30 Air B14 固件")
+	}
+	z := u.stock.zte
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	var settings nativeDHCPSettings
+	if err := statefile.ReadJSON(nativeDHCPState, &settings); err != nil {
+		return nil, fmt.Errorf("无法读取热点固定 IP 配置")
+	}
+	run := u.runner()
+	readProperty := func() string {
+		out, err := run(ctx, "/system/bin/device_config", "get", "connectivity", nativeDHCPProperty)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
+	setProperty := func(value string) error {
+		args := []string{"put", "connectivity", nativeDHCPProperty, value}
+		if value == "null" {
+			args = []string{"delete", "connectivity", nativeDHCPProperty}
+		}
+		if _, err := run(ctx, "/system/bin/device_config", args...); err != nil || readProperty() != value {
+			return fmt.Errorf("Android 未接受热点 DHCP 模式设置")
+		}
+		return nil
+	}
+	switch action {
+	case "", "status":
+	case "enable":
+		previous := readProperty()
+		if previous != "null" && previous != "false" && previous != "true" {
+			return nil, fmt.Errorf("无法读取 Android DHCP 模式")
+		}
+		if settings.Gateway != "" {
+			previous = settings.Previous
+		}
+		if err := z.authenticate(ctx, password); err != nil {
+			return nil, err
+		}
+		data, err := z.read(ctx, "lan_ipaddr,lan_netmask,dhcpStart,dhcpEnd,dhcpLease_hour,dhcpEnabled")
+		if err != nil || stockText(data, "dhcpEnabled") == "0" {
+			return nil, fmt.Errorf("请先启用原厂热点的 DHCP 地址池")
+		}
+		hours := zteLeaseHours(data)
+		if hours < 1 || hours > 168 {
+			hours = 24
+		}
+		next := nativeDHCPSettings{previous, stockText(data, "lan_ipaddr"), stockText(data, "lan_netmask"),
+			stockText(data, "dhcpStart"), stockText(data, "dhcpEnd"), strconv.Itoa(hours * 3600)}
+		if _, err := next.rangeConfig(); err != nil {
+			return nil, err
+		}
+		if err := statefile.SaveJSON(nativeDHCPState, next); err != nil {
+			return nil, err
+		}
+		if err := setProperty("true"); err != nil {
+			_ = statefile.SaveJSON(nativeDHCPState, settings)
+			return nil, err
+		}
+		settings = next
+	case "cancel":
+		if settings.Gateway != "" {
+			if err := setProperty(settings.Previous); err != nil {
+				return nil, err
+			}
+			settings = nativeDHCPSettings{}
+			if err := statefile.SaveJSON(nativeDHCPState, settings); err != nil {
+				return nil, err
+			}
+		}
+	default:
+		return nil, fmt.Errorf("无效的热点 DHCP 操作")
+	}
+	ready, status := reservationStatusOn(ctx, run, zteLAN)
+	return object{"staged": settings.Gateway != "", "active": ready, "status": status}, nil
+}
 
 func hotspotDHCPRange(gateway, first, last, lease string) (string, error) {
 	prefix, err := netip.ParsePrefix(gateway)
@@ -153,13 +304,17 @@ func reservationStatusOn(ctx context.Context, run commandFunc, iface string) (bo
 	if err != nil {
 		return false, "unavailable"
 	}
-	if !strings.Contains(string(output), `"dnsmasq"`) {
-		return false, "framework"
-	}
+	listening := false
 	for line := range strings.SplitSeq(string(output), "\n") {
 		if strings.Contains(line, "%"+iface+":67") && !strings.Contains(line, `"dnsmasq"`) {
 			return false, "framework"
 		}
+		if strings.Contains(line, `"dnsmasq"`) && (strings.Contains(line, "%"+iface+":67") || strings.Contains(line, "0.0.0.0:67")) {
+			listening = true
+		}
+	}
+	if !listening {
+		return false, "framework"
 	}
 	if subnet, _ := hotspotIPv4(iface); subnet != nil {
 		for line := range strings.SplitSeq(statefile.ReadText(hotspotDHCPConfig), "\n") {
@@ -225,6 +380,9 @@ func zteDHCPRange(gateway, mask, first, last, lease string) (string, error) {
 
 func (u *webUI) clientReservationStatus(ctx context.Context) (bool, string) {
 	if u.stock.zte != nil {
+		if u.repeater.live.Load() != nil {
+			return true, "ready"
+		}
 		if !strings.Contains(statefile.ReadText(dnsmasqConfigPath), hotspotDHCPDirective) {
 			return false, "framework"
 		}

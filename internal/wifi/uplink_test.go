@@ -93,3 +93,13 @@ func TestSupplicantNetworksDecodesAndDeduplicatesResults(t *testing.T) {
 		t.Fatalf("supplicant scan = %#v, want %#v", got, want)
 	}
 }
+func TestSavedNetworksKeepOneEntryPerAndroidProfile(t *testing.T) {
+	out := "Network Id      SSID                         Security type\n" +
+		"0               Home network                 wpa2-psk\n" +
+		"0               Home network                 wpa3-sae\n" +
+		"1               Guest network                open\n"
+	profiles := savedNetworks(out)
+	if len(profiles) != 2 || profiles[0] != (savedNetwork{"0", "Home network", "wpa3"}) || profiles[1].ID != "1" {
+		t.Fatalf("unexpected profile listing: %#v", profiles)
+	}
+}

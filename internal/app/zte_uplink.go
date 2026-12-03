@@ -49,6 +49,9 @@ func (u *webUI) zteStation(ctx context.Context, password string, input object) (
 	if u.zteB14Station && action == "credentials" {
 		return u.wifiUplink.CurrentCredentials(ctx), nil
 	}
+	if u.zteB14Station && action == "saved" {
+		return u.wifiUplink.Saved(ctx)
+	}
 	z := u.stock.zte
 	if u.zteB14Station {
 		z.mu.Lock()
@@ -89,7 +92,7 @@ func (u *webUI) zteStation(ctx context.Context, password string, input object) (
 			return object{}, nil
 		}
 		if reading || (action == "toggle" && input["enabled"] == false) {
-			return object{"enabled": false, "connected": false, "hotspotOn": true, "switchHotspot": u.zteB14Station}, nil
+			return object{"enabled": false, "connected": false, "hotspotOn": true, "switchHotspot": u.zteB14Station, "savedNetworks": u.zteB14Station}, nil
 		}
 		if u.zteB14Station && action == "toggle" && input["enabled"] == true && input["switchHotspot"] == true {
 			return u.zteSwitchHotspotToStation(ctx, password, input)
@@ -101,11 +104,14 @@ func (u *webUI) zteStation(ctx context.Context, password string, input object) (
 	}
 	if u.zteB14Station {
 		state, err := u.zteStationRoute(ctx, input)
-		if err != nil || !known {
+		if err != nil {
 			return state, err
 		}
 		state = maps.Clone(state)
-		state["hotspotOn"] = false
+		state["savedNetworks"] = true
+		if known {
+			state["hotspotOn"] = false
+		}
 		return state, nil
 	}
 	if reading {
@@ -177,6 +183,7 @@ func (u *webUI) zteSwitchHotspotToStation(ctx context.Context, password string, 
 		if err == nil {
 			state = maps.Clone(state)
 			state["hotspotOn"] = false
+			state["savedNetworks"] = true
 			return state, nil
 		}
 	}

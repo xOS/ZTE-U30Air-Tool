@@ -278,6 +278,7 @@ func (u *webUI) zteWiFiCallingState(ctx context.Context, slot int, input object,
 	}
 	requested := enabled
 	var update func() error
+	var profileKey string
 	if u.simDataPath != "" {
 		profile := zteActiveICCID(ctx, run, slot)
 		if profile == "" {
@@ -287,10 +288,10 @@ func (u *webUI) zteWiFiCallingState(ctx context.Context, slot int, input object,
 		if err != nil {
 			return nil, err
 		}
-		key := zteSIMKey(profile)
-		requested = config[key]
+		profileKey = zteSIMKey(profile)
+		requested = config[profileKey]
 		update = func() error {
-			config[key] = requested
+			config[profileKey] = requested
 			return statefile.SaveJSON(u.simDataPath+".wfc", config)
 		}
 	}
@@ -329,6 +330,9 @@ func (u *webUI) zteWiFiCallingState(ctx context.Context, slot int, input object,
 		return nil, errors.New("活动 SIM 已切换，请刷新后再试")
 	}
 	result["active"], result["subscription"], result["enabled"] = true, sub, enabled
+	if history := u.wfcVerification(slot, profileKey); history != nil {
+		result["independentVerification"] = history
+	}
 	result["state"] = "off"
 	if enabled {
 		// Android MMTEL voice capability (1) over IWLAN (1).

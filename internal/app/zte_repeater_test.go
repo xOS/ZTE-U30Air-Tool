@@ -51,7 +51,7 @@ func TestZTERepeaterDHCPReplyAndLeaseIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	info := &zteRepeaterInfo{leases: make(map[string]zteDHCPLease)}
+	info := &zteRepeaterInfo{network: profile.zteRelayNetwork, leases: make(map[string]zteDHCPLease)}
 	go serveZTERepeaterDHCP(server, profile.zteRelayNetwork, []net.IP{dns}, info)
 	exchange := func(req *dhcpv4.DHCPv4) *dhcpv4.DHCPv4 {
 		t.Helper()
@@ -105,6 +105,39 @@ func TestZTERepeaterDHCPReplyAndLeaseIsolation(t *testing.T) {
 	}
 	if info.lease(discover2.ClientHWAddr.String()).address != nil {
 		t.Fatal("a rejected request appeared as a confirmed lease")
+	}
+	info.setReservations(map[string]clientPreference{
+		discover1.ClientHWAddr.String(): {FixedIP: "192.168.57.90"},
+		"02:00:00:00:00:03":             {FixedIP: "192.168.57.82"},
+	})
+	request, err = dhcpv4.NewRequestFromOffer(offer1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := exchange(request); response.MessageType() != dhcpv4.MessageTypeNak {
+		t.Fatalf("previous dynamic lease was renewed after a reservation: %v", response)
+	}
+	reserved := exchange(discover1)
+	request, err = dhcpv4.NewRequestFromOffer(reserved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := exchange(request); response.MessageType() != dhcpv4.MessageTypeAck || response.YourIPAddr.String() != "192.168.57.90" {
+		t.Fatalf("fixed address outside the dynamic pool was not acknowledged: %v", response)
+	}
+	discover4, err := dhcpv4.NewDiscovery(net.HardwareAddr{2, 0, 0, 0, 0, 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := exchange(discover4); response.YourIPAddr.String() != "192.168.57.80" {
+		t.Fatalf("old dynamic lease was not released: %v", response)
+	}
+	discover5, err := dhcpv4.NewDiscovery(net.HardwareAddr{2, 0, 0, 0, 0, 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := exchange(discover5); response.YourIPAddr.String() != "192.168.57.83" {
+		t.Fatalf("offline reservation was offered to a different device: %v", response)
 	}
 }
 

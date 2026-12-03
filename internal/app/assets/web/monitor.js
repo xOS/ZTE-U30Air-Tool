@@ -90,6 +90,7 @@ const smsChanges = ['/v1/sms/read-all', '/v1/sms/delete-read'];
 let smsMessages = new Map();
 const pendingReads = new Set();
 const draftKey = 'zte-u30air-sms-draft';
+const uplinkStatusKey = 'zte-u30air-uplink-status';
 let smsSending = false, smsFeedback = '';
 const adminStorageKey = 'm2a_admin';
 const sessionMarker = 'zte-browser-session';
@@ -112,6 +113,7 @@ export async function resumeSession(active) {
   }
   try {
     sessionStorage.removeItem(adminStorageKey);
+    sessionStorage.removeItem(uplinkStatusKey);
   } catch {}
 }
 
@@ -119,6 +121,7 @@ function finishSignOut() {
   try {
     sessionStorage.removeItem(adminStorageKey);
     sessionStorage.removeItem(draftKey);
+    sessionStorage.removeItem(uplinkStatusKey);
   } catch {}
   reset();
   location.reload();
@@ -1369,8 +1372,8 @@ function actionButton(label) {
   return button;
 }
 
-function showSaveResult(output, state, detail = '') {
-  const label = {pending:'正在保存', success:'保存成功', error:'保存失败'}[state];
+function showSaveResult(output, state, detail = '', operation = '保存') {
+  const label = {pending:'正在' + operation, success:operation + '成功', error:operation + '失败'}[state];
   const message = detail instanceof Error ?
     (['TimeoutError','AbortError'].includes(detail.name) ? '设备响应超时，请刷新核对结果后再试' : detail.message) : detail;
   const result = output.firstElementChild?.classList.contains('zte-save-result') ?
@@ -3710,6 +3713,160 @@ function mountZTETrafficLimits(page) {
 
 const zteProfileInventory = new Map();
 
+function mountWFCTransport(content, slot, registrationActions, onVerification) {
+  const testPanel = document.createElement('div');
+  testPanel.className = 'advanced-content';
+  const title = document.createElement('h3');
+  title.textContent = 'Wi-Fi Calling 独立通路';
+  testPanel.append(title);
+  tip(testPanel, '验证隧道检测 SIM 鉴权、IPsec 和运营商 IMS 代理。验证注册通过上联 Wi‑Fi 直连，完成临时 IMS 注册并注销。');
+  const profiles = document.createElement('select');
+  const name = document.createElement('input');
+  name.maxLength = 40;
+  const address = document.createElement('input');
+  address.placeholder = 'socks5://主机:端口 或 https://主机:端口';
+  const username = document.createElement('input');
+  const credential = document.createElement('input');
+  credential.type = 'password';
+  credential.autocomplete = 'new-password';
+  const save = actionButton('保存配置');
+  const remove = actionButton('删除配置');
+  const test = actionButton('检测通路');
+  const sim = actionButton('检测 SIM');
+  const tunnel = actionButton('验证隧道');
+  tunnel.disabled = true;
+  const register = actionButton('验证注册');
+  register.disabled = true;
+  const feedback = document.createElement('output');
+  feedback.setAttribute('aria-live', 'polite');
+  const registrationFeedback = document.createElement('output');
+  registrationFeedback.setAttribute('aria-live', 'polite');
+  registrationActions.append(register, registrationFeedback);
+  const fields = document.createElement('div');
+  fields.className = 'advanced-fields';
+  fields.append(field('测试线路', themedSelect(profiles, '选择已保存代理')),
+    field('配置名称', name), field('代理地址', address), field('账号', username), field('密码', credential));
+  const actions = document.createElement('div');
+  actions.className = 'advanced-actions';
+  actions.append(save, remove, test, sim, tunnel, feedback);
+  testPanel.append(fields, actions);
+  content.append(testPanel);
+
+  let saved = {};
+  let pending = false;
+  let independentTunnel = false;
+  const request = async (action, data = {}) =>
+    (await post('mobile/wfc-transport', {action, slot:slot.value, ...data},
+      ({'test-tunnel':47000, 'test-registration':75000})[action] || 31000)).json();
+  const showProfile = () => {
+    const profile = saved[profiles.value];
+    name.value = profiles.value;
+    address.value = profile?.url || '';
+    username.value = profile?.username || '';
+    credential.value = '';
+    credential.placeholder = profile?.passwordSet ? '已保存，留空沿用' : '';
+    remove.disabled = pending || !profiles.value;
+  };
+  const showProfiles = (data, selected) => {
+    saved = data.profiles || {};
+    if (typeof data.independentTunnel === 'boolean') independentTunnel = data.independentTunnel;
+    syncOptions(profiles, [new Option('Wi-Fi 直连', ''), ...Object.keys(saved).sort().map(name => new Option(name, name))]);
+    profiles.value = Object.hasOwn(saved, selected) ? selected : '';
+    syncPickers.get(profiles)?.();
+    showProfile();
+  };
+  const run = async work => {
+    if (pending) return;
+    pending = true;
+    for (const el of [save, test, sim, tunnel, register, remove, profiles, name, address, username, credential]) el.disabled = true;
+    syncPickers.get(profiles)?.();
+    try { await work(); }
+    catch (error) { showSaveResult(feedback, 'error', error); }
+    finally {
+      pending = false;
+      for (const el of [save, test, sim, profiles, name, address, username, credential]) el.disabled = false;
+      remove.disabled = !profiles.value;
+      tunnel.disabled = !independentTunnel;
+      register.disabled = !independentTunnel;
+      syncPickers.get(profiles)?.();
+    }
+  };
+  profiles.addEventListener('change', showProfile);
+  save.addEventListener('click', () => run(async () => {
+    const key = name.value.trim();
+    showSaveResult(feedback, 'pending');
+    showProfiles(await request('save', {name:key, url:address.value, username:username.value,
+      proxyPassword:credential.value, keepPassword:key === profiles.value}), key);
+    showSaveResult(feedback, 'success');
+  }));
+  remove.addEventListener('click', () => run(async () => {
+    showProfiles(await request('remove', {name:profiles.value}), '');
+    showSaveResult(feedback, 'success', '代理配置已删除');
+  }));
+  test.addEventListener('click', () => run(async () => {
+    setText(feedback, '正在验证 ePDG…');
+    const data = await request('test', {name:profiles.value});
+    const notices = {14:'加密提议不匹配', 17:'需更换密钥交换组', 16390:'网关要求 Cookie 重试'};
+    const results = (data.ports || []).map(port => 'UDP ' + port.port + ' ' +
+      ({response:'收到 IKE 响应', 'ike-notify':notices[port.notify] || '收到 IKE 通知 ' + port.notify,
+        timeout:'发出 ' + ((port.sentIPv4 || 0) + (port.sentIPv6 || 0)) + ' 个请求，未收到有效响应',
+        'not-sent':port.error || '请求未发出', 'proxy-error':port.error || '代理连接失败'}[port.state] || '无法读取'));
+    feedback.textContent = data.target + ' · ' + results.join('；');
+  }));
+  sim.addEventListener('click', () => run(async () => {
+    setText(feedback, '正在检测 SIM 应用…');
+    const data = await request('sim');
+    setText(feedback, [['USIM',data.usim], ['ISIM',data.isim]].map(([app, ready]) => app + (ready ? ' 可访问' : ' 不可访问')).join(' · '));
+  }));
+  tunnel.addEventListener('click', () => run(async () => {
+    const requestedSlot = slot.value;
+    showSaveResult(feedback, 'pending', '通过上联 Wi‑Fi 建立独立隧道', '验证');
+    try {
+      const data = await request('test-tunnel');
+      onVerification(requestedSlot, data);
+      if (data.sipStatus) {
+        showSaveResult(feedback, 'success', 'SIM 鉴权成功 · IPsec 已验证 · IMS 代理响应 ' + data.sipStatus, '验证');
+      } else if (data.tunnelEstablished) {
+        setText(feedback, 'SIM 鉴权成功 · 隧道已建立 · IMS 代理暂未响应');
+      } else {
+        const status = data.ikeAuthenticated ? 'SIM 鉴权通过，未完成 IPsec 协商' :
+          data.state === 'wifi' ? '上联 Wi‑Fi 或 ePDG 解析不可用' : '未完成运营商鉴权';
+        showSaveResult(feedback, 'error', status + (data.ikeNotify ? ' · IKE 通知 ' + data.ikeNotify : ''), '验证');
+      }
+    } catch (error) {
+      showSaveResult(feedback, 'error', error, '验证');
+    }
+  }));
+  register.addEventListener('click', () => run(async () => {
+    const requestedSlot = slot.value;
+    showSaveResult(registrationFeedback, 'pending', '与运营商协商 IMS 注册', '验证');
+    try {
+      const result = await request('test-registration');
+      onVerification(requestedSlot, result);
+      if (requestedSlot !== slot.value) {
+        setText(registrationFeedback, '');
+        return;
+      }
+      const saved = result.verificationSaveFailed ? ' · 验证记录保存失败' : '';
+      if (result.imsBinding && result.imsDeregister === 200) {
+        showSaveResult(registrationFeedback, 'success', 'IMS 注册及注销均成功' + saved, '验证');
+      } else {
+        const detail = result.imsBinding ? 'IMS 已注册，注销未确认' :
+          result.imsRegister ? '注册响应 ' + result.imsRegister :
+          result.imsProtectedTCP ? '安全 TCP 已连通，注册未完成' :
+          result.imsAKA ? '鉴权成功，安全 TCP 未连通' :
+          result.imsAKASync ? 'SIM 需要鉴权同步' :
+          result.imsInitial ? '初始注册响应 ' + result.imsInitial : '未完成 IMS 初始注册';
+        showSaveResult(registrationFeedback, 'error', detail + saved, '验证');
+      }
+    } catch (error) {
+      if (requestedSlot === slot.value) showSaveResult(registrationFeedback, 'error', error, '验证');
+    }
+  }));
+  slot.addEventListener('change', () => setText(registrationFeedback, ''));
+  void run(async () => showProfiles(await request('list'), ''));
+}
+
 function mountZTEMobileSettings(page) {
   const request = async (action, fields) => (await post('mobile/settings', {action, ...fields}, ['apply-bands','auto-operator'].includes(action) ? 60000 : undefined)).json();
   const profiles = zteSettingsCard(page, 'sim-profiles', 'SIM 管理');
@@ -3773,8 +3930,14 @@ function mountZTEMobileSettings(page) {
       wfcProgress.append(marker);
       return {key, ready, failed, marker, detail};
     });
-    profiles.append(identifiers, fields, switchRow('Wi-Fi Calling', wfc), wfcStatus, wfcProgress, switchRow('飞行模式', airplane));
-    tip(profiles, 'Wi-Fi Calling 可与蜂窝待机并存。飞行模式独立设置，开启后可手动打开 Wi-Fi。');
+    const wfcEvidence = document.createElement('p');
+    wfcEvidence.className = 'field-note';
+    wfcEvidence.hidden = true;
+    const registrationActions = document.createElement('div');
+    registrationActions.className = 'advanced-actions';
+    profiles.append(identifiers, fields, switchRow('系统 Wi-Fi Calling', wfc), wfcStatus, wfcProgress, wfcEvidence,
+      registrationActions, switchRow('飞行模式', airplane));
+    tip(profiles, '飞行模式独立设置，开启后可手动打开 Wi-Fi。');
 
     const {action,status,available} = zteSettingActions(profiles);
     let inventory;
@@ -3923,6 +4086,37 @@ function mountZTEMobileSettings(page) {
     let lastSubscription;
     let savingRadio = false;
     const wfcQuery = {slot:0};
+    const showIndependent = (data, history) => {
+      const registration = history?.registration;
+      const tunnel = history?.tunnel;
+      const probe = (registration?.checkedAt || 0) >= (tunnel?.checkedAt || 0) ? registration : tunnel;
+      const records = [
+        ['wifiConnected', data.wifiConnected === true ? '已连接' : data.wifiConnected === false ? '未连接' :
+          probe?.wifiReached ? '上次已连接' : '等待验证', data.wifiConnected],
+        ['tunnelAttached', probe ? (probe.tunnelEstablished ? '已验证' : '验证未通过') : '等待验证', probe?.tunnelEstablished],
+        ['imsRegistered', registration ? (registration.imsBinding ? '已验证' :
+          registration.imsStatus ? '响应 ' + registration.imsStatus : '验证未通过') : '等待验证', registration?.imsBinding ?? (registration ? false : undefined)],
+        ['wifiVoiceAvailable', '尚不可用', false],
+      ];
+      for (const {key, marker, detail} of wfcStages) {
+        const [, label, proven] = records.find(record => record[0] === key);
+        marker.dataset.state = proven === true ? 'ready' : proven === false ? 'unavailable' : 'waiting';
+        setText(detail, label);
+      }
+      const passed = registration?.imsBinding && registration.imsDeregister === 200;
+      setText(wfcStatus, passed ? '独立通路验证通过 · 语音通话尚不可用' :
+        probe?.tunnelEstablished ? '独立 ePDG 已验证 · 语音通话尚不可用' : '独立通路 · 等待验证');
+      const checked = probe ? new Date(probe.checkedAt).toLocaleString() : '';
+      const details = [];
+      if (checked) details.push('ePDG 验证 ' + checked);
+      if (probe?.ikeAuthenticated) details.push('SIM 鉴权通过');
+      if (registration && registration !== probe) details.push('IMS 验证 ' + new Date(registration.checkedAt).toLocaleString());
+      if (registration?.imsBinding) {
+        details.push(registration.imsDeregister === 200 ? '临时注册已注销（200）' : '临时注册注销未确认');
+      }
+      setText(wfcEvidence, details.join(' · '));
+      wfcEvidence.hidden = !details.length;
+    };
     const showWfc = data => {
       if (data.slot !== Number(slot.value)) return;
       if (!editing && lastSubscription !== undefined && lastSubscription !== data.subscription &&
@@ -3940,9 +4134,15 @@ function mountZTEMobileSettings(page) {
       wfc.disabled = !data.active || savingRadio;
       airplane.checked = data.airplane === true;
       airplane.disabled = typeof data.airplane !== 'boolean' || savingRadio;
+      if (data.active && data.state !== 'ready' &&
+          (data.carrierTunnelEngineMissing || data.independentVerification)) {
+        showIndependent(data, data.independentVerification);
+        return;
+      }
+      wfcEvidence.hidden = true;
       const labels = {'no-sim':'等待活动 SIM 或 Profile 就绪',switching:'正在切换 Profile',off:'Wi-Fi Calling 已关闭',
         'wifi-required':'未连接上联 Wi-Fi', 'tunnel-pending':'Wi-Fi 已连接，ePDG 通道未建立',
-        'tunnel-unavailable':'当前固件缺少 VoWiFi 安全服务，无法建立 ePDG 通道',
+        'tunnel-unavailable':'系统通话未启动',
         'ims-pending':'ePDG 已接通，等待 IMS 注册', 'voice-unavailable':'IMS 已通过 Wi-Fi 注册，语音尚未就绪',
         ready:'Wi-Fi Calling 已连接',checking:'正在确认 Wi-Fi Calling 连接状态'};
       setText(wfcStatus, labels[data.state] || labels.checking);
@@ -3951,8 +4151,7 @@ function mountZTEMobileSettings(page) {
         const proven = data.enabled && data[key] === true;
         const stopped = !blocked && data[key] === false;
         marker.dataset.state = proven ? 'ready' : stopped ? 'unavailable' : 'waiting';
-        const failure = key === 'tunnelAttached' && data.state === 'tunnel-unavailable' ? '固件组件缺失' : failed;
-        setText(detail, proven ? ready : !data.enabled ? '未开启' : stopped ? failure : '等待');
+        setText(detail, proven ? ready : !data.enabled ? '未开启' : stopped ? failed : '等待');
         blocked ||= !proven;
       }
     };
@@ -3960,6 +4159,12 @@ function mountZTEMobileSettings(page) {
     const refreshWfc = readCard(wfcStatus, 'mobile/wfc', data => {
       if (!savingRadio) showWfc(data);
     }, wfcStatus, wfcQuery);
+    mountWFCTransport(profiles, slot, registrationActions, (requestedSlot, result) => {
+      if (wfcState && requestedSlot === slot.value && result.subscription === wfcState.subscription &&
+          result.independentVerification) {
+        showWfc({...wfcState, independentVerification:result.independentVerification});
+      }
+    });
     const saveRadio = async (kind, enabled) => {
       if (!wfcState || savingRadio || editing) return;
       savingRadio = wfc.disabled = airplane.disabled = slot.disabled = true;
@@ -3999,6 +4204,11 @@ function mountZTEMobileSettings(page) {
       wfc.checked = false;
       wfcQuery.slot = selectedSlot;
       setText(wfcStatus, '正在读取 Wi-Fi Calling 状态');
+      wfcEvidence.hidden = true;
+      for (const {marker, detail} of wfcStages) {
+        marker.dataset.state = 'waiting';
+        setText(detail, '读取中');
+      }
       void refreshWfc().then(() => {
         if (profiles.isConnected && !wfcState && selectedSlot === Number(slot.value)) return refreshWfc();
       });
@@ -5511,8 +5721,8 @@ function mountWifiUplink(page) {
   controls.className = 'zte-uplink-controls';
   controls.hidden = true;
   const select = document.createElement('select');
-  const picker = themedSelect(select, '选择可用网络');
-  picker.querySelector('.select-value').textContent = '选择可用网络';
+  const picker = themedSelect(select, '选择已保存或可用网络');
+  picker.querySelector('.select-value').textContent = '选择已保存或可用网络';
   const trigger = picker.querySelector('.select-trigger');
   const scan = actionButton('扫描网络');
   const connect = actionButton('连接');
@@ -5524,48 +5734,82 @@ function mountWifiUplink(page) {
   const feedback = document.createElement('output');
   feedback.setAttribute('aria-live', 'polite');
   rows.append(switchRow('启用 Wi‑Fi 上联', toggle), stateText, controls, feedback);
-  controls.append(field('可用网络', picker), passwordBox, actions);
+  controls.append(field('上联网络', picker), passwordBox, actions);
   page.append(card);
 
   const securityName = {open:'开放', owe:'OWE', wpa2:'WPA2', wpa3:'WPA3'};
   let networks = [];
+  let saved = [];
+  let loadedSaved = false;
+  let discovered = [];
   let state = {};
+  if (zte) {
+    try {
+      const previous = JSON.parse(sessionStorage.getItem(uplinkStatusKey) || 'null');
+      if (typeof previous?.enabled === 'boolean' && typeof previous.connected === 'boolean') state = previous;
+    } catch {}
+  }
   let credential;
   let editing = false;
-  let busy = true;
+  let busy = false;
+  let checking = true;
+  let currentStatus = false;
   const selected = () => networks[select.value];
+  const acceptStatus = (latest, keepLast = true) => {
+    currentStatus = latest.available === false || typeof latest.connected === 'boolean';
+    if (!currentStatus && keepLast && typeof state.connected === 'boolean') return;
+    state = latest;
+    if (!zte) return;
+    try {
+      if (!currentStatus || latest.available === false || typeof latest.enabled !== 'boolean') {
+        sessionStorage.removeItem(uplinkStatusKey);
+        return;
+      }
+      const snapshot = {};
+      for (const key of ['enabled','connected','hotspotOn','switchHotspot','ssid','standard','frequency','rssi','linkSpeed','ip','security']) {
+        const value = latest[key];
+        if (typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') snapshot[key] = value;
+      }
+      sessionStorage.setItem(uplinkStatusKey, JSON.stringify(snapshot));
+    } catch {}
+  };
   const syncControls = () => {
     const network = selected();
     const mode = network?.security || (state.connected === true ? credential?.security || state.security : '');
     const needsPassword = mode === 'wpa2' || mode === 'wpa3';
     const enabled = state.enabled === true;
+    const inactive = busy || checking || !currentStatus;
     toggle.checked = enabled;
-    toggle.disabled = busy || state.available === false || (typeof state.enabled !== 'boolean' && state.hotspotOn !== false);
+    toggle.disabled = inactive || state.available === false || (typeof state.enabled !== 'boolean' && state.hotspotOn !== false);
     controls.hidden = !enabled;
-    scan.disabled = busy;
-    trigger.disabled = busy || !select.options.length;
-    connect.disabled = busy || !securityName[network?.security];
+    scan.disabled = inactive;
+    trigger.disabled = inactive || !select.options.length;
+    connect.disabled = inactive || !network || (!network.id && !securityName[network.security]);
     passwordBox.hidden = !needsPassword;
-    passphrase.required = needsPassword;
-    passphrase.disabled = busy;
-    reveal.disabled = busy || !passphrase.value;
+    passphrase.required = needsPassword && !network?.id;
+    passphrase.placeholder = network?.id ? '留空使用已保存密码' : '';
+    passphrase.disabled = inactive;
+    reveal.disabled = inactive || !passphrase.value;
+    let message;
     if (state.available === false) {
-      stateText.textContent = state.unavailableReason || '当前固件未提供 Wi-Fi 上联';
-    } else if (state.hotspotOn === true) {
-      stateText.textContent = state.switchHotspot ? '开启上联会先关闭普通热点。建议通过 USB 网络操作，连接上联后可开启中继。' :
-        '请通过 USB 网络打开控制台，关闭热点后再开启上联。';
+      message = state.unavailableReason || '当前固件未提供 Wi-Fi 上联';
     } else if (state.connected === true) {
-      stateText.textContent = [enabled ? '已连接' : '仍连接', state.ssid, ...uplinkMeasurements(state).map(([,value]) => value)]
-        .filter(Boolean).join(' · ');
+      message = [currentStatus ? (enabled ? '已连接' : '仍连接') : '上次已连接', state.ssid,
+        ...uplinkMeasurements(state).map(([,value]) => value)].filter(Boolean).join(' · ');
+    } else if (state.hotspotOn === true) {
+      message = state.switchHotspot ? '开启上联会先关闭普通热点。建议通过 USB 网络操作，连接上联后可开启中继。' :
+        '请通过 USB 网络打开控制台，关闭热点后再开启上联。';
     } else if (typeof state.enabled === 'boolean') {
       const mode = enabled ? '已开启' : '已关闭';
-      const connection = state.connected === false ? '未连接' : '连接状态暂不可读';
-      stateText.textContent = mode + ' · ' + connection;
+      const connection = state.connected === false ? (currentStatus ? '未连接' : '上次未连接') : '';
+      message = [mode, connection].filter(Boolean).join(' · ');
     } else {
-      stateText.textContent = '正在读取 Wi‑Fi 状态';
+      message = '';
     }
+    const detail = currentStatus ? '' : checking ? '正在核对连接' : '暂未读取到当前状态';
+    setText(stateText, [message, detail].filter(Boolean).join(' · '));
     if (zte) {
-      page.zteUplinkState = state;
+      page.zteUplinkState = currentStatus ? state : {};
       page.syncZTERepeater?.();
       page.syncZTERadioActions?.();
     }
@@ -5576,7 +5820,10 @@ function mountWifiUplink(page) {
       credential = undefined;
       return;
     }
+    const ssid = state.ssid;
+    if (credential?.ssid === ssid) return;
     const data = await request({action:'credentials'});
+    if (!card.isConnected || state.connected !== true || state.ssid !== ssid) return;
     credential = data.ssid === state.ssid ? data : undefined;
     if (!editing && credential && (!selected() || selected().ssid === credential.ssid) && passphrase.value !== (credential.passphrase || '')) {
       passphrase.value = credential.passphrase || '';
@@ -5586,19 +5833,32 @@ function mountWifiUplink(page) {
   const setNetworks = (result, preferred) => {
     networks = result;
     select.replaceChildren(...networks.map((network, index) => {
-      const details = [securityName[network.security], wifiBand(network.frequency), number(network.rssi, ' dBm')].filter(Boolean);
-      return new Option(network.ssid + ' · ' + details.join(' · '), index);
+      const details = [network.id ? '已保存' : '', securityName[network.security], wifiBand(network.frequency), number(network.rssi, ' dBm')].filter(Boolean);
+      return new Option([network.ssid, ...details].join(' · '), index);
     }));
-    select.selectedIndex = preferred ? networks.findIndex(network => network.ssid === preferred && (!state.security || network.security === state.security)) : -1;
+    select.selectedIndex = preferred ? networks.findIndex(network => network.ssid === preferred && (network.id || !state.security || network.security === state.security)) : -1;
     passphrase.value = state.connected === true && selected()?.ssid === credential?.ssid ? credential?.passphrase || '' : '';
     editing = false;
     showPassword(false);
     syncPickers.get(select)?.();
   };
+  const mergeNetworks = (preferred) => {
+    const matches = (first, other) => first.ssid === other.ssid && (first.security === other.security ||
+      [first.security, other.security].every(mode => mode === 'wpa2' || mode === 'wpa3'));
+    setNetworks([...saved.map(network => ({...discovered.find(item => matches(network, item)), ...network})),
+      ...discovered.filter(network => !saved.some(item => matches(item, network)))], preferred);
+  };
+  const loadSaved = async () => {
+    if (state.savedNetworks === true && state.enabled === true) {
+      const data = await request({action:'saved'});
+      saved = data.saved || [];
+      loadedSaved = true;
+    }
+  };
   const selectCurrentNetwork = () => {
     if (!editing && !selected() && state.connected === true && state.ssid) {
       const current = {ssid:state.ssid, security:state.security || credential?.security, frequency:state.frequency, rssi:state.rssi};
-      const existing = networks.some(network => network.ssid === current.ssid && network.security === current.security);
+      const existing = networks.some(network => network.ssid === current.ssid && (network.id || network.security === current.security));
       setNetworks(existing ? networks : [current, ...networks], current.ssid);
     }
   };
@@ -5613,14 +5873,14 @@ function mountWifiUplink(page) {
     } finally {
       busy = false;
       syncControls();
-      if (!busy && typeof state.enabled !== 'boolean') stateText.textContent = 'Wi‑Fi 状态暂不可读';
     }
   };
   const scanNetworks = async () => {
     const result = await request({ action:'scan' });
-    setNetworks((result.networks || []).filter(network => securityName[network.security]), state.connected ? state.ssid : null);
+    discovered = (result.networks || []).filter(network => securityName[network.security]);
+    mergeNetworks(selected()?.ssid || (state.connected ? state.ssid : null));
     selectCurrentNetwork();
-    feedback.textContent = networks.length ? '找到 ' + networks.length + ' 个可连接网络' : '未找到可连接网络';
+    feedback.textContent = discovered.length ? '找到 ' + discovered.length + ' 个可用网络' : '未发现新网络，可选择已保存网络';
   };
   toggle.addEventListener('change', () => {
     const enabled = toggle.checked;
@@ -5630,17 +5890,24 @@ function mountWifiUplink(page) {
       return;
     }
     run(enabled ? '正在开启上联' : '正在关闭上联', async () => {
-      state = await request({action:'toggle', enabled, switchHotspot});
+      acceptStatus(await request({action:'toggle', enabled, switchHotspot}), false);
       credential = undefined;
+      saved = [];
+      loadedSaved = false;
+      discovered = [];
       setNetworks([]);
       feedback.textContent = '';
       if (zte) refreshPageData(page);
       if (enabled) {
         await loadCredentials();
+        await loadSaved();
+        mergeNetworks(state.ssid);
         selectCurrentNetwork();
         syncControls();
-        feedback.textContent = '正在扫描网络';
-        await scanNetworks();
+        if (!saved.length) {
+          feedback.textContent = '正在扫描网络';
+          await scanNetworks();
+        }
       }
     });
   });
@@ -5658,17 +5925,22 @@ function mountWifiUplink(page) {
   controls.addEventListener('submit', event => {
     event.preventDefault();
     const network = selected();
-    if (busy || !securityName[network?.security]) return;
+    if (busy || !network || (!network.id && !securityName[network.security])) return;
     const password = passphrase.value;
+    const connection = network.id && (!editing || !password) ? {networkID:network.id} :
+      {ssid:network.ssid, security:network.security, passphrase:password};
     passphrase.value = '';
     run('正在连接 ' + network.ssid, async () => {
-      await request({action:'connect', ssid:network.ssid, security:network.security, passphrase:password});
+      await request({action:'connect', ...connection});
       for (let attempt = 0; attempt < 12 && card.isConnected; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 1250));
-        state = await request({refresh:true});
-        if (state.connected === true && state.ssid === network.ssid) {
+        acceptStatus(await request({refresh:true}), false);
+        syncControls();
+        if (currentStatus && state.connected === true && state.ssid === network.ssid) {
           editing = false;
           await loadCredentials();
+          await loadSaved();
+          mergeNetworks(state.ssid);
           selectCurrentNetwork();
           feedback.textContent = '已连接';
           return;
@@ -5677,21 +5949,48 @@ function mountWifiUplink(page) {
       feedback.textContent = '暂未连接到所选网络，请检查信号和密码';
     });
   });
-  void registerRefresh(card, async () => {
-    if (!busy || typeof state.enabled !== 'boolean') {
-      try {
-        state = await request({refresh:true});
-        await loadCredentials();
+  const refresh = registerRefresh(card, async () => {
+    if (busy || !card.isConnected) return;
+    checking = true;
+    let accepted = false;
+    try {
+      const previousSSID = state.ssid;
+      const latest = await request({refresh:true});
+      if (!card.isConnected || busy) return;
+      acceptStatus(latest);
+      accepted = true;
+      syncControls();
+      if (currentStatus) {
+        try { await loadCredentials(); }
+        catch (error) { setText(feedback, error.message); }
+        if (!card.isConnected || busy) return;
+        if (!editing && !loadedSaved && state.enabled === true) {
+          await loadSaved();
+          mergeNetworks(selected()?.ssid || state.ssid);
+        }
+        if (previousSSID !== state.ssid && !editing && selected()?.ssid !== state.ssid && state.connected === true) {
+          select.selectedIndex = -1;
+        }
         selectCurrentNetwork();
       }
-      catch (error) { setText(feedback, error.message); }
-      finally {
-        busy = false;
-        syncControls();
-        if (typeof state.enabled !== 'boolean') setText(stateText, 'Wi‑Fi 状态暂不可读');
-      }
+    } catch (error) {
+      if (!accepted) currentStatus = false;
+      if (card.isConnected && !busy) setText(feedback, error.message);
+    } finally {
+      checking = false;
+      if (card.isConnected && !busy) syncControls();
     }
-  })();
+  });
+  syncControls();
+  void refresh();
+  if (zte) {
+    const update = async () => {
+      if (!card.isConnected || !password) return;
+      if (!document.hidden && !card.closest('[hidden]')) await refresh();
+      if (card.isConnected && password) setTimeout(update, 15000);
+    };
+    setTimeout(update, 15000);
+  }
 }
 
 function percentInput() {
@@ -6721,8 +7020,40 @@ const reservationMessages = {
   pool: '热点网段已变更，重启设备后重新加载 DHCP 地址池',
 };
 
+function mountHotspotReservations(devices) {
+  if (!devices || !zte || devices.querySelector('[data-hotspot-reservations]')) return;
+  const section = document.createElement('div');
+  section.dataset.hotspotReservations = '';
+  section.className = 'advanced-actions';
+  section.hidden = true;
+  const button = actionButton('启用固定IP');
+  const state = document.createElement('output');
+  state.setAttribute('aria-live', 'polite');
+  section.append(button, state);
+  devices.append(section);
+  let current;
+  const run = async action => {
+    button.disabled = true;
+    try {
+      const response = await post('devices/hotspot-dhcp', {action});
+      current = await response.json();
+      section.hidden = false;
+      setText(button, current.staged ? '恢复默认' : '启用固定IP');
+      setText(state, current.active ? (current.staged ? '原厂热点固定 IP 已启用' : '恢复默认将在设备重启后生效') :
+        current.staged ? '已配置，设备重启后验证 DHCP 是否接管' : '为普通热点启用固定 IP，设备重启后生效');
+    } catch (error) {
+      if (action !== 'status') showSaveResult(state, 'error', error);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  button.addEventListener('click', () => { if (current) void run(current.staged ? 'cancel' : 'enable'); });
+  void run('status');
+}
+
 function mountClientEditors(page) {
   const devices = page.querySelector('.devices-panel');
+  mountHotspotReservations(devices);
   const existingNote = devices?.querySelector('.zte-static-ipv4-note');
   if (devices && clientIPv4) {
     const {gateway, mask, dns, poolStart, poolEnd} = clientIPv4;

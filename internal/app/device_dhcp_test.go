@@ -21,6 +21,22 @@ func TestBootDHCPGatewayPrefersSavedMiFiGateway(t *testing.T) {
 	}
 }
 
+func TestNativeHotspotDHCPRequiresVerifiedPoolAndPersistedSwitch(t *testing.T) {
+	settings := nativeDHCPSettings{Previous: "null", Gateway: "192.168.0.1", Mask: "255.255.255.0",
+		Start: "192.168.0.100", End: "192.168.0.150", Lease: "86400"}
+	if result, err := settings.rangeConfig(); err != nil || result != "dhcp-range=192.168.0.100,192.168.0.150,255.255.255.0,86400s" {
+		t.Fatalf("confirmed pool was not preserved: %v (%v)", result, err)
+	}
+	settings.End = "192.168.49.150"
+	if _, err := settings.rangeConfig(); err == nil {
+		t.Fatal("a stale address pool should not replace the Android DHCP server")
+	}
+	if !persistedNativeDHCP([]byte(`<settings><setting name="connectivity/tether_enable_legacy_dhcp_server" value="true"/></settings>`)) ||
+		persistedNativeDHCP([]byte(`<settings><setting name="connectivity/tether_enable_legacy_dhcp_server" value="false"/></settings>`)) {
+		t.Fatal("incorrect persisted DeviceConfig state")
+	}
+}
+
 func TestHotspotDHCPRange(t *testing.T) {
 	for _, tc := range []struct {
 		name, gateway, first, last, lease, want string

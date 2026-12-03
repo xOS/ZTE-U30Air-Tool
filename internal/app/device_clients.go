@@ -405,16 +405,20 @@ func (u *webUI) setClient(ctx context.Context, password string, input object) (o
 	}
 	state := c.read()
 	previous := state[mac]
+	relay := u.repeater.live.Load()
 	if u.stock.zte != nil && ipText != previous.FixedIP {
 		if ready, _ := u.clientReservationStatus(ctx); !ready {
 			return nil, fmt.Errorf("当前 DHCP 服务无法自动绑定地址，可在终端设置静态 IPv4")
 		}
 	}
-	if ipText != "" {
+	if ipText != "" && ipText != previous.FixedIP {
 		ip, err := netip.ParseAddr(ipText)
 		iface := stockText(device, "iface", "interface")
 		if iface == "" {
 			iface = hotspotAP
+			if u.stock.zte != nil {
+				iface = zteLAN
+			}
 		}
 		subnet, subErr := hotspotIPv4(iface)
 		if err != nil || !ip.Is4() || subErr != nil || !validClientIP(ip, subnet) {
@@ -432,6 +436,9 @@ func (u *webUI) setClient(ctx context.Context, password string, input object) (o
 				return nil, fmt.Errorf("IP 已绑定给另一个设备")
 			}
 		}
+		if relay != nil && relay.hasLeaseForOtherClient(mac, ip) {
+			return nil, fmt.Errorf("IP 仍由另一个设备租用")
+		}
 	}
 	next := clientPreference{Name: name, FixedIP: ipText}
 	if next == (clientPreference{}) {
@@ -443,7 +450,9 @@ func (u *webUI) setClient(ctx context.Context, password string, input object) (o
 		return nil, fmt.Errorf("无法保存设备配置")
 	}
 	ready, status := u.clientReservationStatus(ctx)
-	if ready && (ipText != "" || previous.FixedIP != "") && !reloadClientLeases() {
+	if current := u.repeater.live.Load(); current != nil {
+		current.setReservations(state)
+	} else if ready && ipText != previous.FixedIP && !reloadClientLeases() {
 		ready, status = false, "reload"
 	}
 	return object{"preference": next, "reservationsReady": ready, "reservationsStatus": status}, nil

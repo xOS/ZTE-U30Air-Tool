@@ -49,6 +49,10 @@ if [ ! -e "$dir/dhcp-hosts" ]; then
   : > "$dir/dhcp-hosts" || exit 1
   chmod 0644 "$dir/dhcp-hosts" || exit 1
 fi
+if ! "$MODDIR/bin/zte-u30air-tool" -prepare-native-dhcp; then
+  printf '%s\n' '# Android DHCP manages the hotspot' > "$dir/hotspot-dhcp.conf" || exit 1
+  chmod 0644 "$dir/hotspot-dhcp.conf" || exit 1
+fi
 if [ ! -e "$dir/dns-blocked" ]; then
   : > "$dir/dns-blocked" || exit 1
   chmod 0644 "$dir/dns-blocked" || exit 1

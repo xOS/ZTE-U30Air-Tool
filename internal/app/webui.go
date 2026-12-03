@@ -67,6 +67,7 @@ type webUI struct {
 	wiredADBPath    string
 	simDataPath     string
 	lpacPath        string
+	wfcTunnelPath   string
 	simDataMu       sync.Mutex
 	atMutex         sync.Mutex
 	esimChanging    atomic.Bool
@@ -96,6 +97,11 @@ type webUI struct {
 	zteB14          bool
 	zteB14Station   bool
 	volte           volteControl
+	wfcProxyMu      sync.Mutex
+	wfcProbeMu      sync.Mutex
+	wfcHistoryMu    sync.Mutex
+	wfcHistory      [2]wfcProbeHistory
+	wfcHistoryReady bool
 	ssh             sshserver.Server
 	openList        services.OpenList
 	networkTuning   nettuning.Tuning
@@ -401,6 +407,8 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		}
 	case "/v1/devices/config":
 		data, err = u.setClient(r.Context(), password, input)
+	case "/v1/devices/hotspot-dhcp":
+		data, err = u.nativeHotspotDHCP(r.Context(), password, stockText(input, "action"))
 	case "/v1/device/keys":
 		data, err = u.physicalKeySettings(input)
 	case "/v1/device/settings":
@@ -604,6 +612,16 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		data, err = u.volte.apply(r.Context(), u.runner(), requested, false)
 	case "/v1/mobile/wfc":
 		data, err = u.zteWiFiCalling(r.Context(), input)
+	case "/v1/mobile/wfc-transport":
+		limit := 31 * time.Second
+		if stockText(input, "action") == "test-tunnel" {
+			limit = 47 * time.Second
+		}
+		if stockText(input, "action") == "test-registration" {
+			limit = 75 * time.Second
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(limit))
+		data, err = u.wfcTransport(r.Context(), input)
 	case "/v1/mobile/settings":
 		if u.stock.zte == nil {
 			err = fmt.Errorf("当前固件未提供中兴移动网络设置")

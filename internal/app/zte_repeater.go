@@ -57,6 +57,7 @@ type zteRepeaterInfo struct {
 	network   zteRelayNetwork
 	dns       string
 	stations  atomic.Pointer[zteRelayStations]
+	reserved  atomic.Pointer[map[string]netip.Addr]
 	leasesMu  sync.RWMutex
 	leases    map[string]zteDHCPLease
 }
@@ -79,6 +80,29 @@ func (info *zteRepeaterInfo) lease(mac string) zteDHCPLease {
 		return lease
 	}
 	return zteDHCPLease{}
+}
+
+func (info *zteRepeaterInfo) setReservations(prefs map[string]clientPreference) {
+	reserved := make(map[string]netip.Addr)
+	gateway := info.network.Gateway
+	subnet := &net.IPNet{IP: gateway.Addr().AsSlice(), Mask: net.CIDRMask(gateway.Bits(), 32)}
+	for mac, pref := range prefs {
+		if addr, err := netip.ParseAddr(pref.FixedIP); err == nil && addr.Is4() && validClientIP(addr, subnet) {
+			reserved[mac] = addr
+		}
+	}
+	info.reserved.Store(&reserved)
+}
+
+func (info *zteRepeaterInfo) hasLeaseForOtherClient(mac string, ip netip.Addr) bool {
+	info.leasesMu.RLock()
+	defer info.leasesMu.RUnlock()
+	for key, lease := range info.leases {
+		if key != mac && time.Now().Before(lease.expires) && lease.address.Equal(ip.AsSlice()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (info *zteRepeaterInfo) refreshStations(ctx context.Context) {
@@ -236,6 +260,7 @@ func (r *zteRepeater) clean(ctx context.Context, run commandFunc, runtime zteRel
 	if !zteRelayInterface.MatchString(iface) || !runtime.Gateway.IsValid() || !runtime.Gateway.Addr().Is4() {
 		return
 	}
+	_ = zteRelayDHCPGuard(ctx, run, iface, false)
 	commands := zteRepeaterCommands(iface, runtime.Gateway)
 	for i := len(commands) - 1; i >= 0; i-- {
 		args := commands[i].stop
@@ -244,6 +269,18 @@ func (r *zteRepeater) clean(ctx context.Context, run commandFunc, runtime zteRel
 	if _, err := net.InterfaceByName(iface); err == nil {
 		_, _ = wifi.SupplicantCommand(ctx, zteRelayControl, "P2P_GROUP_REMOVE "+iface)
 	}
+}
+
+func zteRelayDHCPGuard(ctx context.Context, run commandFunc, iface string, enable bool) error {
+	args := []string{"-w", "-t", "filter", "-D", "INPUT"}
+	if enable {
+		args = []string{"-w", "-t", "filter", "-I", "INPUT", "1"}
+	}
+	// The raw repeater socket receives the request before the IP input chains.
+	// Keep the native wildcard dnsmasq from receiving that same request.
+	args = append(args, "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-m", "comment", "--comment", zteRelayForwarder, "-j", "DROP")
+	_, err := run(ctx, "/system/bin/iptables", args...)
+	return err
 }
 
 func (r *zteRepeater) recover(ctx context.Context, run commandFunc) {
@@ -872,7 +909,10 @@ func (u *webUI) startZTERepeater(ctx context.Context, settings zteRelaySettings)
 	}
 	live := &zteRepeaterInfo{ssid: ssid, iface: group, frequency: groupFrequency, network: network,
 		dns: strings.Join(servers, ", "), leases: make(map[string]zteDHCPLease)}
+	u.clients.mu.Lock()
+	live.setReservations(u.clients.read())
 	r.live.Store(live)
+	u.clients.mu.Unlock()
 	go serveZTERepeaterDHCP(socket, network, dns, live)
 	go u.followZTERepeater(active, live)
 	return nil
@@ -922,6 +962,37 @@ type zteDHCPLease struct {
 
 const zteDHCPLeaseTime = 10 * time.Minute
 
+func zteRelayLeaseAddress(network zteRelayNetwork, leases map[string]zteDHCPLease, reservations map[string]netip.Addr, key string) net.IP {
+	available := func(candidate netip.Addr) bool {
+		for mac, address := range reservations {
+			if mac != key && address == candidate {
+				return false
+			}
+		}
+		for mac, lease := range leases {
+			if mac != key && lease.address.Equal(candidate.AsSlice()) {
+				return false
+			}
+		}
+		return true
+	}
+	if reserved := reservations[key]; reserved.IsValid() {
+		if available(reserved) {
+			return reserved.AsSlice()
+		}
+		return nil
+	}
+	if current, ok := netip.AddrFromSlice(leases[key].address); ok && current.Compare(network.Start) >= 0 && current.Compare(network.End) <= 0 && available(current) {
+		return current.AsSlice()
+	}
+	for candidate := network.Start; candidate.Compare(network.End) <= 0; candidate = candidate.Next() {
+		if available(candidate) {
+			return candidate.AsSlice()
+		}
+	}
+	return nil
+}
+
 func serveZTERepeaterDHCP(socket net.PacketConn, network zteRelayNetwork, dns []net.IP, info *zteRepeaterInfo) {
 	gateway := net.IP(network.Gateway.Addr().AsSlice())
 	leases := make(map[string]zteDHCPLease)
@@ -969,22 +1040,11 @@ func serveZTERepeaterDHCP(socket net.PacketConn, network zteRelayNetwork, dns []
 			}
 		}
 		lease := leases[key]
-		if lease.address == nil {
-			for candidate := network.Start; candidate.Compare(network.End) <= 0; candidate = candidate.Next() {
-				ip := net.IP(candidate.AsSlice())
-				taken := false
-				for _, current := range leases {
-					if current.address.Equal(ip) {
-						taken = true
-						break
-					}
-				}
-				if !taken {
-					lease.address = ip
-					break
-				}
-			}
+		var reservations map[string]netip.Addr
+		if current := info.reserved.Load(); current != nil {
+			reservations = *current
 		}
+		lease.address = zteRelayLeaseAddress(network, leases, reservations, key)
 		requested := req.RequestedIPAddress()
 		if requested == nil && !req.ClientIPAddr.IsUnspecified() {
 			requested = req.ClientIPAddr
