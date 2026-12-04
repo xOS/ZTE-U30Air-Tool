@@ -586,3 +586,50 @@ func TestATOnlyQueriesAndUnixTransport(t *testing.T) {
 		t.Fatalf("AT bytes: %q", got)
 	}
 }
+
+func TestZTEFactoryUplinkRejectsStaleConnection(t *testing.T) {
+	for _, tt := range []struct {
+		status, ssid, ip string
+		connected        bool
+	}{
+		{"connected", " 上联 ", "192.168.1.8", true},
+		{"connect_success", "上联", "", true},
+		{"", "上联", "192.168.1.8", true},
+		{"disconnected", "上联", "192.168.1.8", false},
+		{"connecting", "上联", "192.168.1.8", false},
+		{"connected", "", "192.168.1.8", false},
+	} {
+		raw := object{"wifi_sta_connection": "1", "sta_ip_status": tt.status, "EX_SSID1": tt.ssid, "EX_WAN_IPADDR": tt.ip}
+		state := zteFactoryUplinkStatus(raw)
+		if state["connected"] != tt.connected || (tt.connected && state["ssid"] != tt.ssid) || (!tt.connected && state["ip"] != nil) {
+			t.Errorf("wrong Wi-Fi state for %v: %v", raw, state)
+		}
+	}
+	if state := zteFactoryUplinkStatus(object{"wifi_sta_connection": "0", "sta_ip_status": "connected", "EX_SSID1": "old"}); state["connected"] != false || state["enabled"] != false {
+		t.Fatalf("disabled Wi-Fi appeared connected: %v", state)
+	}
+}
+
+func TestZTEFactoryUplinkKeepsSSIDAndStrongestAccessPoint(t *testing.T) {
+	networks := zteUplinkNetworks(object{
+		"EX_APLIST":  "0,0,屋里,Wi-Fi,-80,1,WPA2PSK,AES;0,0,仅 SAE,-59,36,SAE,AES",
+		"EX_APLIST1": "0,0,屋里,Wi-Fi,-48,149,WPA2PSKWPA3PSK,AES;0,0,invalid",
+	})
+	if len(networks) != 2 || networks[0]["ssid"] != "屋里,Wi-Fi" || networks[0]["security"] != "wpa2" ||
+		networks[0]["rssi"] != -48 || networks[0]["frequency"] != 5745 || networks[1]["security"] != "wpa3" {
+		t.Fatalf("wrong cross-firmware networks: %v", networks)
+	}
+}
+
+func TestZTEFactoryServingCellUsesMatchingRATFields(t *testing.T) {
+	raw := object{"network_type": "5G SA", "nr5g_earfcn": "-1", "nr5g_action_channel": "636666", "Z5g_dlEarfcn": "635000",
+		"ZCELLINFO_band": "n78", "Z5g_CELL_ID": "1234567", "lte_ca_pcell_arfcn": "1650", "lte_ca_pcell_band": "B3"}
+	if cell := zteFactoryServingCell(raw); cell["rat"] != "NR" || cell["channel"] != "636666" ||
+		cell["band"] != "n78" || cell["id"] != "1234567" {
+		t.Fatalf("incorrect NR cell: %v", cell)
+	}
+	raw["network_type"] = "5G NSA"
+	if cell := zteFactoryServingCell(raw); cell["rat"] != "LTE" || cell["channel"] != "1650" || cell["band"] != "B3" || cell["id"] != nil {
+		t.Fatalf("incorrect NSA anchor cell: %v", cell)
+	}
+}

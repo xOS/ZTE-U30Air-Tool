@@ -379,68 +379,99 @@ func (u *webUI) zteStationRoute(ctx context.Context, input object) (object, erro
 	return state, err
 }
 
+const zteUplinkFields = "wifi_sta_connection,EX_SSID1,sta_ip_status,sta_ipaddr,EX_WAN_IPADDR"
+
 func (z *zteAPI) uplinkStatus(ctx context.Context) (object, error) {
-	raw, err := z.read(ctx, "wifi_sta_connection,ap_station_mode,EX_SSID1,sta_ip_status,sta_ipaddr,EX_WAN_IPADDR")
+	raw, err := z.read(ctx, zteUplinkFields)
 	if err != nil {
 		return nil, err
 	}
-	state := object{}
+	return zteFactoryUplinkStatus(raw), nil
+}
+
+func zteFactoryUplinkStatus(raw object) object {
 	switch stockText(raw, "wifi_sta_connection") {
 	case "0":
-		state["enabled"] = false
+		return object{"enabled": false, "connected": false}
 	case "1":
-		state["enabled"] = true
 	default:
-		return state, nil
+		return object{}
 	}
-	status := strings.ToLower(stockText(raw, "sta_ip_status"))
-	ipText := stockText(raw, "sta_ipaddr", "EX_WAN_IPADDR")
-	ip, ipErr := netip.ParseAddr(ipText)
-	connected := status == "connected" || status == "connect_success" || (ipErr == nil && !ip.IsUnspecified())
-	state["connected"] = state["enabled"] == true && connected
-	if state["connected"] == true {
-		state["ssid"] = stockText(raw, "EX_SSID1")
-		if ipErr == nil && !ip.IsUnspecified() {
-			state["ip"] = ip.String()
+	state := object{"enabled": true, "connected": false}
+	ssid := jsonvalue.Text(raw["EX_SSID1"])
+	if ssid == "" {
+		return state
+	}
+	var address netip.Addr
+	for _, name := range []string{"sta_ipaddr", "EX_WAN_IPADDR"} {
+		ip, err := netip.ParseAddr(stockText(raw, name))
+		if err == nil && ip.IsGlobalUnicast() {
+			address = ip
+			break
 		}
 	}
-	return state, nil
+	switch strings.ToLower(stockText(raw, "sta_ip_status")) {
+	case "connected", "connect_success":
+	case "":
+		if !address.IsValid() {
+			return state
+		}
+	default:
+		return state
+	}
+	state["connected"], state["ssid"] = true, ssid
+	if address.IsValid() {
+		state["ip"] = address.String()
+	}
+	return state
 }
 
 const zteUplinkScanFields = "scan_finish,EX_APLIST,EX_APLIST1,EX_APLIST2,EX_APLIST3"
 
 func zteUplinkNetworks(raw object) []object {
 	networks := []object{}
-	seen := map[string]bool{}
+	rows := map[string]int{}
 	for _, column := range []string{"EX_APLIST", "EX_APLIST1", "EX_APLIST2", "EX_APLIST3"} {
 		for row := range strings.SplitSeq(stockText(raw, column), ";") {
-			fields := strings.Split(row, ",")
-			if len(fields) < 7 || fields[2] == "" || len(fields[2]) > 32 {
+			// The first two columns precede the SSID, which may itself contain commas.
+			header := strings.SplitN(row, ",", 3)
+			if len(header) < 3 || header[0] == "" {
+				continue
+			}
+			var details [4]string
+			ssid := header[2]
+			for i := len(details) - 1; i >= 0; i-- {
+				index := strings.LastIndexByte(ssid, ',')
+				if index < 0 {
+					ssid = ""
+					break
+				}
+				details[i], ssid = ssid[index+1:], ssid[:index]
+			}
+			if ssid == "" || len(ssid) > 32 || strings.ContainsAny(ssid, "\r\n\x00") {
 				continue
 			}
 			security := ""
-			switch strings.ToUpper(fields[5]) {
+			switch strings.ToUpper(details[2]) {
 			case "OPEN", "NONE":
-				if fields[6] == "NONE" || fields[6] == "" {
+				if details[3] == "NONE" || details[3] == "" {
 					security = "open"
 				}
 			case "OWE":
 				security = "owe"
-			case "WPA2PSK", "WPAPSKWPA2PSK", "WPA2-PSK":
+			case "WPA2PSK", "WPAPSKWPA2PSK", "WPA2-PSK", "WPA2PSKWPA3PSK":
 				security = "wpa2"
-			case "WPA3PSK", "WPA2PSKWPA3PSK", "SAE":
+			case "WPA3PSK", "SAE":
 				security = "wpa3"
 			}
-			key := fields[2] + "\x00" + security
-			if security == "" || seen[key] {
+			if security == "" {
 				continue
 			}
-			seen[key] = true
-			entry := object{"ssid": fields[2], "security": security}
-			if rssi, err := strconv.Atoi(fields[3]); err == nil && rssi < 0 && rssi >= -120 {
+			entry := object{"ssid": ssid, "security": security}
+			if rssi, err := strconv.Atoi(details[0]); err == nil && rssi < 0 && rssi >= -120 {
 				entry["rssi"] = rssi
 			}
-			if channel, err := strconv.Atoi(fields[4]); err == nil && channel > 0 {
+			if channel, err := strconv.Atoi(details[1]); err == nil && channel > 0 {
 				if channel == 14 {
 					entry["frequency"] = 2484
 				} else if channel < 14 {
@@ -449,6 +480,15 @@ func zteUplinkNetworks(raw object) []object {
 					entry["frequency"] = 5000 + channel*5
 				}
 			}
+			key := ssid + "\x00" + security
+			if i, found := rows[key]; found {
+				previous, valid := networks[i]["rssi"].(int)
+				if rssi, ok := entry["rssi"].(int); ok && (!valid || rssi > previous) {
+					networks[i] = entry
+				}
+				continue
+			}
+			rows[key] = len(networks)
 			networks = append(networks, entry)
 		}
 	}

@@ -61,7 +61,7 @@ func (c *chargeControl) observeCharge(state string, now time.Time) {
 func (a *app) batteryLiveStatus() object {
 	const battery = "/sys/class/power_supply/battery/"
 	status := batteryStatus()
-	addGaugeCycleCount(status)
+	addGaugeCycleCount(status, "/sys/class/power_supply")
 	c := &a.charge
 	c.mu.Lock()
 	c.withDriverState(status)

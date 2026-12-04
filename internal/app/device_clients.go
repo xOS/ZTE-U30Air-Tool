@@ -501,8 +501,16 @@ func (u *webUI) setClient(ctx context.Context, password string, input object) (o
 				return nil, fmt.Errorf("IP 已绑定给另一个设备")
 			}
 		}
-		if relay != nil && relay.hasLeaseForOtherClient(mac, ip) {
-			return nil, fmt.Errorf("IP 仍由另一个设备租用")
+		if relay != nil {
+			if relay.hasLeaseForOtherClient(mac, ip) {
+				return nil, fmt.Errorf("IP 仍由另一个设备租用")
+			}
+		} else {
+			for owner, lease := range hotspotLeases() {
+				if owner != mac && lease.ip == ipText {
+					return nil, fmt.Errorf("IP 仍由另一个设备租用")
+				}
+			}
 		}
 	}
 	next := clientPreference{Name: name, FixedIP: ipText}

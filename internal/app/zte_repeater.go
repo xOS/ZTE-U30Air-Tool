@@ -962,7 +962,7 @@ type zteDHCPLease struct {
 
 const zteDHCPLeaseTime = 10 * time.Minute
 
-func zteRelayLeaseAddress(network zteRelayNetwork, leases map[string]zteDHCPLease, reservations map[string]netip.Addr, key string) net.IP {
+func zteRelayLeaseAddress(network zteRelayNetwork, leases map[string]zteDHCPLease, reservations map[string]netip.Addr, key string, requested netip.Addr) net.IP {
 	available := func(candidate netip.Addr) bool {
 		for mac, address := range reservations {
 			if mac != key && address == candidate {
@@ -982,8 +982,13 @@ func zteRelayLeaseAddress(network zteRelayNetwork, leases map[string]zteDHCPLeas
 		}
 		return nil
 	}
-	if current, ok := netip.AddrFromSlice(leases[key].address); ok && current.Compare(network.Start) >= 0 && current.Compare(network.End) <= 0 && available(current) {
-		return current.AsSlice()
+	// Renew the client's known lease first. After the DHCP service restarts,
+	// accept an available previous address from the current dynamic pool.
+	current, _ := netip.AddrFromSlice(leases[key].address)
+	for _, ip := range []netip.Addr{current.Unmap(), requested.Unmap()} {
+		if ip.Is4() && ip.Compare(network.Start) >= 0 && ip.Compare(network.End) <= 0 && available(ip) {
+			return ip.AsSlice()
+		}
 	}
 	for candidate := network.Start; candidate.Compare(network.End) <= 0; candidate = candidate.Next() {
 		if available(candidate) {
@@ -1044,11 +1049,12 @@ func serveZTERepeaterDHCP(socket net.PacketConn, network zteRelayNetwork, dns []
 		if current := info.reserved.Load(); current != nil {
 			reservations = *current
 		}
-		lease.address = zteRelayLeaseAddress(network, leases, reservations, key)
 		requested := req.RequestedIPAddress()
 		if requested == nil && !req.ClientIPAddr.IsUnspecified() {
 			requested = req.ClientIPAddr
 		}
+		requestedIP, _ := netip.AddrFromSlice(requested)
+		lease.address = zteRelayLeaseAddress(network, leases, reservations, key, requestedIP)
 		if kind == dhcpv4.MessageTypeAck && requested != nil && !lease.address.Equal(requested) {
 			kind = dhcpv4.MessageTypeNak
 		}

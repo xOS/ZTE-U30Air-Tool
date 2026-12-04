@@ -382,3 +382,39 @@ func TestTemperatureSwitchesPersistSeparately(t *testing.T) {
 		t.Fatalf("disabled battery policy changed CPU state: %+v %v", next, err)
 	}
 }
+
+func TestGaugeCycleCountUsesVerifiedDriverUnits(t *testing.T) {
+	supplies := t.TempDir()
+	batteryDir := filepath.Join(supplies, "battery")
+	gaugeDir := filepath.Join(supplies, "sc27xx-fgu")
+	if err := os.Mkdir(batteryDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(gaugeDir, "device"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(batteryDir, "cycle_count"), []byte("77\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gaugeDir, "cycle_count"), []byte("12077\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw := object{}
+	addGaugeCycleCount(raw, supplies)
+	if raw["gaugeCycleRaw"] != uint64(77) || raw["gaugeCycles"] != nil {
+		t.Fatalf("unrecognized driver value was converted: %v", raw)
+	}
+	if err := os.Symlink("/sys/bus/platform/drivers/sc27xx-fgu", filepath.Join(gaugeDir, "device", "driver")); err != nil {
+		t.Fatal(err)
+	}
+	data := object{}
+	addGaugeCycleCount(data, supplies)
+	if data["gaugeCycleRaw"] != uint64(12077) || data["gaugeCycles"] != 12.077 {
+		t.Fatalf("expected thousandths of a cycle: %v", data)
+	}
+	absent := object{"present": false}
+	addGaugeCycleCount(absent, supplies)
+	if absent["gaugeCycleRaw"] != nil || absent["gaugeCycles"] != nil {
+		t.Fatalf("absent battery has cycle data: %v", absent)
+	}
+}

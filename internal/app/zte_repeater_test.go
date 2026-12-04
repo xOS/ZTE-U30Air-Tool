@@ -139,6 +139,32 @@ func TestZTERepeaterDHCPReplyAndLeaseIsolation(t *testing.T) {
 	if response := exchange(discover5); response.YourIPAddr.String() != "192.168.57.83" {
 		t.Fatalf("offline reservation was offered to a different device: %v", response)
 	}
+	// Simulate an unrecorded client renewing a still-usable lease after restart.
+	previousIP := net.IPv4(192, 168, 57, 88)
+	rebind, err := dhcpv4.New(
+		dhcpv4.WithHwAddr(net.HardwareAddr{2, 0, 0, 0, 0, 6}),
+		dhcpv4.WithClientIP(previousIP),
+		dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := exchange(rebind); response.MessageType() != dhcpv4.MessageTypeAck || !response.YourIPAddr.Equal(previousIP) {
+		t.Fatalf("valid previous address was not renewed: %v", response)
+	}
+	busy := net.IPv4(192, 168, 57, 82)
+	conflict, err := dhcpv4.New(
+		dhcpv4.WithHwAddr(net.HardwareAddr{2, 0, 0, 0, 0, 7}),
+		dhcpv4.WithOption(dhcpv4.OptRequestedIPAddress(busy)),
+		dhcpv4.WithMessageType(dhcpv4.MessageTypeRequest),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response := exchange(conflict); response.MessageType() != dhcpv4.MessageTypeNak {
+		t.Fatalf("another client's reserved address was accepted: %v", response)
+	}
+
 }
 
 func TestZTERepeaterOnlineDevicesUseAuthorizedStations(t *testing.T) {

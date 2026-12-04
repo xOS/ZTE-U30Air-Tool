@@ -793,10 +793,10 @@ const glyphPaths = {
   'eye-off': '<path d="m4 4 16 16M3 12s3-6 9-6a10 10 0 0 1 9 6 12 12 0 0 1-2.8 3.3M5 9.1 3 12s3 6 9 6c1 0 2-.2 3-.5"/>',
   refresh: '<path d="M19.4 10A7.5 7.5 0 1 0 19 16m.4-10v4h-4"/>',
   power: '<path d="M12 3v9m4.7-5.8a8 8 0 1 1-9.4 0"/>',
-  'device-restart': '<path d="M20.1 12a8.1 8.1 0 1 1-2.6-6" stroke-width="2.35"/>' +
+  'device-restart': '<path d="M20.1 12A8.1 8.1 0 1 1 17.728 6.272" stroke-width="2.35"/>' +
     '<path fill="currentColor" stroke="none" d="M13.05 6.4 17.55 3a.85.85 0 0 1 1.36.65l.16 5a.85.85 0 0 1-1.1.84l-4.66-1.6a.85.85 0 0 1-.26-1.49Z"/>' +
     '<path d="M7.5 12a4.5 4.5 0 0 0 4.5 4.5" stroke-width="1.7" opacity=".38"/>',
-  'device-shutdown': '<path d="M7.25 6.15a8 8 0 1 0 9.5 0" stroke-width="2.35"/>' +
+  'device-shutdown': '<path d="M7.239 5.447a8.1 8.1 0 1 0 9.522 0" stroke-width="2.35"/>' +
     '<rect x="10.65" y="2.3" width="2.7" height="9.6" rx="1.35" fill="currentColor" stroke="none"/>' +
     '<path d="M7.75 12.7a4.3 4.3 0 0 0 8.5 0" stroke-width="1.7" opacity=".38"/>',
   'queue-clear': '<path d="M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13m-6 4v5m2-5v5"/>',
@@ -1257,7 +1257,7 @@ function mountLive(root) {
       '<span class="zte-chart-row">' + meter('battery', '电池电量') + meter('battery-temperature', '电池温度') + '</span>' +
       '<span class="zte-overview-readings zte-battery-readings">' + reading('power', '充电状态') + reading('powerSource', '供电来源') +
       reading('batteryVoltage', '电池电压') + reading('batteryCurrent', '电池电流') + reading('chargingTime', '充电时长') +
-      reading('chargeTarget', '充电目标') + reading('batteryCycles', '循环次数（驱动）') + reading('batteryHealth', '电池健康') + '</span>') +
+      reading('chargeTarget', '充电目标') + reading('batteryCycles', '等效充电循环') + reading('batteryHealth', '电池健康') + '</span>') +
     '<div class="zte-overview-stack">' + liveCard('traffic', 'traffic', '流量用量', trafficMetrics()) +
     liveCard('nav:devices', 'clients', '在线设备',
       '<span class="zte-metric"><strong data-reading="clients">—</strong><small data-reading="clientsSource">台 · Wi-Fi 热点</small></span>') + '</div>' +
@@ -1982,7 +1982,7 @@ function renderLive() {
     : battery.state === 'Charging' ? '等待采样' : batteryState[battery.state] ? '当前未充电' : '—');
   set('chargeTarget', battery.chargingLimit > 0 ? '限充至 ' + battery.chargingLimit + '%'
     : Number.isFinite(battery.secondsUntilFull) ? '约 ' + duration(battery.secondsUntilFull) + ' 充满' : '—');
-  set('batteryCycles', number(battery.gaugeCycleRaw, '') || '—');
+  set('batteryCycles', number(battery.gaugeCycles, ' 次', 3) || '—');
   panel.querySelector('[data-live-card="battery"]').dataset.batteryLevel = batteryLevel(battery.percent);
   if (freshSample) {
     headerStatus = {...headerStatus, percent:battery.percent, batteryState:battery.state, present:battery.present};
@@ -2080,8 +2080,8 @@ function render() {
     ['端电压', number(battery.mv, ' mV')], ['实时电流', number(battery.ma, ' mA', 1)],
     ['平均电流', number(battery.avgMa, ' mA', 1)], ['估算剩余容量', number(battery.remainingMah, ' mAh')],
     ['学习满充容量', number(battery.fullMah, ' mAh')],
-    ['充电循环次数', '暂无可靠数据'],
-    ['电量计原始计数', Number.isFinite(battery.gaugeCycleRaw) ? battery.gaugeCycleRaw + '（驱动计数）' : ''],
+    ['等效充电循环', number(battery.gaugeCycles, ' 次', 3) || '暂无法确认计数单位'],
+    ['电量计原始计数', Number.isFinite(battery.gaugeCycleRaw) ? battery.gaugeCycleRaw + (Number.isFinite(battery.gaugeCycles) ? '（每 1000 单位为一次）' : '') : ''],
   ]);
   const cell = radio.serving || {};
   const carrier = radio.nws || telemetry.wifiCalling?.operator;

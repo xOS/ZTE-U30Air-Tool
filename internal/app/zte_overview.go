@@ -9,7 +9,7 @@ import (
 )
 
 const zteOverviewFields = mobileRadioFields + ",cr_version,device_name,ppp_status,SSID1,RadioOff,AuthMode,Channel,wifi_band,wifi_access_sta_num,lan_ipaddr,wifi_sta_switch_onoff," +
-	zteMonthlyFields + ",flux_monthly_rx_bytes,flux_monthly_tx_bytes,monthly_rx_bytes,monthly_tx_bytes"
+	zteUplinkFields + "," + zteMonthlyFields + ",flux_monthly_rx_bytes,flux_monthly_tx_bytes,monthly_rx_bytes,monthly_tx_bytes"
 
 func (u *webUI) zteDashboardBase(ctx context.Context, password string) object {
 	m := &u.live
@@ -134,8 +134,8 @@ func (u *webUI) refreshZTEOverview(ctx context.Context, password string) {
 		switch {
 		case u.zteB14 && wifi["state"] == "ENABLED", stockText(raw, "wifi_sta_switch_onoff") == "0":
 			uplink = object{"enabled": false, "connected": false}
-		case stockText(raw, "wifi_sta_switch_onoff") == "1":
-			uplink, _ = z.uplink(ctx, password, object{})
+		case fresh:
+			uplink = asObject(raw["factoryUplink"])
 		}
 	}
 	if state, err := zteAirplaneMode(ctx, ""); err == nil {
@@ -278,6 +278,7 @@ func (z *zteAPI) readOverview(ctx context.Context, password string, verifyHotspo
 		}
 	}
 	view := zteBase(raw)
+	view["factoryUplink"] = zteFactoryUplinkStatus(raw)
 	z.addDailyQuota(view)
 	return view, hotspotSwitch
 }

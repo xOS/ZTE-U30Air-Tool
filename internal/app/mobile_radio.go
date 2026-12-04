@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-const mobileRadioFields = "sim_slot,network_type,network_provider,network_rssi,nr_rssi,lte_rssi,lte_rsrp,lte_rsrq,lte_snr,lte_pci,lte_earfcn,lte_cell_id,lte_band,lte_ca_pcell_band,lte_ca_pcell_bandwidth,Z5g_rsrp,Z5g_rsrq,Z5g_SINR,nr5g_action_band,nr5g_pci,nr5g_earfcn,nr5g_cell_id,nr5g_bandwidth,tac,plmn,cqi,qci,5qi,wan_ipaddr,ipv6_wan_ipaddr,apn,apn_wan_apn,realtime_rx_thrpt,realtime_tx_thrpt"
+const mobileRadioFields = "sim_slot,network_type,network_provider,network_rssi,nr_rssi,lte_rssi,lte_rsrp,lte_rsrq,lte_snr,lte_pci,lte_earfcn,lte_cell_id,lte_tac,lte_band,lte_ca_pcell_band,lte_ca_pcell_bandwidth,Z5g_rsrp,Z5g_rsrq,Z5g_SINR,nr5g_action_band,nr5g_pci,nr5g_earfcn,nr5g_cell_id,nr5g_bandwidth,tac,plmn,cqi,qci,5qi,wan_ipaddr,ipv6_wan_ipaddr,apn,apn_wan_apn,realtime_rx_thrpt,realtime_tx_thrpt" + zteCrossFirmwareRadioFields
 
 type mobileRadioCache struct {
 	mu          sync.Mutex

@@ -279,7 +279,7 @@ func (u *webUI) telemetry(ctx context.Context, password string) object {
 	}
 
 	battery := batteryStatus()
-	addGaugeCycleCount(battery)
+	addGaugeCycleCount(battery, "/sys/class/power_supply")
 	thermals := temperatures()
 	m.last = object{
 		"sampledAt":    time.Now().UnixMilli(),
@@ -443,12 +443,20 @@ func memoryStatus() object {
 	return result
 }
 
-// B14 increments this counter within a single charge. Label it as raw telemetry.
-func addGaugeCycleCount(battery object) {
+func addGaugeCycleCount(battery object, supplies string) {
 	if battery["present"] == false {
 		return
 	}
-	if count, err := strconv.ParseUint(statefile.ReadText("/sys/class/power_supply/battery/cycle_count"), 10, 32); err == nil {
+	path := filepath.Join(supplies, "sc27xx-fgu")
+	if driver, err := os.Readlink(filepath.Join(path, "device", "driver")); err == nil && filepath.Base(driver) == "sc27xx-fgu" {
+		if count, err := strconv.ParseUint(statefile.ReadText(filepath.Join(path, "cycle_count")), 10, 32); err == nil {
+			// The vendor sc27xx-fgu reports thousandths of an equivalent cycle.
+			battery["gaugeCycleRaw"] = count
+			battery["gaugeCycles"] = float64(count) / 1000
+			return
+		}
+	}
+	if count, err := strconv.ParseUint(statefile.ReadText(filepath.Join(supplies, "battery", "cycle_count")), 10, 32); err == nil {
 		battery["gaugeCycleRaw"] = count
 	}
 }

@@ -241,6 +241,9 @@ func mergeZTENetworkInformation(raw, info object) {
 	}
 }
 
+// Additional radio fields used by the MC801A and MC888 Goform family.
+const zteCrossFirmwareRadioFields = ",lte_ca_pcell_arfcn,nr5g_action_channel,Z5g_dlEarfcn,ZCELLINFO_band,Z5g_CELL_ID"
+
 func zteFactoryServingCell(raw object) object {
 	mode := strings.ToUpper(stockText(raw, "network_type"))
 	var rat, pci, channel, band, id, area string
@@ -251,12 +254,18 @@ func zteFactoryServingCell(raw object) object {
 		band, id, area = stockText(raw, "lte_ca_pcell_band", "lte_band"), stockText(raw, "lte_cell_id"), stockText(raw, "lte_tac")
 	case strings.Contains(mode, "NR") || strings.Contains(mode, "5G"):
 		rat, pci, channel = "NR", stockText(raw, "nr5g_pci"), stockText(raw, "nr5g_earfcn")
-		band, id, area = stockText(raw, "nr5g_action_band"), stockText(raw, "nr5g_cell_id"), stockText(raw, "tac")
+		band, id, area = stockText(raw, "nr5g_action_band"), stockText(raw, "nr5g_cell_id", "Z5g_CELL_ID"), stockText(raw, "tac")
 	default:
 		return nil
 	}
 	cell := object{"rat": rat}
 	mergeCellRadioFields(cell, pci, channel, band)
+	if rat == "LTE" {
+		mergeCellRadioFields(cell, "", stockText(raw, "lte_ca_pcell_arfcn"), "")
+	} else {
+		mergeCellRadioFields(cell, "", stockText(raw, "nr5g_action_channel"), stockText(raw, "ZCELLINFO_band"))
+		mergeCellRadioFields(cell, "", stockText(raw, "Z5g_dlEarfcn"), "")
+	}
 	for key, value := range map[string]string{"id": id, "area": area} {
 		if value != "" && value != "-1" && value != "--" && value != "2147483647" && value != "9223372036854775807" {
 			cell[key] = value
