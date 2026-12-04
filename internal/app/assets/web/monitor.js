@@ -376,6 +376,11 @@ function replyToSMS(address) {
 }
 
 function syncSMSCard(details) {
+  const disclosureLabel = details.querySelector(':scope > summary .sms-expand')?.firstChild;
+  const disclosureText = details.open ? '隐藏全文 ' : '查看全文 ';
+  if (disclosureLabel?.nodeType === Node.TEXT_NODE && disclosureLabel.nodeValue !== disclosureText) {
+    disclosureLabel.nodeValue = disclosureText;
+  }
   const id = Number(details.id.slice('message-'.length));
   const message = smsMessages.get(id);
   if (!message) return;
@@ -760,7 +765,9 @@ const modules = {
   calls: {title:'通话服务', group:'messages', icon:'phone', after:'sms'},
 };
 const glyphPaths = {
-  sim: '<path d="M7 3h7l4 4v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><rect x="9" y="10" width="6" height="7" rx="1"/><path d="M9 13.5h6"/>',
+  sim: '<path d="M4.4 5.25h11.7a2 2 0 0 1 1.4.58l3.77 3.77a2 2 0 0 1 .58 1.4v5.6a2.15 2.15 0 0 1-2.15 2.15H4.4a2.15 2.15 0 0 1-2.15-2.15V7.4A2.15 2.15 0 0 1 4.4 5.25Z" fill="currentColor" fill-opacity=".16"/>' +
+    '<rect x="6" y="8.5" width="9.6" height="7" rx="1.45" fill="currentColor" fill-opacity=".30" stroke-width="1.25"/>' +
+    '<path d="M9.2 8.5v7m3.2-7v7M6 12h9.6" stroke-width="1.1"/>',
   'wifi-calling': '<path d="M13 6a7 7 0 0 1 5 5m-4-8a10 10 0 0 1 7 7M8 5 6 5c-1 0-2 1-2 2 0 7 6 13 13 13 1 0 2-1 2-2v-2l-4-2-2 2c-2-1-4-3-5-5l2-2-2-4Z"/>',
   globe: '<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
   openlist: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M8 12h8m-8 3h5"/>',
@@ -1214,7 +1221,8 @@ function trafficMetrics(detailed = false) {
 }
 
 function mountLive(root) {
-  const rate = (name, text) => '<span class="zte-rate zte-rate-' + name + '"><span>' + text +
+  const rate = (name, text, direction) => '<span class="zte-rate zte-rate-' + name + '">' +
+    '<span class="zte-rate-label">' + glyph(direction) + text +
     '</span><span class="zte-rate-value" data-reading="' + name + '"><strong>—</strong><small></small></span></span>';
   const reading = (name, text) => '<span class="zte-live-reading"><small>' + text + '</small><strong data-reading="' + name + '">—</strong></span>';
   const meter = (name, text) => '<span class="zte-chart-metric"><small>' + text + '</small>' + liveRing(name) + '</span>';
@@ -1224,7 +1232,7 @@ function mountLive(root) {
     '<small data-reading="' + name + 'Available" hidden></small></span></span>';
   const quick = uptimeCard() +
     liveCard('network-settings', 'speed', '网络速率',
-      '<span class="zte-rate-grid">' + rate('download', '↓ 下载') + rate('upload', '↑ 上传') + '</span>', 'diagnostics') +
+      '<span class="zte-rate-grid">' + rate('download', '下载', 'down') + rate('upload', '上传', 'up') + '</span>', 'diagnostics') +
     liveCard('hardware', 'load', '系统负载',
       '<span class="zte-load-summary" title="Linux 平均负载包含可运行任务和不可中断等待任务。等于在线核心数时圆环走半圈。">' +
       loadPeriods.map(minutes => meter('load-' + minutes, minutes + ' 分钟')).join('') + '</span>');
@@ -1728,6 +1736,7 @@ function renderRing(container, name, value, text = number(value, '%') || '—', 
   if (arc.getAttribute('stroke-dasharray') !== dash) arc.setAttribute('stroke-dasharray', dash);
   if (name !== 'battery') ring.dataset.usageLevel = level;
   if (ring.lastElementChild.textContent !== text) ring.lastElementChild.textContent = text;
+  return ring;
 }
 
 function renderTemperatureRing(container, name, celsius, ceiling, warm, hot) {
@@ -1771,10 +1780,11 @@ function renderTraffic(container, traffic = {}, quotaAlerts) {
     const percent = ratio > 0 && ratio < 0.1 ? '<0.1%' : number(ratio, '%', 1);
     const progress = container.querySelector('[data-bar="' + name + '"]');
     update(name + 'Used', dataVolume(usedMB));
-    update(name + 'Limit', unlimited ? '未设置限额' : limitMB > 0
+    update(name + 'Limit', unlimited ? (progress ? '未设置限额' : '') : limitMB > 0
       ? '限额 ' + dataVolume(limitMB) + (percent && (progress || ratio > 100) ? ' · ' + percent : '') : '限额暂不可读');
     if (!progress) {
-      renderRing(container, name, ratio, ratio > 100 ? '100%+' : percent || '—');
+      const ring = renderRing(container, name, ratio, unlimited ? '∞' : ratio > 100 ? '100%+' : percent || '—');
+      ring.toggleAttribute('data-unlimited', unlimited === true);
       continue;
     }
     progress.hidden = ratio === null;
@@ -7456,8 +7466,8 @@ app.addEventListener('submit', event => {
 app.addEventListener('toggle', event => {
   const details = event.target;
   if (!details.matches?.('.sms-card > details[id^="message-"]')) return;
+  syncSMSCard(details);
   if (details.open) void markViewedSMS(details);
-  else syncSMSCard(details);
 }, true);
 app.addEventListener('keydown', event => {
   if (event.key !== 'Enter' && event.key !== ' ') return;
