@@ -23,7 +23,7 @@ Country calling codes and dialed number normalization use github.com/nyaruka/pho
 
 The bundled `openlist` is the unmodified Android ARM64 binary from the [official OpenList v4.2.10 release](https://github.com/OpenListTeam/OpenList/releases/tag/v4.2.10). The release asset `openlist-android-arm64.tar.gz` has SHA-256 `6ffd22d4628f1f85aab09586dac83a57c905e95407e0f552207b48c5cd5126e7`. OpenList is licensed under AGPL version 3. The license text is included as OpenList-AGPL-3.0.txt. The [corresponding source and build scripts](https://github.com/OpenListTeam/OpenList/archive/refs/tags/v4.2.10.tar.gz) are available from the upstream repository.
 
-The U30 Air Goform and AT protocol adapters reference the public UFI-TOOLS project and the device's stock WebUI. This module uses the MIT-licensed Go SQLite bindings, the associated Go SQLite engine and julianday. Their licenses are included.
+This module uses the MIT-licensed Go SQLite bindings, the associated Go SQLite engine and julianday. Their licenses are included.
 
 The bundled `lpac` uses [lpac v2.3.0 source](https://github.com/estkme-group/lpac/tree/v2.3.0) with the APDU stdio correction in `scripts/build-lpac.sh`. The corresponding AGPL, LGPL, and cJSON MIT notices are included. This executable uses the console's APDU and HTTP transports.
 

@@ -44,9 +44,6 @@ sh scripts/build-module.sh
 - 普通热点采用 WPA2 或 WPA2/WPA3 混合加密时，中继沿用它的名称和密码。中继密码保存后立即应用到中继，并在下次从控制台开启普通热点时同步。
 - 中继默认沿用热点配置。选择自定义后可单独保存名称、密码、IPv4 网关和前缀、DHCP 地址池及 IPv4 DNS。DNS 留空时使用上联提供的服务器。两种模式切换时保留自定义配置，中继信道始终随上联。
 
-后端接口参考 [UFI-TOOLS](https://github.com/kanoqwq/UFI-TOOLS) 和本机 B14 原厂网页实现。
-
-
 ## 跨型号固件参考
 
 | 功能 | 其他型号提供的证据 | 当前适配 |
@@ -56,6 +53,6 @@ sh scripts/build-module.sh
 | 基站、频段和信号 | MC801A／MC888 系列 Goform 使用不同的主载波及 NR 信道字段。F50/MU300 的展锐基带可提供额外测量。 | 兼容经对照的信道、频段和小区字段，保留 B14 当前活动卡槽、系统注册信息及展锐基带补充。QCI／5QI、速率和邻区以这台设备实际返回的数据为准。 |
 | 短信、eSIM、通话及 Wi‑Fi Calling | F50/MU300 可用展锐短信接口。AOSP IWLAN 提供 ePDG 数据隧道。 | Android 短信库、lpac、原厂电话接口和独立 Wi‑Fi 短信引擎各自负责已验证的环节。独立语音会话、双向音频和代理实际承载 IMS 通信仍需验证。 |
 | 电池、灯光、按键和 USB | 中兴公开的展锐电量计驱动给出了循环单位。F50、U30 Air 和 V50 的灯控、电源和 USB 节点存在差异。 | 可复用的电量计读数按已识别驱动换算。充电投票、灯光写入、按键、USB 模式和系统补丁仍按本机驱动或固件能力启用。 |
-| 流量、启动策略和独立服务 | 同平台实现也用接口计数补充流量。SSH、Tailscale、OpenList 和通知有各自的服务接口。 | 保留系统网络统计、设备接口计数和开机配置。与原厂应用或 UFI-TOOLS 的生命周期独立。 |
+| 流量、启动策略和独立服务 | 同平台实现也用接口计数补充流量。SSH、Tailscale、OpenList 和通知有各自的服务接口。 | 保留系统网络统计、设备接口计数和开机配置。服务由本模块独立管理。 |
 
 参考资料：[MU5001 管理界面 Goform](https://gist.github.com/DarkNikGr/3c4ac5ad9cab5b639b608eeccc97e201) · [MU5120 官方手册](https://zte.com.au/Manuals/MU5120_Help.pdf) · [MC801A／MC888 Goform 实现](https://github.com/Kajkac/ZTE-MC-Home-assistant-repo) · [F50／U30 Air／V50 的实现和实测](https://github.com/dikeckaan/mu300-linux) · [中兴公开的 sc27xx 电量计驱动](https://github.com/dikeckaan/zte-ums9620-kernel-5.4.254/blob/main/drivers/power/supply/sc27xx_fuel_gauge.c) · [Android Wi‑Fi HAL](https://source.android.com/docs/core/connect/wifi-hal) · [AOSP IWLAN](https://android.googlesource.com/platform/packages/services/Iwlan/)
