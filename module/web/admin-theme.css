@@ -504,7 +504,10 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
 .zte-device-workspace:has(.zte-device-list-toggle[aria-expanded="false"]) {
   grid-template-columns: minmax(0, 1fr);
 }
-#app .zte-overview-quick { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+#app .zte-overview-quick { gap: 12px; }
+#app .zte-overview-quick:has(> [data-live-card="processes"]) {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
 #app .zte-overview-quick > .zte-live-card { grid-column: auto; padding: 13px 14px; min-height: 91px; }
 #app .zte-overview-quick .zte-live-title { padding-inline-end: 34px; color: var(--admin-muted); font-size: 12px; font-weight: 700; }
 #app .zte-overview-quick .zte-live-icon {
@@ -522,7 +525,6 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
 }
 #app .zte-overview-quick .zte-card-arrow { display: none; }
 #app .zte-overview-quick .zte-uptime { font-size: clamp(16px, 2.2vw, 26px); }
-#app .zte-overview-quick [data-live-card="clients"] .zte-metric strong { font-size: 26px; }
 #app .zte-overview-details { gap: 10px; padding: 14px; }
 #app .zte-overview-details > h2 { margin: 0 0 2px; font-size: 17px; }
 #app .zte-overview-details .zte-live-card {
@@ -551,7 +553,15 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
 .zte-confirm-dialog header h2::before { content: none; }
 
 @media (max-width: 1024px) {
-  #app .zte-overview-quick { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #app .zte-overview-quick,
+  #app .zte-overview-quick:has(> [data-live-card="processes"]) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #app .zte-overview-quick > [data-live-card="processes"] {
+    grid-row: 1;
+    grid-column: 2;
+  }
+  #app .zte-overview-quick > [data-live-card="load"]:nth-child(3):last-child { grid-column: 1 / -1; }
   #app .zte-overview-primary > [data-live-card="cpu"] { grid-column: 1 / -1; }
 }
 @media (max-width: 767px) {
@@ -609,8 +619,136 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
   #app .zte-overview-quick > .zte-live-card { min-height: 83px; padding: 9px; }
   #app .zte-overview-quick .zte-live-icon { top: 8px; right: 8px; width: 24px; height: 24px; }
   #app .zte-overview-quick .zte-live-title { padding-inline-end: 23px; }
-  #app .zte-overview-quick .zte-gauge { width: clamp(25px, 9vw, 52px); }
-  #app .zte-overview-quick .zte-gauge strong { font-size: 10px; }
+}
+#app .zte-overview-quick > [data-live-card="processes"] {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: clamp(11px, 1.2vw, 18px);
+}
+#app .zte-process-heading .zte-live-title { padding: 0; }
+#app .zte-process-heading .zte-live-icon {
+  position: static;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+@media (min-width: 768px) {
+  /* Reserve space for labels and let the readouts use the height assigned by the row. */
+  #app .zte-live-dashboard { --overview-ring-base: 68px; }
+  #app .zte-live-dashboard :is(.zte-chart-row, .zte-quota-grid, .zte-load-summary) {
+    --overview-ring-size: min(var(--overview-ring-column), max(var(--overview-ring-base), 100cqb - var(--overview-ring-labels)), var(--overview-ring-max, 116px));
+    container-type: size;
+    flex: 1 0 calc(var(--overview-ring-base) + var(--overview-ring-labels));
+    align-content: center;
+  }
+  #app .zte-live-dashboard .zte-chart-row {
+    --overview-ring-labels: 23px;
+    --overview-ring-column: calc((100cqi - 10px) / 2);
+  }
+  #app .zte-live-dashboard .zte-quota-grid {
+    --overview-ring-labels: 72px;
+    --overview-ring-column: calc((100cqi - 14px) / 2);
+  }
+  #app .zte-live-dashboard .zte-load-summary {
+    --load-gap: clamp(4px, 1.3vw, 8px);
+    --overview-ring-base: 45px;
+    --overview-ring-labels: 18px;
+    --overview-ring-column: calc((100cqi - 2 * var(--load-gap)) / 3);
+    --overview-ring-max: 72px;
+    gap: var(--load-gap);
+  }
+  #app .zte-live-dashboard :is(.zte-chart-row, .zte-quota-grid, .zte-load-summary) .zte-gauge {
+    width: var(--overview-ring-size);
+  }
+  #app .zte-live-dashboard .zte-chart-row .zte-gauge > strong { font-size: clamp(14px, var(--overview-ring-size) * .25, 28px); }
+  #app .zte-live-dashboard .zte-chart-row .zte-gauge[data-ring$="-temperature"] > strong {
+    font-size: clamp(11px, var(--overview-ring-size) * .19, 22px);
+  }
+  #app .zte-live-dashboard .zte-load-summary .zte-gauge > strong { font-size: clamp(9px, var(--overview-ring-size) * .24, 17px); }
+  #app .zte-live-dashboard .zte-quota .zte-gauge > strong { font-size: clamp(12px, var(--overview-ring-size) * .20, 23px); }
+  #app .zte-live-dashboard .zte-quota .zte-gauge[data-unlimited] > strong {
+    font-size: clamp(20px, var(--overview-ring-size) * .4, 42px);
+  }
+  #app .zte-live-dashboard .zte-quota > strong { font-size: clamp(16px, var(--overview-ring-size) * .24, 22px); }
+  #app .zte-live-dashboard .zte-traffic-usage {
+    display: flex;
+    flex: 2 0 auto;
+    margin-block: 0;
+  }
+  #app .zte-live-dashboard .zte-traffic-metrics { display: flex; flex-direction: column; }
+  #app .zte-live-dashboard .zte-rate-grid {
+    container-type: size;
+    flex: 1 0 auto;
+    align-content: center;
+    min-block-size: 49px;
+  }
+  #app .zte-live-dashboard .zte-rate-value { font-size: min(clamp(14px, 7cqi, 28px), clamp(14px, 100cqb * .43, 28px)); }
+  #app .zte-live-dashboard [data-live-card="clients"] .zte-metric {
+    container-type: size;
+    flex: 1 0 auto;
+    align-content: center;
+    min-block-size: 47px;
+  }
+  #app .zte-live-dashboard [data-live-card="clients"] .zte-metric > strong {
+    font-size: min(clamp(26px, 24cqi, 44px), clamp(26px, 100cqb * .60, 44px));
+  }
+  #app .zte-live-dashboard .zte-uptime-main {
+    container-type: size;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: center;
+    flex: 1 0 auto;
+    min-block-size: clamp(28px, 17cqi, 48px);
+  }
+  #app .zte-live-dashboard .zte-uptime-main:has(.zte-uptime-days:not(:empty)) {
+    min-block-size: calc(clamp(28px, 17cqi, 48px) + clamp(12px, 6cqi, 20px) * 1.2);
+  }
+  #app .zte-live-dashboard .zte-overview-power {
+    --uptime-action-size: min(clamp(28px, 17cqi, 48px), clamp(28px, 100cqb * .72, 48px));
+    --uptime-readout-size: min(
+      clamp(14px, calc(.24 * (100cqi - 2 * (var(--uptime-action-size) + var(--uptime-action-gap)))), 48px),
+      clamp(14px, 100cqb * .68, 48px)
+    );
+    margin-inline: 0;
+  }
+  #app .zte-live-dashboard :is(.zte-resource-usage, .zte-base-station-readings, .zte-overview-interfaces) {
+    flex: 1 0 auto;
+    align-content: center;
+  }
+}
+
+@media (max-width: 767px) {
+  #app .zte-live-dashboard {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+  #app .zte-live-dashboard :is(.zte-overview-connectivity, .zte-overview-primary, .zte-overview-secondary) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #app .zte-overview-quick .zte-uptime-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #app .zte-overview-quick .zte-overview-power {
+    --uptime-action-size: clamp(22px, 17cqi, 28px);
+    --uptime-action-gap: 4px;
+    --uptime-readout-size: clamp(14px, calc((100cqi - 2 * (var(--uptime-action-size) + var(--uptime-action-gap))) * .24), 24px);
+    margin-inline: 0;
+  }
+  #app .zte-overview-quick [data-live-card="clients"] .zte-metric {
+    margin-block: auto;
+    line-height: 1.3;
+  }
+  #app .zte-overview-quick [data-live-card="clients"] .zte-metric > strong { font-size: 26px; }
+  #app .zte-overview-quick .zte-load-summary { gap: 4px; }
+  #app .zte-overview-quick .zte-load-summary .zte-chart-metric { min-width: 0; }
+  #app .zte-overview-quick .zte-load-summary .zte-chart-metric > small { font-size: 10px; white-space: nowrap; }
+  #app .zte-overview-quick .zte-load-summary .zte-gauge { width: min(44px, 100%); }
+  #app .zte-overview-quick .zte-load-summary .zte-gauge > strong { font-size: 9px; }
 }
 @media (max-width: 420px) {
   #app .topbar .brand { grid-template-columns: var(--brand-icon-size) minmax(0, auto); grid-template-areas: "logo name"; }

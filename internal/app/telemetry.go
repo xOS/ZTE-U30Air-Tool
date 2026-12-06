@@ -2,6 +2,7 @@ package app
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"maps"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +55,97 @@ type liveMonitor struct {
 	network     object
 	nextNetwork time.Time
 	networkBusy bool
+	processes   *processSnapshot
+	processesAt time.Time
+	processBusy bool
+}
+
+type processUsage struct {
+	PID  int    `json:"pid"`
+	Name string `json:"name"`
+	RSS  uint64 `json:"rss"`
+}
+
+type processSnapshot struct {
+	Count int            `json:"count"`
+	Top   []processUsage `json:"top"`
+}
+
+// The overview is the only consumer. Share one short-lived sample between
+// browser sessions and keep the proc scan outside the live-data lock.
+func (m *liveMonitor) refreshProcesses(now time.Time) {
+	if m.processBusy || now.Before(m.processesAt) {
+		return
+	}
+	m.processBusy = true
+	go func() {
+		snapshot := sampleProcesses("/proc", uint64(os.Getpagesize()))
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.processBusy = false
+		m.processesAt = time.Now().Add(5 * time.Second)
+		m.processes = snapshot
+	}()
+}
+
+func sampleProcesses(root string, pageSize uint64) *processSnapshot {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	const limit = 5
+	result := &processSnapshot{Top: make([]processUsage, 0, limit)}
+	var leaders [limit + 1]processUsage
+	length := 0
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 || !entry.IsDir() {
+			continue
+		}
+		result.Count++
+		fields := strings.Fields(statefile.ReadText(filepath.Join(root, entry.Name(), "statm")))
+		if len(fields) < 2 {
+			continue
+		}
+		resident, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil || resident == 0 {
+			continue
+		}
+		rss := resident * pageSize
+		if length == limit && rss < leaders[length-1].RSS {
+			continue
+		}
+		leaders[length] = processUsage{PID: pid, RSS: rss}
+		slices.SortFunc(leaders[:length+1], func(a, b processUsage) int {
+			if rank := cmp.Compare(b.RSS, a.RSS); rank != 0 {
+				return rank
+			}
+			return cmp.Compare(a.PID, b.PID)
+		})
+		length = min(length+1, limit)
+	}
+	for _, process := range leaders[:length] {
+		dir := filepath.Join(root, strconv.Itoa(process.PID))
+		process.Name = processDisplayName(dir)
+		if process.Name != "" {
+			result.Top = append(result.Top, process)
+		}
+	}
+	return result
+}
+
+func processDisplayName(dir string) string {
+	if file, err := os.Open(filepath.Join(dir, "cmdline")); err == nil {
+		// Read only enough of argv[0] to obtain the executable or Android
+		// process name. Arguments are never included in the overview.
+		var name [256]byte
+		n, _ := file.Read(name[:])
+		_ = file.Close()
+		if arg, _, _ := strings.Cut(string(name[:n]), "\x00"); strings.TrimSpace(arg) != "" {
+			return filepath.Base(strings.TrimSpace(arg))
+		}
+	}
+	return statefile.ReadText(filepath.Join(dir, "comm"))
 }
 
 func cellularStatus(raw object) object {

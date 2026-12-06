@@ -1310,7 +1310,7 @@ function block(title, id, collapsible = false) {
   return section;
 }
 
-const overviewIcons = {cpu:'hardware', load:'diagnostics', interfaces:'globe'};
+const overviewIcons = {cpu:'hardware', load:'diagnostics', interfaces:'globe', processes:'memory'};
 const loadPeriods = [1, 5, 15];
 
 function liveCardTitle(id, title) {
@@ -1379,14 +1379,18 @@ function mountLive(root) {
     '<progress data-bar="' + name + '" max="100" aria-label="' + text + '" hidden></progress>' +
     '<span class="zte-resource-capacity"><small data-reading="' + name + 'Capacity">—</small>' +
     '<small data-reading="' + name + 'Available" hidden></small></span></span>';
+  const processes = zte ? '<section class="panel zte-live-card" data-live-card="processes" aria-label="进程">' +
+    '<div class="zte-process-heading"><span class="zte-live-title">' + liveCardTitle('processes', '进程') + '</span>' +
+    '<strong class="zte-process-count" data-reading="processCount">读取中</strong></div>' +
+    '<div class="zte-process-ranking">' +
+    '<ol class="zte-process-list" aria-label="内存占用前五" hidden></ol>' +
+    '<small class="zte-process-status">正在读取进程</small></div></section>' : '';
   const quick = uptimeCard() +
-    liveCard('network-settings', 'speed', '网络速率',
-      '<span class="zte-rate-grid">' + rate('download', '下载', 'down') + rate('upload', '上传', 'up') + '</span>', 'diagnostics') +
+    liveCard('nav:devices', 'clients', '在线设备',
+      '<span class="zte-metric"><strong data-reading="clients">—</strong><small data-reading="clientsSource">台 · Wi-Fi 热点</small></span>') +
     liveCard('hardware', 'load', '系统负载',
       '<span class="zte-load-summary" title="Linux 平均负载包含可运行任务和不可中断等待任务。等于在线核心数时圆环走半圈。">' +
-      loadPeriods.map(minutes => meter('load-' + minutes, minutes + ' 分钟')).join('') + '</span>') +
-    liveCard('nav:devices', 'clients', '在线设备',
-      '<span class="zte-metric"><strong data-reading="clients">—</strong><small data-reading="clientsSource">台 · Wi-Fi 热点</small></span>');
+      loadPeriods.map(minutes => meter('load-' + minutes, minutes + ' 分钟')).join('') + '</span>') + processes;
   const connectivity =
     liveCard('nav:wifi', 'wifi', 'Wi‑Fi',
       '<span class="zte-wifi-summary" data-wifi-role="hotspot" hidden><span class="zte-wifi-identity"><small>热点已开启</small>' +
@@ -1415,15 +1419,20 @@ function mountLive(root) {
   const powerTrafficAndCPU =
     liveCard('battery', 'battery', '电池情况',
       '<span class="zte-chart-row">' + meter('battery', '电池电量') + meter('battery-temperature', '电池温度') + '</span>' +
-      '<span class="zte-overview-readings zte-battery-readings">' + reading('power', '充电状态') + reading('powerSource', '供电来源') +
+      '<span class="zte-overview-readings zte-battery-readings zte-overview-divider">' + reading('power', '充电状态') + reading('powerSource', '供电来源') +
       reading('batteryVoltage', '电池电压') + reading('batteryCurrent', '电池电流') + reading('chargingTime', '充电时长') +
       reading('chargeTarget', '充电目标') + reading('batteryCycles', '等效充电循环') + reading('batteryHealth', '电池健康') + '</span>') +
-    liveCard('traffic', 'traffic', '流量用量', trafficMetrics()) +
+    '<section class="panel zte-live-card" data-live-card="traffic" aria-label="网速与流量">' +
+      '<span class="zte-live-title">' + liveCardTitle('traffic', '网速与流量') + '</span>' +
+      '<button type="button" class="zte-traffic-link zte-rate-grid" data-jump="network-settings" title="打开网络设置与测速">' +
+      rate('download', '下载', 'down') + rate('upload', '上传', 'up') + '</button>' +
+      '<div class="zte-traffic-usage zte-overview-divider"><button type="button" class="zte-traffic-link zte-traffic-metrics" data-jump="traffic" title="打开流量管理">' +
+      trafficMetrics() + '</button></div></section>' +
     liveCard('hardware', 'cpu', 'CPU 详情',
       '<span class="zte-chart-row">' + meter('cpu', 'CPU 占用') + meter('cpu-temperature', 'CPU 温度') + '</span>' +
-      '<span class="zte-chip-row"><small data-reading="cpuOnline" hidden></small><small data-reading="cpuClock0" hidden></small>' +
+      '<span class="zte-cpu-readings zte-overview-divider"><span class="zte-chip-row"><small data-reading="cpuOnline" hidden></small><small data-reading="cpuClock0" hidden></small>' +
       '<small data-reading="cpuClock6" hidden></small></span>' +
-      '<span class="zte-core-grid" role="group" aria-label="CPU 分核占用"><small>等待采样</small></span>');
+      '<span class="zte-core-grid" role="group" aria-label="CPU 分核占用"><small>等待采样</small></span></span>');
   const resources = liveCard('hardware', 'storage', '空间占用',
     resource('memory', '内存占用') + resource('swap', '交换空间占用') + resource('storage', '存储占用'));
   const baseStation = liveCard('network-status', 'radio', '基站详情',
@@ -2061,6 +2070,26 @@ function wfcSignals(wfc) {
     received: registered && sms.receivedAt > 0, delivered: registered && sms.sendState === 'delivered'};
 }
 
+function renderProcesses(snapshot) {
+  const card = panel.querySelector('[data-live-card="processes"]');
+  if (!card) return;
+  const {count, top = []} = snapshot || {};
+  setText(card.querySelector('[data-reading="processCount"]'), Number.isInteger(count) ? count + ' 个' : '读取中');
+  const status = card.querySelector('.zte-process-status');
+  status.hidden = top.length > 0;
+  setText(status, snapshot ? '暂无进程' : '正在读取进程');
+  const list = card.querySelector('.zte-process-list');
+  list.hidden = top.length === 0;
+  syncList(list, top, item => item.pid, () => {
+    const row = document.createElement('li');
+    row.append(document.createElement('span'));
+    return row;
+  }, (row, item) => {
+    setText(row.firstElementChild, item.name);
+    if (row.firstElementChild.title !== item.name) row.firstElementChild.title = item.name;
+  });
+}
+
 function renderLive() {
   liveText(telemetry);
   if (!telemetry) return;
@@ -2143,6 +2172,7 @@ function renderLive() {
     bar(name, ratio);
   }
   renderTraffic(panel.querySelector('[data-live-card="traffic"]'), traffic);
+  renderProcesses(telemetry.processes);
   renderRing(panel, 'cpu', cpu);
   renderRing(panel, 'battery', battery.percent);
   renderTemperatureRing(panel, 'cpu-temperature', cpuCelsius, 100, 60, 80);
@@ -2435,9 +2465,9 @@ function formatNetworkRate(rate, compact = false) {
 }
 
 function renderNetworkRates(source, rates = {}) {
-  const card = source.querySelector('[data-live-card="speed"]');
+  const speeds = source.querySelector('[data-live-card="traffic"] .zte-rate-grid');
   for (const key of ['download', 'upload']) {
-    const reading = card.querySelector('[data-reading="' + key + '"]');
+    const reading = speeds.querySelector('[data-reading="' + key + '"]');
     const formatted = formatNetworkRate(rates[key]);
     const [digits, unit = ''] = formatted.split(' ');
     setText(reading.firstElementChild, digits);
@@ -2446,7 +2476,8 @@ function renderNetworkRates(source, rates = {}) {
   }
   if (zte) {
     const detail = rates.intervalMs > 0 ? (rates.intervalMs / 1000).toFixed(1) + ' 秒平均 · ' + rates.interfaces.join('、') : '等待上联网卡采样';
-    if (card.title !== detail) card.title = detail;
+    const title = '打开网络设置与测速 · ' + detail;
+    if (speeds.title !== title) speeds.title = title;
   }
 }
 
@@ -2854,6 +2885,7 @@ function mountNotifications(page) {
   const batteryLink = actionButton('电量通知');
   batteryLink.dataset.jump = 'battery';
   const barkCheck = document.createElement('section');
+  barkCheck.className = 'zte-bark-check';
   const barkButton = actionButton('测试推送');
   const barkFeedback = document.createElement('output');
   barkFeedback.setAttribute('aria-live', 'polite');

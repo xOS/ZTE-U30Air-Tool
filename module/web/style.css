@@ -1241,7 +1241,7 @@ html, body { background: var(--canvas); }
   --glyph-indigo: #7048d2;
   --glyph-indigo-bg: #eee5ff;
 }
-:is([data-action="nav:overview"], [data-action="nav:wifi"], [data-action="more"], [data-live-card="speed"],
+:is([data-action="nav:overview"], [data-action="nav:wifi"], [data-action="more"],
     [data-icon="home"], [data-icon="wifi"], .refresh, .select-trigger, .choice-heading > button) {
   --glyph: var(--glyph-blue); --glyph-bg: var(--glyph-blue-bg);
 }
@@ -1350,23 +1350,16 @@ html, body { background: var(--canvas); }
 .zte-overview-quick .zte-live-icon { width: 20px; height: 20px; }
 .zte-overview-quick .zte-live-icon .icon { width: 18px; height: 18px; }
 .zte-overview-quick .zte-card-arrow { width: auto; min-width: 12px; height: 20px; }
-.zte-overview-quick > :is([data-live-card="uptime"], [data-live-card="speed"]) {
-  container: overview-reading / inline-size;
+.zte-overview-quick > [data-live-card="uptime"] {
+  container-type: inline-size;
   gap: 4px;
   padding-block: 7px;
 }
-.zte-overview-quick :is(.zte-uptime, .zte-rate-grid) {
+.zte-overview-quick .zte-uptime {
   margin-block: auto;
   text-align: center;
-}
-.zte-overview-quick .zte-uptime {
   font-size: clamp(18px, calc(9cqi + 5px), 36px);
   line-height: 1.25;
-}
-.zte-overview-quick .zte-rate { gap: 2px; font-size: clamp(12px, 4.2cqi, 16px); line-height: 1.25; }
-.zte-overview-quick .zte-rate-value {
-  justify-content: center;
-  font-size: clamp(11px, calc(9cqi - 3px), 28px);
 }
 .zte-uptime-main {
   margin-block: auto;
@@ -1456,33 +1449,67 @@ html, body { background: var(--canvas); }
 }
 .zte-metric strong { font-size: 36px; line-height: 1.15; font-weight: 675; }
 .zte-metric strong, [data-reading] { font-variant-numeric: tabular-nums; }
-.zte-rate-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-.zte-rate { display: grid; gap: 5px; min-width: 0; font-size: 12px; font-weight: 600; }
+[data-live-card="traffic"] { container-type: inline-size; }
+.zte-traffic-link {
+  display: grid;
+  min-width: 0;
+  border: 0;
+  border-radius: 7px;
+  padding: 0;
+  background: transparent;
+  text-align: start;
+}
+.zte-traffic-link:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.zte-rate-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); padding-block: 2px; }
+.zte-traffic-usage { margin-block: auto 0; }
+.zte-traffic-metrics { inline-size: 100%; gap: 8px; }
+.zte-overview-divider {
+  padding-block-start: 8px;
+  border-block-start: 1px solid var(--outline-variant);
+}
+.zte-cpu-readings { display: grid; gap: 9px; }
+.zte-process-heading, .zte-process-ranking {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.zte-process-count {
+  font-size: 18px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.zte-process-list {
+  display: grid;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  padding-inline-start: 1.45em;
+  list-style: decimal;
+  font-size: clamp(12px, 1.05vw, 14px);
+  line-height: 1.2;
+}
+.zte-process-list > li { min-width: 0; }
+.zte-process-list > li::marker { color: var(--muted); font-variant-numeric: tabular-nums; }
+.zte-process-list > li > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zte-rate { display: grid; gap: 2px; min-width: 0; font-size: 12px; font-weight: 600; }
 .zte-rate-label { display: flex; justify-content: center; align-items: center; gap: 3px; white-space: nowrap; }
 .zte-rate-label .icon { inline-size: 1em; block-size: 1em; flex: none; }
 .zte-rate-upload .zte-rate-label { --glyph-foreground: var(--red); }
 .zte-rate-download .zte-rate-label { --glyph-foreground: var(--green); }
 .zte-rate-value {
   display: flex;
-  flex-wrap: wrap;
+  justify-content: center;
   align-items: baseline;
-  align-content: flex-start;
   column-gap: 3px;
   min-width: 0;
+  block-size: 1.25em;
+  font-size: clamp(14px, 7cqi, 22px);
   line-height: 1.25;
-  block-size: calc(1.25em + 13px);
+  white-space: nowrap;
 }
-.zte-rate-value > * { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.zte-rate-value > small { font-size: clamp(9px, calc(2.6cqi + 5px), 14px); }
+.zte-rate-value > strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.zte-rate-value > small { flex: none; font-size: clamp(10px, 4.5cqi, 13px); }
 .zte-rate-value > small:empty { display: none; }
-@container overview-reading (min-width: 150px) {
-  .zte-rate-value { block-size: 1.25em; flex-wrap: nowrap; }
-  .zte-rate-value > small { flex: none; }
-}
-@container overview-reading (max-width: 165px) {
-  .zte-rate-value { column-gap: 2px; }
-  .zte-rate-value > strong { letter-spacing: -.1px; }
-}
 .zte-rate-download { color: #154a96; --meter: #2170d5; --meter-track: #e6effb; }
 .zte-rate-upload { color: var(--green); --meter: var(--green); --meter-track: var(--green-track); }
 :is(.zte-live-card, [data-monitor-rows="traffic"]) progress {
@@ -1525,6 +1552,14 @@ html, body { background: var(--canvas); }
 [data-monitor-rows="traffic"] .zte-quota { min-height: 0; }
 [data-monitor-rows="traffic"] > .hint { margin: 0; }
 .zte-notification-grid > [data-jump] { justify-self: start; }
+.zte-bark-check {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  row-gap: var(--action-note-gap);
+}
+.zte-bark-check > output { overflow-wrap: anywhere; }
+.zte-bark-check > output:empty { display: none; }
 .zte-module-layout :is(#zte-charge-settings, #zte-battery-policy) .advanced-fields { grid-template-columns: minmax(0, 1fr); }
 
 
@@ -1635,9 +1670,6 @@ html, body { background: var(--canvas); }
 .zte-resource-usage > strong { font-size: 13px; }
 .zte-resource-usage :is(progress, .zte-resource-capacity) { grid-column: 1 / -1; }
 .zte-resource-capacity { display: flex; justify-content: space-between; flex-wrap: wrap; column-gap: 8px; }
-@media (max-width: 650px) {
-  .zte-battery-readings { border-top: 1px solid var(--card-border); padding-top: 8px; }
-}
 
 
 :root {
@@ -1705,6 +1737,7 @@ html, body { background: var(--canvas); }
 [data-live-card="wifi"] { --glyph: var(--glyph-blue); --glyph-bg: var(--glyph-blue-bg); }
 [data-live-card="radio"] { --glyph: var(--glyph-teal); }
 [data-live-card="storage"] { --glyph: var(--glyph-indigo); }
+[data-live-card="processes"] { --glyph: var(--glyph-blue); }
 [data-live-card="load"] { --glyph: var(--glyph-amber); }
 #app svg[data-zte-symbol] { fill: none; stroke: currentColor; stroke-width: 1.75; }
 .brand-mark {
@@ -2530,7 +2563,6 @@ aside > #zte-wifi-qr {
 .zte-live-card [data-bar="signal"][data-usage-level="fair"] { --meter: var(--orange); --meter-track: var(--orange-track); }
 .zte-live-card [data-bar="signal"][data-usage-level="weak"] { --meter: var(--red); --meter-track: var(--red-track); }
 
-[data-live-card="cpu"] .zte-chart-row { padding-block-end: 9px; border-block-end: 1px solid var(--card-border); }
 .zte-core-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
