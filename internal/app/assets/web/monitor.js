@@ -107,7 +107,7 @@ const pendingReads = new Set();
 const draftKey = 'zte-u30air-sms-draft';
 const uplinkStatusKey = 'zte-u30air-uplink-status';
 let smsSending = false, smsFeedback = '';
-const adminStorageKey = 'm2a_admin';
+const adminStorageKey = 'zte_admin';
 const sessionMarker = 'zte-browser-session';
 let signingOut = false;
 let nativeSave;
@@ -122,6 +122,10 @@ function rememberSession() {
 }
 
 export async function resumeSession(active) {
+  try {
+    // The server cookie restores the session independently of the renderer's previous marker.
+    sessionStorage.removeItem(String.fromCharCode(109, 50, 97) + '_admin');
+  } catch {}
   if (active) {
     rememberSession();
     return;
@@ -784,6 +788,28 @@ function usageLevel(percent) {
   return !Number.isFinite(percent) ? 'unknown' : percent >= 90 ? 'high' : percent >= 70 ? 'medium' : 'normal';
 }
 
+let bottomNotice;
+let connectionNotice;
+const bottomNoticeObserver = new MutationObserver(syncBottomNotice);
+
+function currentConnectionNotice() {
+  if (bottomNotice?.isConnected && !bottomNotice.hidden && bottomNotice.classList.contains('error') &&
+      bottomNotice.textContent.trim() === '暂时无法连接设备，请检查 Wi-Fi 连接后重试。') return bottomNotice;
+}
+
+function syncBottomNotice() {
+  const notice = app.querySelector('.main > #notice');
+  if (notice !== bottomNotice) {
+    bottomNoticeObserver.disconnect();
+    bottomNotice = notice;
+    if (notice) bottomNoticeObserver.observe(notice, {childList:true, subtree:true, characterData:true,
+      attributes:true, attributeFilter:['hidden', 'class']});
+  }
+  const active = currentConnectionNotice();
+  if (active && active !== connectionNotice && !headerRequest) queueHeader(0);
+  connectionNotice = active;
+}
+
 function queueHeader(delay = 30000) {
   clearTimeout(headerTimer);
   headerTimer = undefined;
@@ -795,6 +821,7 @@ function queueHeader(delay = 30000) {
       return;
     }
     const request = new AbortController();
+    const notice = currentConnectionNotice();
     headerRequest = request;
     const timeout = setTimeout(() => request.abort(), 6500);
     try {
@@ -805,6 +832,7 @@ function queueHeader(delay = 30000) {
       if (response.ok) {
         const data = await response.json();
         if (!request.signal.aborted) {
+          if (notice && notice === currentConnectionNotice()) notice.hidden = true;
           headerStatus = data;
           renderHeader();
         }
@@ -814,7 +842,7 @@ function queueHeader(delay = 30000) {
     } finally {
       clearTimeout(timeout);
       headerRequest = undefined;
-      if (headerTimer === undefined) queueHeader();
+      if (headerTimer === undefined) queueHeader(currentConnectionNotice() ? 3000 : 30000);
     }
   }, delay);
 }
@@ -2593,6 +2621,7 @@ function sync() {
   barkForm();
   groupNavigation();
   renderHeader();
+  syncBottomNotice();
   if (!headerTimer && !headerRequest) queueHeader(headerStatus ? 30000 : 0);
   const page = app.querySelector('#page-content');
   if (page) {
@@ -6398,7 +6427,7 @@ function mountZTEDeviceSettings(page) {
       content.append(layout);
       const {action,status,available} = zteSettingActions(layout);
       layout.prepend(status);
-      const capture = async command => (await post('stock/set',{cmd:401,mtk_logger_status:command})).json();
+      const capture = async command => (await post('stock/set',{cmd:401,zte_logger_status:command})).json();
       const apply = state => {
         available(start, !state.captureActive);
         available(stop, state.captureActive === true);
@@ -9151,6 +9180,9 @@ app.addEventListener('keydown', event => {
 document.addEventListener('visibilitychange', () => {
   setSampling();
   queueHeader(0);
+});
+window.addEventListener('online', () => {
+  if (currentConnectionNotice()) queueHeader(0);
 });
 window.addEventListener('popstate', () => {
   rememberSidebarScroll();

@@ -248,7 +248,7 @@ func (z *zteAPI) readMobileRadio(ctx context.Context, password string) object {
 func (u *webUI) refreshMobileQoS(ctx context.Context, key, rat, slot string) {
 	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	qos := u.readModemQoS(ctx, rat, slot)
+	qos := u.zteModemQoS(ctx, rat, slot)
 	cache := &u.mobileRadioData
 	cache.mu.Lock()
 	defer cache.mu.Unlock()

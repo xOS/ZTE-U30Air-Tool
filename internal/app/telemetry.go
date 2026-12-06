@@ -268,7 +268,7 @@ func (u *webUI) telemetry(ctx context.Context, password string) object {
 		key := rat + "/" + slot
 		if m.qosKey != key || time.Since(m.qosAt) >= 45*time.Second {
 			m.qosAt, m.qosKey = time.Now(), key
-			m.qos = u.readModemQoS(ctx, rat, slot)
+			m.qos = u.zteModemQoS(ctx, rat, slot)
 		}
 		if len(m.qos) > 0 {
 			radio["qosContexts"] = m.qos
@@ -463,7 +463,7 @@ func addGaugeCycleCount(battery object, supplies string) {
 
 func batteryStatus() object {
 	const supplies = "/sys/class/power_supply"
-	status := batteryStatusAt(supplies, "/proc/mtk_battery_cmd/current_cmd")
+	status := batteryStatusAt(supplies)
 	if status["state"] == "Charging" && statefile.ReadText(supplies+"/bq2560x_charger/online") == "1" {
 		current, known := status["ma"].(float64)
 		if known && current >= -10 && current <= 10 && statefile.ReadText(supplies+"/bq2560x_charger/status") == "Not charging" {
@@ -493,7 +493,7 @@ func zteChargerInput(supplies string) string {
 	return ""
 }
 
-func batteryStatusAt(supplies, chargeCommand string) object {
+func batteryStatusAt(supplies string) object {
 	dir := filepath.Join(supplies, "battery") + "/"
 	sources := []string{}
 	var external any
@@ -533,10 +533,6 @@ func batteryStatusAt(supplies, chargeCommand string) object {
 		battery["present"] = true
 	}
 	gaugeState := statefile.ReadText(dir + "status")
-	_, paused, pauseKnown := parseChargeCommand(statefile.ReadText(chargeCommand))
-	if pauseKnown {
-		battery["driverPaused"] = paused
-	}
 	if percent, ok := sysNumber(dir+"capacity", 1).(float64); ok && percent >= 0 && percent <= 100 {
 		battery["percent"] = percent
 	}

@@ -23,7 +23,7 @@ func TestVoLTEPolicyDefaultsOnAndPreservesExplicitOff(t *testing.T) {
 		switch tool {
 		case getpropPath:
 			if args[0] == "ro.build.fingerprint" {
-				return []byte(volteFirmware + "\n"), nil
+				return []byte(zteVoLTEFirmware + "\n"), nil
 			}
 			return []byte("ABSENT,LOADED\n"), nil
 		case settingsPath:
@@ -35,12 +35,12 @@ func TestVoLTEPolicyDefaultsOnAndPreservesExplicitOff(t *testing.T) {
 				t.Fatalf("unexpected SIM argument: %v", args)
 			}
 			switch args[2] {
-			case "223", "221":
+			case "215", "213":
 				if enabled {
 					return []byte("Result: Parcel(00000000 00000001   '........')\n"), nil
 				}
 				return []byte("Result: Parcel(00000000 00000000   '........')\n"), nil
-			case "224":
+			case "216":
 				writes = append(writes, args[6])
 				enabled = args[6] == "1"
 				return []byte("Result: Parcel(00000000    '....')\n"), nil

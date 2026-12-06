@@ -1,6 +1,6 @@
 # ZTE-U30Air-Tool
 
-适配中兴 ZTE U30 Air（`U30Air`、`ums9620`、Android 13、arm64）。已验证的原厂固件为 `U30Air_ABSSV1.0.0B14`。
+本项目仅适配中兴 U30 Air（`U30Air`、`ums9620`、Android 13、arm64）。已验证的原厂固件为 `U30Air_ABSSV1.0.0B14`。
 
 控制台通过中兴 Goform 和设备系统接口管理 U30 Air。登录使用中兴原厂管理员密码。Magisk 模块 ID 为 `ZTE-U30Air-Tool`，设置保存在 `/data/adb/ZTE-U30Air-Tool`。
 

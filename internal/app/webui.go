@@ -55,7 +55,6 @@ type webUI struct {
 	sessions         webSessions
 	deletePreview    deletePreview
 	command          commandFunc
-	maintenance      maintenanceState
 	ota              *otaControl
 	rebootSchedule   *rebootControl
 	powerSaving      *powerSavingControl
@@ -138,11 +137,7 @@ func (u *webUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/v1/maintenance/upload" {
-		if u.stock.zte != nil {
-			writeError(w, http.StatusGone, "设备配置还原与固件升级已移除")
-			return
-		}
-		u.upload(w, r)
+		writeError(w, http.StatusGone, "设备配置还原与固件升级已移除")
 		return
 	}
 	if r.URL.Path == "/v1/speed/upload" && r.Header.Get("Content-Type") == "application/octet-stream" {
@@ -301,7 +296,7 @@ func (u *webUI) static(w http.ResponseWriter, r *http.Request) {
 	case "/favicon.ico", "/favicon.svg", "/zte-site-icon.png", "/apple-touch-icon.png", "/zte-pinned-tab.svg":
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		http.ServeFile(w, r, filepath.Join(u.assets, strings.TrimPrefix(r.URL.Path, "/")))
-	case "/style.css", "/admin-theme.css", "/pkg/m2a_ui.js", "/pkg/m2a_ui_bg.wasm":
+	case "/style.css", "/admin-theme.css", "/pkg/zte_ui.js", "/pkg/zte_ui_bg.wasm":
 		http.ServeFile(w, r, filepath.Join(u.assets, strings.TrimPrefix(r.URL.Path, "/")))
 	default:
 		http.NotFound(w, r)
@@ -880,32 +875,16 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		} else {
 			data, err = u.atQuery(r.Context(), jsonvalue.Text(input["command"]), stockInt(input, "timeoutMs"), input["confirmed"] == true)
 		}
-	case "/v1/maintenance/prepare":
-		if u.stock.zte != nil {
-			writeError(w, http.StatusGone, "设备配置还原与固件升级已移除")
-			return
-		}
-		data, err = u.prepareUpload(jsonvalue.Text(input["kind"]), password)
-	case "/v1/maintenance/backup":
-		if u.stock.zte != nil {
-			writeError(w, http.StatusGone, "设备备份已移除")
-			return
-		}
-		data, err = u.backup(r.Context(), password)
+	case "/v1/maintenance/prepare", "/v1/maintenance/backup":
+		writeError(w, http.StatusGone, "设备备份、还原与固件升级已移除")
+		return
 	case "/v1/maintenance/download":
 		switch download := stockText(input, "kind", "type", "endpoint"); {
 		case download == "backup" || download == "setuploaddataback":
-			if u.stock.zte != nil {
-				writeError(w, http.StatusGone, "设备备份已移除")
-				return
-			}
-			data, err = u.backup(r.Context(), password)
-		case download == "log" || download == "logs" || download == "mtkloggerpath" || stockInt(input, "cmd") == 402:
-			if u.stock.zte != nil {
-				data, err = u.diagnosticDownload()
-			} else {
-				data, err = u.stock.download(r.Context(), password, "mtkloggerpath", object{"cmd": 402}, "ZTE-U30Air-logs.zip")
-			}
+			writeError(w, http.StatusGone, "设备备份已移除")
+			return
+		case download == "log" || download == "logs" || stockInt(input, "cmd") == 402:
+			data, err = u.diagnosticDownload()
 		default:
 			err = fmt.Errorf("未知的维护文件类型")
 		}
@@ -993,7 +972,7 @@ func (u *webUI) stockCommand(r *http.Request, password string, input object) (ob
 		case method != "set" && cmd == 403:
 			return u.zteLogCapture(r.Context(), "")
 		case method == "set" && cmd == 401:
-			return u.zteLogCapture(r.Context(), stockText(payload, "mtk_logger_status"))
+			return u.zteLogCapture(r.Context(), stockText(payload, "zte_logger_status"))
 		}
 	}
 	res, err := u.stock.call(r.Context(), method, password, payload)

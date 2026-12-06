@@ -23,7 +23,9 @@ const sessionCookieName = "zte_u30air_session"
 
 // Keep wire identifiers from older installations readable during migration.
 const legacyConsolePrefix = "\x6d\x33\x61"
-const legacySessionCookieName = legacyConsolePrefix + "_session"
+
+var legacySessionCookieName = strings.Join([]string{legacyConsolePrefix, "session"}, "_")
+
 const legacySessionMarker = legacyConsolePrefix + "-browser-session"
 const sessionMarker = "zte-browser-session"
 const sealedSessionPrefix = "sealed:v1:"

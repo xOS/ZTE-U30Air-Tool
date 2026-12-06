@@ -39,9 +39,16 @@ type chargeNotice struct {
 	title, body string
 }
 
+type chargeDriver interface {
+	paused() (bool, bool)
+	setPaused(bool) error
+	powerPathReady() bool
+	readRange() (zteChargeRange, error)
+	syncRange(zteChargeRange) error
+}
+
 type chargeControl struct {
 	mu            sync.Mutex
-	procDir       string
 	marker        string
 	wake          chan struct{}
 	held          bool
@@ -53,7 +60,7 @@ type chargeControl struct {
 	sampledState  string
 	chargeSince   time.Time
 	startObserved bool
-	zte           *zteChargeVote
+	zte           chargeDriver
 }
 
 func (c *chargeControl) observeCharge(state string, now time.Time) {
@@ -95,12 +102,11 @@ func (a *app) batteryLiveStatus() object {
 	return status
 }
 
-func (c *chargeControl) command() (limit string, paused bool, ok bool) {
-	if c.zte != nil {
-		paused, ok = c.zte.paused()
-		return "", paused, ok
+func (c *chargeControl) paused() (bool, bool) {
+	if c.zte == nil {
+		return false, false
 	}
-	return parseChargeCommand(statefile.ReadText(filepath.Join(c.procDir, "current_cmd")))
+	return c.zte.paused()
 }
 
 func (c *chargeControl) withDriverState(status object) {
@@ -112,42 +118,6 @@ func (c *chargeControl) withDriverState(status object) {
 			}
 		}
 	}
-}
-
-func parseChargeCommand(value string) (limit string, paused bool, ok bool) {
-	fields := strings.Fields(value)
-	if len(fields) != 2 || (fields[0] != "0" && fields[0] != "1") || (fields[1] != "0" && fields[1] != "1") {
-		return "", false, false
-	}
-	return fields[0], fields[1] == "1", true
-}
-
-func (c *chargeControl) hasPowerPath() bool {
-	if c.zte != nil {
-		return c.zte.powerPathReady()
-	}
-	return statefile.ReadText(filepath.Join(c.procDir, "en_power_path")) == "1"
-}
-
-func (c *chargeControl) setPaused(limit string, paused bool) error {
-	if c.zte != nil {
-		return c.zte.setPaused(paused)
-	}
-	f, err := os.OpenFile(filepath.Join(c.procDir, "current_cmd"), os.O_WRONLY, 0)
-	if err != nil {
-		return fmt.Errorf("无法写入充电驱动")
-	}
-	value := 0
-	if paused {
-		value = 1
-	}
-	_, err = fmt.Fprintf(f, "%s %d\n", limit, value)
-	closeErr := f.Close()
-	_, actual, valid := c.command()
-	if err != nil || closeErr != nil || !valid || actual != paused {
-		return fmt.Errorf("充电驱动未确认切换")
-	}
-	return nil
 }
 
 func (c *chargeControl) setHold(held bool) error {
@@ -162,12 +132,12 @@ func (c *chargeControl) release(keepHold bool) error {
 	if !c.held {
 		return nil
 	}
-	limit, paused, ok := c.command()
+	paused, ok := c.paused()
 	if !ok {
 		return fmt.Errorf("无法确认充电驱动状态")
 	}
 	if paused {
-		if err := c.setPaused(limit, false); err != nil {
+		if err := c.zte.setPaused(false); err != nil {
 			return err
 		}
 	}
@@ -199,13 +169,13 @@ func (c *chargeControl) enforce(policy chargePolicy, status object) error {
 	if !hold {
 		return c.release(false)
 	}
-	if !c.hasPowerPath() {
+	if c.zte == nil || !c.zte.powerPathReady() {
 		if err := c.release(false); err != nil {
 			return err
 		}
 		return fmt.Errorf("外部供电路径未就绪，已交由系统管理充电")
 	}
-	limit, paused, ok := c.command()
+	paused, ok := c.paused()
 	if !ok {
 		return fmt.Errorf("当前固件未提供兼容的充电开关")
 	}
@@ -220,7 +190,7 @@ func (c *chargeControl) enforce(policy chargePolicy, status object) error {
 			return err
 		}
 	}
-	return c.setPaused(limit, true)
+	return c.zte.setPaused(true)
 }
 
 func (c *chargeControl) chargeState(status object) string {
@@ -265,7 +235,7 @@ func (a *app) saveChargePolicy(input object) error {
 	c := &a.charge
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, _, supported := c.command(); enabled && !supported {
+	if _, supported := c.paused(); enabled && !supported {
 		return fmt.Errorf("当前固件未提供兼容的充电开关")
 	}
 	a.mu.Lock()
@@ -320,7 +290,7 @@ func (a *app) chargingStatus(status object) object {
 	a.mu.Lock()
 	policy, barkReady := a.config.Charging, a.config.Key != ""
 	a.mu.Unlock()
-	_, _, supported := c.command()
+	_, supported := c.paused()
 	c.withDriverState(status)
 	view := object{"pauseLevel": policy.pauseLevel(), "policy": policy, "supported": supported, "paused": c.managedPause(status),
 		"state": c.chargeState(status), "barkReady": barkReady, "error": c.fault, "noticeError": c.noticeError}

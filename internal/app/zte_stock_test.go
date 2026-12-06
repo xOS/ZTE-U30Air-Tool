@@ -3,17 +3,39 @@ package app
 import (
 	"context"
 	"errors"
-	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestU30AirDeviceIdentity(t *testing.T) {
+	properties := map[string]string{
+		"ro.product.manufacturer": "ZTE",
+		"ro.product.device":       "U30Air",
+		"ro.board.platform":       "ums9620",
+		"ro.build.version.sdk":    "33",
+	}
+	run := func(_ context.Context, command string, args ...string) ([]byte, error) {
+		if command != getpropPath || len(args) != 1 {
+			t.Fatalf("unexpected identity check: %s %v", command, args)
+		}
+		return []byte(properties[args[0]] + "\n"), nil
+	}
+	if !isU30Air(run) {
+		t.Fatal("rejected the U30 Air identity")
+	}
+	for name, previous := range properties {
+		properties[name] = "different"
+		if isU30Air(run) {
+			t.Errorf("accepted an unsupported %s", name)
+		}
+		properties[name] = previous
+	}
+}
 
 func TestZTESMSNativeFields(t *testing.T) {
 	now := time.Date(2026, 11, 25, 16, 25, 1, 0, time.FixedZone("UTC+8", 28800))
@@ -527,63 +549,31 @@ func TestAPNViewKeepsWorkingStockProfiles(t *testing.T) {
 	}
 }
 
-func TestIMEICommands(t *testing.T) {
-	for _, command := range []string{"AT+CGSN", "AT+EGMR=?", "AT+EGMR=0,7", "AT+EGMR=0,10"} {
-		if !radioQuery.MatchString(command) {
-			t.Errorf("read command rejected: %s", command)
-		}
+func TestZTEIMEICommands(t *testing.T) {
+	if !radioQuery.MatchString("AT+CGSN") {
+		t.Fatal("standard IMEI query rejected")
 	}
-	ui := &webUI{}
-	for _, command := range []string{`AT+EGMR=1,7,"123456789012345"`, `AT+EGMR=1,10,"123456789012345"`} {
-		if !radioIMEIWrite.MatchString(command) || radioQuery.MatchString(command) {
-			t.Fatal("write command was not classified separately")
+	const write = `AT+SPIMEI=1,"123456789012345"`
+	ui := &webUI{stock: stockAPI{zte: &zteAPI{}}}
+	ui.command = func(_ context.Context, executable string, args ...string) ([]byte, error) {
+		if executable != "/system/bin/service" || args[len(args)-1] != "sendAt 0 AT+SPIMEI?" {
+			t.Fatalf("unexpected modem request: %s %v", executable, args)
 		}
-		if _, err := ui.atQuery(context.Background(), command, 1000, false); err == nil || err.Error() != "请在页面确认本次 IMEI 写入" {
-			t.Fatalf("write command reached the transport without confirmation: %v", err)
-		}
+		return []byte("Result: Parcel(00000000 00000002 004b004f)"), nil
 	}
-	for _, command := range []string{`AT+EGMR=1,8,"123456789012345"`, `AT+EGMR=1,7,"1234567"`, `AT+EGMR=1,7,"123456789012345";AT`} {
-		if radioIMEIWrite.MatchString(command) {
+	if result, err := ui.atQuery(t.Context(), "AT+SPIMEI?", 1000, false); err != nil || result["success"] != true {
+		t.Fatalf("U30 Air IMEI query failed: %v (%v)", result, err)
+	}
+	if _, err := ui.atQuery(t.Context(), write, 1000, false); err == nil || err.Error() != "请在页面确认本次 IMEI 写入" {
+		t.Fatalf("write command reached the transport without confirmation: %v", err)
+	}
+	for _, command := range []string{`AT+SPIMEI=2,"123456789012345"`, `AT+SPIMEI=0,"1234567"`, write + ";AT"} {
+		if zteIMEIWrite.MatchString(command) {
 			t.Errorf("invalid write command accepted: %s", command)
 		}
 	}
-}
-
-func TestATOnlyQueriesAndUnixTransport(t *testing.T) {
 	if radioQuery.MatchString("AT+CFUN=0") || radioQuery.MatchString("AT\rAT+CSQ") {
 		t.Fatal("mutating or multiline query permitted")
-	}
-	// Darwin limits Unix socket path length, including the per-test directory.
-	shortDir, err := os.MkdirTemp("/tmp", "zteat-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
-	path := filepath.Join(shortDir, "at.sock")
-	listener, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	done := make(chan string, 1)
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			done <- ""
-			return
-		}
-		defer conn.Close()
-		payload := make([]byte, 11)
-		_, _ = io.ReadFull(conn, payload)
-		_, _ = io.WriteString(conn, "\r\n+CSQ: 20,0\r\nOK\r\n")
-		done <- string(payload)
-	}()
-	result, err := exchangeAT(context.Background(), path, "AT+CSQ")
-	if err != nil || result != "+CSQ: 20,0\nOK" {
-		t.Fatalf("AT reply: %q %v", result, err)
-	}
-	if got := <-done; got != "\x00\x00\x00\x07AT+CSQ\r" {
-		t.Fatalf("AT bytes: %q", got)
 	}
 }
 

@@ -34,25 +34,38 @@ func TestChargingDurationDistinguishesObservedStart(t *testing.T) {
 	}
 }
 
+type testChargeDriver struct {
+	zteChargeVote
+	hold, powered bool
+}
+
+func (d *testChargeDriver) paused() (bool, bool) { return d.hold, true }
+func (d *testChargeDriver) setPaused(hold bool) error {
+	d.hold = hold
+	return nil
+}
+func (d *testChargeDriver) powerPathReady() bool { return d.powered }
+
 func TestBatteryStatusChecksPowerAndDriverBeforeReportingCharge(t *testing.T) {
 	for _, tt := range []struct {
-		name, usb, ac, charger, driver, present, current, average string
-		wantPower                                                 any
-		wantState                                                 string
+		name, usb, ac, charger, present, current, average string
+		driverPaused                                      bool
+		wantPower                                         any
+		wantState                                         string
 	}{
-		{"battery only with stale gauge and generic charger", "0", "0", "1", "0 0", "1", "800000", "750000", false, "Discharging"},
-		{"USB charging", "1", "0", "1", "0 0", "1", "800000", "750000", true, "Charging"},
-		{"driver paused despite stale charging", "1", "0", "1", "0 1", "1", "800000", "750000", true, "Not charging"},
-		{"USB attached while battery discharges", "1", "0", "1", "0 0", "1", "-300000", "-200000", true, "Discharging"},
-		{"unknown power", "", "", "", "0 0", "1", "800000", "750000", nil, ""},
-		{"external power with no battery", "1", "0", "1", "0 0", "0", "", "", true, ""},
+		{"battery only with stale gauge and generic charger", "0", "0", "1", "1", "800000", "750000", false, false, "Discharging"},
+		{"USB charging", "1", "0", "1", "1", "800000", "750000", false, true, "Charging"},
+		{"driver paused despite stale charging", "1", "0", "1", "1", "800000", "750000", true, true, "Not charging"},
+		{"USB attached while battery discharges", "1", "0", "1", "1", "-300000", "-200000", false, true, "Discharging"},
+		{"unknown power", "", "", "", "1", "800000", "750000", false, nil, ""},
+		{"external power with no battery", "1", "0", "1", "0", "", "", false, true, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			root := t.TempDir()
 			for path, value := range map[string]string{
 				"usb/online": tt.usb, "ac/online": tt.ac, "charger/online": tt.charger,
 				"battery/present": tt.present, "battery/status": "Charging", "battery/capacity": "62",
-				"battery/current_now": tt.current, "battery/current_avg": tt.average, "current_cmd": tt.driver,
+				"battery/current_now": tt.current, "battery/current_avg": tt.average,
 			} {
 				if value == "" {
 					continue
@@ -65,7 +78,9 @@ func TestBatteryStatusChecksPowerAndDriverBeforeReportingCharge(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			sample := batteryStatusAt(root, filepath.Join(root, "current_cmd"))
+			sample := batteryStatusAt(root)
+			control := chargeControl{held: tt.driverPaused, zte: &testChargeDriver{hold: tt.driverPaused}}
+			control.withDriverState(sample)
 			if sample["powerConnected"] != tt.wantPower || jsonvalue.Text(sample["state"]) != tt.wantState {
 				t.Fatalf("incorrect status: %v", sample)
 			}
@@ -79,7 +94,6 @@ func TestBatteryStatusChecksPowerAndDriverBeforeReportingCharge(t *testing.T) {
 					t.Fatalf("incorrect notice: %s", details)
 				}
 			}
-			control := chargeControl{held: true}
 			if control.managedPause(sample) != (tt.wantState == "Not charging") {
 				t.Fatalf("incorrect managed pause status: %v", sample)
 			}
@@ -113,7 +127,7 @@ func TestZTEPDInputInUSBHostMode(t *testing.T) {
 	}{{"source [sink]", "yes", true}, {"[source] sink", "yes", false}, {"source [sink]", "", false}} {
 		write("typec/port0/power_role", tc.role)
 		write("typec/port0-partner/supports_usb_power_delivery", tc.partner)
-		status := batteryStatusAt(filepath.Join(root, "power_supply"), filepath.Join(root, "current_cmd"))
+		status := batteryStatusAt(filepath.Join(root, "power_supply"))
 		if status["powerConnected"] != tc.online || (status["state"] == "Full") != tc.online {
 			t.Fatalf("role %q partner %q: %v", tc.role, tc.partner, status)
 		}
@@ -122,11 +136,8 @@ func TestZTEPDInputInUSBHostMode(t *testing.T) {
 
 func TestChargePolicyAcceptsHTTPDecoderNumbers(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "current_cmd"), []byte("0 0\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	a := &app{dir: dir}
-	a.charge.procDir = dir
+	a.charge.zte = &testChargeDriver{}
 	decode := func(payload string) object {
 		t.Helper()
 		d := json.NewDecoder(strings.NewReader(payload))
@@ -148,33 +159,27 @@ func TestChargePolicyAcceptsHTTPDecoderNumbers(t *testing.T) {
 
 func TestChargingHysteresisAndPowerPath(t *testing.T) {
 	dir := t.TempDir()
-	cmd := filepath.Join(dir, "current_cmd")
-	power := filepath.Join(dir, "en_power_path")
-	for path, value := range map[string]string{cmd: "1 0\n", power: "1\n"} {
-		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	control := chargeControl{procDir: dir, marker: filepath.Join(dir, "hold.json")}
+	driver := &testChargeDriver{powered: true}
+	control := chargeControl{zte: driver, marker: filepath.Join(dir, "hold.json")}
 	policy := defaultChargePolicy
 	policy.Enabled = true
 	for _, step := range []struct {
 		level   float64
 		plugs   []string
-		want    string
+		want    bool
 		wantErr bool
 	}{
-		{79, []string{"usb"}, "1 0", false},
-		{80, []string{"usb"}, "1 1", false},
-		{74, []string{"usb"}, "1 1", false},
-		{60, []string{"usb"}, "1 0", false},
-		{80, []string{"usb"}, "1 1", false},
-		{80, nil, "1 0", false},
-		{79, []string{"usb"}, "1 0", false},
+		{79, []string{"usb"}, false, false},
+		{80, []string{"usb"}, true, false},
+		{74, []string{"usb"}, true, false},
+		{60, []string{"usb"}, false, false},
+		{80, []string{"usb"}, true, false},
+		{80, nil, false, false},
+		{79, []string{"usb"}, false, false},
 	} {
 		status := object{"percent": step.level, "power": step.plugs}
-		if err := control.enforce(policy, status); (err != nil) != step.wantErr || statefile.ReadText(cmd) != step.want {
-			t.Fatalf("level %.0f, power %v: got %s, err %v", step.level, step.plugs, statefile.ReadText(cmd), err)
+		if err := control.enforce(policy, status); (err != nil) != step.wantErr || driver.hold != step.want {
+			t.Fatalf("level %.0f, power %v: paused=%t, err %v", step.level, step.plugs, driver.hold, err)
 		}
 	}
 	policy.DirectPower = true
@@ -191,16 +196,14 @@ func TestChargingHysteresisAndPowerPath(t *testing.T) {
 	if err := control.enforce(policy, high); err != nil {
 		t.Fatal(err)
 	}
-	if err := control.release(true); err != nil || statefile.ReadText(cmd) != "1 0" || !control.held {
+	if err := control.release(true); err != nil || driver.hold || !control.held {
 		t.Fatalf("shutdown should release hardware and save the previous hold: %v", err)
 	}
-	if err := control.enforce(policy, object{"percent": 75.0, "power": []string{"usb"}}); err != nil || statefile.ReadText(cmd) != "1 1" {
+	if err := control.enforce(policy, object{"percent": 75.0, "power": []string{"usb"}}); err != nil || !driver.hold {
 		t.Fatalf("restart should restore the hold between thresholds: %v", err)
 	}
-	if err := os.WriteFile(power, []byte("0\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := control.enforce(policy, high); err == nil || control.held || statefile.ReadText(cmd) != "1 0" || statefile.ReadText(power) != "0" {
+	driver.powered = false
+	if err := control.enforce(policy, high); err == nil || control.held || driver.hold || driver.powered {
 		t.Fatalf("loss of the hardware power path should release the hold without writing to that path: %v", err)
 	}
 }

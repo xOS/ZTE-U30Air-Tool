@@ -386,7 +386,7 @@ func TestQoSPresetsAreReadOnly(t *testing.T) {
 	}
 }
 
-func TestMediaTekQoSResponse(t *testing.T) {
+func Test5GQoSAlternateResponse(t *testing.T) {
 	rows := parseATQoS("+C5GEQOSRDP: 1,9,,,,,2000000,200000\n+C5GEQOSRDP: 2,5,,,,,30000,30000\nOK")
 	if len(rows) != 2 || rows[0]["kind"] != "5QI" || rows[0]["context"] != "1" || rows[0]["value"] != 9 || rows[1]["value"] != 5 {
 		t.Fatalf("unexpected QoS response: %v", rows)

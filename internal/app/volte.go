@@ -17,7 +17,6 @@ import (
 	"local/zte-u30air-tool/internal/statefile"
 )
 
-const volteFirmware = "alps/full_k6877v1_64_mifi_m3/k6877v1_64_mifi_m3:11/RP1A.200720.011/mp3V277:userdebug/test-keys"
 const zteVoLTEFirmware = "ZTE/U30Air/U30Air:13/TP1A.220624.014/20250917.121925:user/release-keys"
 
 type volteTransactions struct {
@@ -26,7 +25,6 @@ type volteTransactions struct {
 }
 
 var volteProfiles = map[string]volteTransactions{
-	volteFirmware:    {"223", "224", "221", []string{"0"}},
 	zteVoLTEFirmware: {"215", "216", "213", []string{"0", "1", "3"}},
 }
 

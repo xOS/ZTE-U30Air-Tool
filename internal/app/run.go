@@ -47,8 +47,8 @@ func Run() {
 	prepareDHCP := flag.Bool("prepare-dhcp-range", false, "prepare the hotspot DHCP range and exit")
 	prepareNativeDHCP := flag.Bool("prepare-native-dhcp", false, "prepare the staged B14 hotspot DHCP configuration and exit")
 	flag.Parse()
-	if *device != "u30air" {
-		log.Fatal("此项目只支持 U30 Air")
+	if *device != "u30air" || (runtime.GOOS == "android" && (runtime.GOARCH != "arm64" || !isU30Air(systemCommand))) {
+		log.Fatal("此项目仅支持中兴 U30 Air（Android 13、arm64）")
 	}
 	if *prepareDHCP {
 		if err := prepareZTEDHCP(context.Background(), systemCommand, hotspotDHCPConfig); err != nil {
@@ -83,13 +83,15 @@ func Run() {
 	a := &app{dir: *dir, db: db, client: httpclient.New(), config: settings{Server: defaultServer, Device: "U30 Air", Prefix: "新短信", Interval: 15, Battery: defaultBatteryPolicy, Charging: defaultChargePolicy},
 		status: "已停止转发", wake: make(chan struct{}, 1), batteryWake: make(chan struct{}, 1)}
 	a.calls.wake = make(chan struct{}, 1)
-	a.charge = chargeControl{procDir: "/proc/mtk_battery_cmd", marker: filepath.Join(*dir, "charge-hold.json"), wake: make(chan struct{}, 1)}
+	a.charge = chargeControl{marker: filepath.Join(*dir, "charge-hold.json"), wake: make(chan struct{}, 1)}
 	fingerprint, _ := systemCommand(context.Background(), getpropPath, "ro.build.fingerprint")
 	zteB14 := strings.TrimSpace(string(fingerprint)) == zteVoLTEFirmware
 	if zteB14 {
-		var closeDriver func()
-		a.charge.zte, closeDriver = newZTEChargeVote(*dir)
+		driver, closeDriver := newZTEChargeVote(*dir)
 		defer closeDriver()
+		if driver != nil {
+			a.charge.zte = driver
+		}
 	}
 	if statefile.ReadJSON(a.configPath(), &a.config) != nil || statefile.ReadJSON(a.deliveryPath(), &a.delivery) != nil {
 		log.Fatal("配置或转发进度文件无法读取")
@@ -297,6 +299,23 @@ func Run() {
 	close(stop)
 	<-chargeDone
 	indicatorWorkers.Wait()
+}
+
+func isU30Air(run commandFunc) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, property := range [...]struct{ name, value string }{
+		{"ro.product.manufacturer", "ZTE"},
+		{"ro.product.device", "U30Air"},
+		{"ro.board.platform", "ums9620"},
+		{"ro.build.version.sdk", "33"},
+	} {
+		actual, err := run(ctx, getpropPath, property.name)
+		if err != nil || strings.TrimSpace(string(actual)) != property.value {
+			return false
+		}
+	}
+	return true
 }
 
 func usingState(pid int, state string) bool {

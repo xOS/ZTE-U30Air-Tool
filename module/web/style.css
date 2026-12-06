@@ -806,15 +806,10 @@ html { scrollbar-gutter: stable; }
 .summary-signal-row > strong { font-size: 12px; }
 .summary-signal-row small { font-size: 9px; }
 }
-.main > #notice { position: fixed; z-index: 160; left: calc(var(--nav) + 32px); right: 32px; bottom: 24px; width: auto; max-width: 560px; margin: 0px auto; padding: 13px 18px; border: 0; box-shadow: var(--card-shadow); background: var(--primary-container); color: var(--on-primary-container); font-size: 13px; line-height: 1.6; pointer-events: none; }
-.main > #notice.error { background: var(--error-container); color: var(--on-error-container); border-color: var(--error); }
 button[aria-busy="true"] { cursor: wait; }
-@media (max-width: 900px) {
-.main > #notice { left: 16px; right: 16px; bottom: calc(108px + env(safe-area-inset-bottom)); }
-}
 
-@keyframes m2a-refresh-turn { to { transform: rotate(360deg); } }
-.refresh[aria-busy="true"] > svg { animation: m2a-refresh-turn .8s linear infinite; transform-origin: 50% 50%; will-change: transform; }
+@keyframes zte-refresh-turn { to { transform: rotate(360deg); } }
+.refresh[aria-busy="true"] > svg { animation: zte-refresh-turn .8s linear infinite; transform-origin: 50% 50%; will-change: transform; }
 @media (prefers-reduced-motion: reduce) { .refresh[aria-busy="true"] > svg { animation: none; } }
 
 /* WebKit fallback: never clip/composite the foreground with its glass plane. */
@@ -891,7 +886,7 @@ html[data-ios16] .more-orb.glass { transition: background-color .2s, color .2s, 
 .panel, .details.panel, .stat.panel, .network-summary, .sidebar, .quick,
 .sms-card, .sms-panel #sms-compose, .device-row.client-card, .client-card,
 .more-card, .sheet.glass, .choice-panel, .diagnostic-output, .at-panel pre,
-.at-examples code, .main > #notice, .notice, .config-row {
+.at-examples code, .notice, .config-row {
   border-radius: var(--radius-panel);
 }
 

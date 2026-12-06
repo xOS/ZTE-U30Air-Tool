@@ -11,11 +11,10 @@ const replacements = [
   ['消息前缀 / 安全关键词', '通知标题前缀'],
   ['如何配置机器人', '如何配置 Bark'],
   ['测试消息已送达钉钉群。', 'Bark 已确认测试推送。'],
-  ['天玑900m2a', projectName], ['M2A-77', projectName],
+  ['ZTE\u00a0U30 Air', projectName],
   ['Tailnet  配置', 'Tailscale'], ['Tailnet ', 'Tailscale'],
   ['钉钉机器人', 'Bark'], ['钉钉', 'Bark'], ['Webhook', '服务器地址'],
   ['每日额度（MB）', '每日额度（MiB）'], ['每月额度（MB）', '每月额度（MiB）'],
-  ['下载 MTK 日志', '采集日志'],
 ];
 const actionLabels = new Map([
   ['保存 Wi-Fi 设置', '保存设置'],
@@ -36,6 +35,7 @@ const actionLabels = new Map([
   ['上传并恢复配置', '恢复配置'],
   ['上传并升级固件', '升级固件'],
   ['下载系统日志', '下载日志'],
+  ['下载 ZIP 日志', '下载日志'],
   ['保存并应用', '保存应用'],
   ['保存完整配置', '保存配置'],
   ['保存设备访问名单', '保存名单'],
@@ -127,7 +127,7 @@ function decorate(node) {
     return;
   }
   for (const item of node.querySelectorAll('.sidebar footer')) sidebarFooter(item);
-  const fields = '[placeholder], a[href*="dingtalk"], #device';
+  const fields = '[placeholder], a[href*="dingtalk"]';
   const elements = node.matches(fields) ? [node, ...node.querySelectorAll(fields)] : node.querySelectorAll(fields);
   for (const element of elements) {
     if (element.hasAttribute('placeholder')) {
@@ -135,7 +135,6 @@ function decorate(node) {
       if (translated !== element.placeholder) element.placeholder = translated;
     }
     if (element.matches('a[href*="dingtalk"]')) element.href = 'https://github.com/Finb/Bark/blob/master/docs/tutorial.md';
-    if (element.id === 'device' && element.value === 'M2A-77') element.value = 'U30 Air';
   }
   const nodes = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
   for (let text = nodes.nextNode(); text; text = nodes.nextNode()) translateText(text);

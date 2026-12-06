@@ -204,7 +204,7 @@ func (u *webUI) zteLogCapture(ctx context.Context, action string) (object, error
 	if !u.zteLogStarted.IsZero() {
 		state = "1"
 	}
-	return object{"code": 200, "mtklogswitch": state, "captureActive": state == "1"}, nil
+	return object{"code": 200, "ztelogswitch": state, "captureActive": state == "1"}, nil
 }
 
 func readZTELogs(ctx context.Context, since time.Time) ([]byte, error) {
