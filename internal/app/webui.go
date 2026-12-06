@@ -293,7 +293,7 @@ func (u *webUI) static(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(monitorJS)
-	case "/favicon.ico", "/favicon.svg", "/zte-site-icon.png", "/apple-touch-icon.png", "/zte-pinned-tab.svg":
+	case "/favicon.ico", "/favicon.svg", "/zte-site-icon.png", "/apple-touch-icon.png", "/zte-pinned-tab.svg", "/zte-login-icon.svg":
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		http.ServeFile(w, r, filepath.Join(u.assets, strings.TrimPrefix(r.URL.Path, "/")))
 	case "/style.css", "/admin-theme.css", "/pkg/zte_ui.js", "/pkg/zte_ui_bg.wasm":

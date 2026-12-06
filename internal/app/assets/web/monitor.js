@@ -951,7 +951,7 @@ function refreshSymbols() {
   const loginMark = app.querySelector('.login-symbol');
   if (loginMark && !loginMark.querySelector('.zte-login-icon')) {
     const icon = document.createElement('img');
-    icon.src = document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.href || '/favicon.svg';
+    icon.src = '/zte-login-icon.svg?v=bacc0cbc73a1';
     icon.alt = '';
     icon.width = 68;
     icon.height = 68;
@@ -1071,8 +1071,10 @@ function moduleShortcuts(container, style, names) {
       else parent.append(button);
     }
     button.classList.toggle(style === 'menu' ? 'selected' : 'active', route === name);
-    if (route === name) button.setAttribute('aria-current', 'page');
-    else button.removeAttribute('aria-current');
+    if (style !== 'sidebar') {
+      if (route === name) button.setAttribute('aria-current', 'page');
+      else button.removeAttribute('aria-current');
+    }
   }
 }
 
@@ -1166,6 +1168,16 @@ function groupNavigation() {
   for (const item of app.querySelectorAll(native + '.active, .more-card' + native + '.selected')) {
     if (current === 'network-settings') item.removeAttribute('aria-current');
     else if (location.hash === '#more') item.setAttribute('aria-current', 'page');
+  }
+  if (sidebar) {
+    const selected = current
+      ? sidebar.querySelector('.nav-item[data-module="' + current + '"]')
+      : sidebar.querySelector('.nav-item.active[data-action^="nav:"]:not([hidden])');
+    // A module can use a native page as its base without selecting that page in the sidebar.
+    for (const item of sidebar.querySelectorAll('.nav-item[aria-current="page"]')) {
+      if (item !== selected) item.removeAttribute('aria-current');
+    }
+    if (selected && selected.getAttribute('aria-current') !== 'page') selected.setAttribute('aria-current', 'page');
   }
   if (sidebar && !sidebar.querySelector('.zte-sidebar-more')) {
     const more = document.createElement('button');

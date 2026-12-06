@@ -8,7 +8,7 @@
   --admin-line: rgba(34, 36, 38, .12);
   --admin-blue: #03a9f4;
   --admin-green: var(--green);
-  --admin-orange: #f2711c;
+  --admin-orange: var(--orange);
   --admin-red: #f44336;
   --admin-violet: #6435c9;
   --admin-shadow: 0 6px 18px rgba(15, 23, 42, .08);
@@ -74,8 +74,9 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
   align-items: start;
 }
 #app .topbar .brand {
+  --brand-icon-size: 32px;
   display: grid;
-  grid-template-columns: 30px minmax(0, auto);
+  grid-template-columns: var(--brand-icon-size) minmax(0, auto);
   grid-template-areas: "logo name" "logo sub";
   align-items: center;
   column-gap: 8px;
@@ -86,7 +87,17 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
   letter-spacing: normal;
   line-height: 1.1;
 }
-#app .topbar .brand > .brand-mark { grid-area: logo; background: transparent; }
+#app .topbar .brand > .brand-mark {
+  grid-area: logo;
+  inline-size: var(--brand-icon-size);
+  block-size: var(--brand-icon-size);
+  background: transparent;
+}
+#app .topbar .brand-mark > .icon {
+  inline-size: 100%;
+  block-size: 100%;
+  color: #ff6900;
+}
 #app .topbar .brand > span:not(.brand-mark) {
   grid-area: name;
   overflow: hidden;
@@ -170,8 +181,7 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
 }
 #app > .sidebar .zte-sidebar-more { display: none; }
 #app > .sidebar .nav-item > span { overflow: hidden; text-overflow: ellipsis; }
-#app > .sidebar .nav-item:is(:hover, [aria-current="page"]),
-#app:not([data-module-page]) > .sidebar .nav-item.active {
+#app > .sidebar .nav-item:is(:hover, [aria-current="page"]) {
   border-radius: 999px;
   color: rgba(0, 0, 0, .88);
   background: rgba(255, 255, 255, .82);
@@ -179,7 +189,7 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
 }
 #app > .sidebar .nav-item[data-action="nav:overview"] { --glyph: var(--admin-blue); }
 #app > .sidebar :is([data-action="nav:wifi"], [data-action="nav:forward"]) { --glyph: var(--admin-green); }
-#app > .sidebar :is([data-module="traffic"], [data-module="hardware"], [data-module="indicators"]) { --glyph: #f88400; }
+#app > .sidebar :is([data-module="traffic"], [data-module="hardware"], [data-module="indicators"]) { --glyph: var(--admin-orange); }
 #app > .sidebar :is([data-module="hosts"], [data-module="ssh"], [data-module="tail-net"]) { --glyph: var(--admin-violet); }
 #app > .sidebar :is([data-action="nav:sms"], [data-module="calls"]) { --glyph: var(--admin-red); }
 
@@ -556,7 +566,8 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
   #app > .topbar { min-height: 44px; }
   #app > .topbar > div { min-height: 44px; align-items: center; padding: 8px 10px; }
   #app .topbar .brand {
-    grid-template-columns: 28px minmax(0, auto) auto;
+    --brand-icon-size: 28px;
+    grid-template-columns: var(--brand-icon-size) minmax(0, auto) auto;
     grid-template-areas: "logo name sub";
     min-height: 36px;
   }
@@ -587,8 +598,7 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
     width: 20px;
     height: 20px;
   }
-  #app > .sidebar .nav-item[aria-current="page"],
-  #app:not([data-module-page]) > .sidebar .nav-item.active { background: rgba(255, 255, 255, .92); }
+  #app > .sidebar .nav-item[aria-current="page"] { background: rgba(255, 255, 255, .92); }
   #app > .main { padding: 12px 0 0; }
   #app .zte-overview-details { padding: 10px; }
 }
@@ -603,6 +613,9 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
   #app .zte-overview-quick .zte-gauge strong { font-size: 10px; }
 }
 @media (max-width: 420px) {
-  #app .topbar .brand { grid-template-columns: 28px minmax(0, auto); grid-template-areas: "logo name"; }
+  #app .topbar .brand { grid-template-columns: var(--brand-icon-size) minmax(0, auto); grid-template-areas: "logo name"; }
   #app .topbar .brand::after { display: none; }
+}
+@media (max-width: 360px) {
+  #app .topbar .brand { --brand-icon-size: 26px; }
 }
