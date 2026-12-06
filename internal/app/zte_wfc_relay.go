@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -34,19 +35,23 @@ func zteWiFiDNSServers(ctx context.Context, run commandFunc) ([]string, error) {
 }
 
 func zteNewWiFiDialer(servers []string) *net.Dialer {
-	dialer := &net.Dialer{Control: zteBindWiFi, Timeout: 3 * time.Second}
+	return zteNewWFCUnderlayDialer(servers, "wlan0", zteBindWiFi)
+}
+
+func zteNewWFCUnderlayDialer(servers []string, iface string, bind func(string, string, syscall.RawConn) error) *net.Dialer {
+	dialer := &net.Dialer{Control: bind, Timeout: 3 * time.Second}
 	if len(servers) > 0 {
 		dialer.Resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			dns := net.Dialer{Control: zteBindWiFi, Timeout: 2 * time.Second}
+			dns := net.Dialer{Control: bind, Timeout: 2 * time.Second}
 			for _, server := range servers {
 				if ip, err := netip.ParseAddr(server); err == nil && ip.Is6() && ip.IsLinkLocalUnicast() && ip.Zone() == "" {
-					server = ip.WithZone("wlan0").String()
+					server = ip.WithZone(iface).String()
 				}
 				if conn, err := dns.DialContext(ctx, network, net.JoinHostPort(server, "53")); err == nil {
 					return conn, nil
 				}
 			}
-			return nil, fmt.Errorf("无法连接上联 Wi-Fi 的 DNS")
+			return nil, fmt.Errorf("无法连接所选接入网络的 DNS")
 		}}
 	}
 	return dialer
@@ -205,19 +210,19 @@ type wfcRelayFlow struct {
 }
 
 type wfcRelayEngine struct {
-	tun      io.ReadWriteCloser
-	peer     netip.Addr
-	dial     func(context.Context, netip.AddrPort) (wfcDatagram, error)
-	onError  func(error)
-	ctx      context.Context
-	cancel   context.CancelFunc
-	writeMu  sync.Mutex
-	flowsMu  sync.Mutex
-	flows    map[wfcRelayFlowKey]*wfcRelayFlow
-	opening  map[wfcRelayFlowKey]bool
-	closed   bool
-	wg       sync.WaitGroup
-	errOnce  sync.Once
+	tun     io.ReadWriteCloser
+	peer    netip.Addr
+	dial    func(context.Context, netip.AddrPort) (wfcDatagram, error)
+	onError func(error)
+	ctx     context.Context
+	cancel  context.CancelFunc
+	writeMu sync.Mutex
+	flowsMu sync.Mutex
+	flows   map[wfcRelayFlowKey]*wfcRelayFlow
+	opening map[wfcRelayFlowKey]bool
+	closed  bool
+	wg      sync.WaitGroup
+	errOnce sync.Once
 }
 
 func newWFCRelayEngine(parent context.Context, tun io.ReadWriteCloser, peer netip.Addr, dial func(context.Context, netip.AddrPort) (wfcDatagram, error), onError func(error)) *wfcRelayEngine {
@@ -622,4 +627,3 @@ func (s *zteIMSRouteSession) Close() error {
 	}
 	return nil
 }
-

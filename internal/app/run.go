@@ -213,6 +213,13 @@ func Run() {
 		}()
 	}
 	go a.worker(smsCtx, dbwatch.Watch(smsCtx, a.db.Path))
+	var externalWorkers sync.WaitGroup
+	if zteB14 {
+		ui.externalComms.wake = make(chan struct{}, 1)
+		ui.finishExternalIMSCalls(0)
+		externalWorkers.Go(func() { ui.externalCommunicationWorker(smsCtx) })
+		externalWorkers.Go(func() { ui.externalNoticeWorker(smsCtx) })
+	}
 	var powerWorker sync.WaitGroup
 	if runtime.GOOS == "android" {
 		ui.ota, ui.rebootSchedule = initDevicePolicy(*dir, readDeviceTimeZone(smsCtx, ui.runner()))
@@ -267,6 +274,12 @@ func Run() {
 		log.Print(err)
 	}
 	cancelSMS()
+	externalWorkers.Wait()
+	ui.externalUSBMu.Lock()
+	if link := ui.externalUSBLink; link != nil {
+		link.remove(context.Background(), ui.runner())
+	}
+	ui.externalUSBMu.Unlock()
 	wfcSMSWorker.Wait()
 	repeaterWorker.Wait()
 	if ui.zteB14Station {

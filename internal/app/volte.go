@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -306,6 +307,31 @@ func (u *webUI) zteWiFiCallingState(ctx context.Context, slot int, input object,
 			return statefile.SaveJSON(u.simDataPath+".wfc", config)
 		}
 	}
+	if profileKey != "" {
+		_, setLink := input["underlay"]
+		_, setProxy := input["proxyName"]
+		if (setLink || setProxy) && stockText(input, "subscription") != sub {
+			return nil, errors.New("活动 SIM 已切换，请刷新后再试")
+		}
+		underlay, err := u.nativeWFCUnderlay(profileKey, input)
+		if err != nil {
+			return nil, err
+		}
+		result["underlay"] = underlay
+		selected, profiles, err := u.nativeWFCProxy(profileKey, input)
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(profiles))
+		for name := range profiles {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		result["proxyName"], result["proxyNames"] = selected, names
+		if underlay == "external" {
+			result["underlayAvailable"] = u.nativeWFCExternalNetwork().Interface != ""
+		}
+	}
 	_, present := input["enabled"]
 	if present {
 		u.volte.wfcAt[slot] = time.Time{}
@@ -376,7 +402,7 @@ func (u *webUI) zteWiFiCallingState(ctx context.Context, slot int, input object,
 }
 
 func (u *webUI) withLiveWFCSMS(result object) object {
-	if result["enabled"] == true && result["active"] == true && result["wifiConnected"] == true {
+	if result["enabled"] == true && result["active"] == true && (result["wifiConnected"] == true || result["underlay"] == "external") {
 		if live := u.wfcSMS.liveStatus(stockInt(result, "slot"), stockText(result, "subscription")); live != nil {
 			copy := maps.Clone(result)
 			copy["wifiSMS"] = live

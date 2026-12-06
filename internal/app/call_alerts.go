@@ -33,12 +33,17 @@ func (s settings) callPolicy() callAlertPolicy {
 }
 
 type callNotice struct {
-	Missed   bool   `json:"missed,omitempty"`
-	Rejected bool   `json:"rejected,omitempty"`
-	Complete bool   `json:"complete,omitempty"`
-	Number   string `json:"number,omitempty"`
-	At       int64  `json:"at"`
-	Duration int64  `json:"duration,omitempty"`
+	External   bool   `json:"external,omitempty"`
+	IMS        bool   `json:"ims,omitempty"`
+	Device     string `json:"device,omitempty"`
+	DeviceName string `json:"deviceName,omitempty"`
+	SIM        string `json:"sim,omitempty"`
+	Missed     bool   `json:"missed,omitempty"`
+	Rejected   bool   `json:"rejected,omitempty"`
+	Complete   bool   `json:"complete,omitempty"`
+	Number     string `json:"number,omitempty"`
+	At         int64  `json:"at"`
+	Duration   int64  `json:"duration,omitempty"`
 }
 
 type callDelivery struct {
@@ -239,6 +244,15 @@ func (a *app) sendCallNotice(ctx context.Context, config settings, notice callNo
 	device := strings.TrimSpace(config.Device)
 	if device == "" {
 		device = "U30 Air"
+	}
+	if notice.External {
+		device = notice.DeviceName
+		if device == "" {
+			device = "扩展设备"
+		}
+	}
+	if notice.IMS {
+		device += " · Wi-Fi Calling"
 	}
 	number := notice.Number
 	if number == "" {

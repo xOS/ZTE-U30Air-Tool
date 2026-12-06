@@ -8,18 +8,27 @@
  	"errors"
  	"fmt"
  	"log/slog"
-@@ -30,6 +31,8 @@
+@@ -30,6 +31,9 @@
  	Terminal          TerminalInfo
  	Access            AccessConfig
  	IMS               ServiceConfig
 +	AcceptSMS         func(context.Context, imssms.Incoming) error
 +	SMSOnly           bool
++	ScopedDeregister  bool
  
  	smsRequestStatusReport bool
  }
 --- a/ims.go
 +++ b/ims.go
-@@ -60,6 +60,7 @@
+@@ -46,6 +46,7 @@
+ 
+ 	regConfig := c.buildRegistrationConfig(setup.imsCfg, accessIMS.Security)
+ 	regConfig.OnRegistrationChange = c.notifyRegistrationChange
++	regConfig.ScopedDeregister = c.cfg.ScopedDeregister
+ 	progressAttempt := setup.progressAttempt
+ 	regConfig.OnRegisterStage = func(stage registration.RegisterStage) {
+ 		c.connectionStage(progressAttempt, ConnectionStage(stage))
+@@ -60,6 +61,7 @@
  		ServiceCenter:         setup.imsCfg.ServiceCenter,
  		DeliveryReportTimeout: setup.imsCfg.SMSDeliveryReportTimeout,
  		RequestStatusReport:   c.cfg.smsRequestStatusReport,
@@ -27,17 +36,41 @@
  		OnIncoming:            c.handleSMS,
  		OnStatusReport:        c.handleSMSStatusReport,
  		OnError:               c.emitError,
-@@ -78,6 +79,9 @@
- 	c.connectionStage(setup.progressAttempt, stageIMSStarting)
- 	if err := reg.Subscribe(ctx); err != nil {
- 		return err
-+	}
+@@ -71,13 +73,8 @@
+ 	// Attach before REGISTER so bootstrap SIP reads can dispatch an MT SMS.
+ 	setup.ims.sms = sms
+ 
+-	c.logger.Info("registering IMS")
+-	if err := reg.Establish(ctx); err != nil {
+-		return err
+-	}
+-	c.connectionStage(setup.progressAttempt, stageIMSStarting)
+-	if err := reg.Subscribe(ctx); err != nil {
+-		return err
 +	if c.cfg.SMSOnly {
-+		return nil
++		return c.establishIMS(ctx, setup, reg)
  	}
  
  	ussd, err := imsussd.New(imsussd.Config{
-@@ -158,6 +162,7 @@
+@@ -113,7 +110,16 @@
+ 		return err
+ 	}
+ 	setup.ims.voice = voice
+-	return nil
++	return c.establishIMS(ctx, setup, reg)
++}
++
++func (c *Client) establishIMS(ctx context.Context, setup *connectSetup, reg *registration.Registrar) error {
++	c.logger.Info("registering IMS")
++	if err := reg.Establish(ctx); err != nil {
++		return err
++	}
++	c.connectionStage(setup.progressAttempt, stageIMSStarting)
++	return reg.Subscribe(ctx)
+ }
+ 
+ func pcscfCandidateIPs(info swutunnel.Info) []net.IP {
+@@ -158,6 +164,7 @@
  		RegisterExpires:           cfg.RegisterExpires,
  		IMEI:                      cfg.IMEI,
  		AuthAlgorithm:             cfg.AuthAlgorithm,
@@ -47,19 +80,20 @@
  		RegistrationPreference:    cfg.RegistrationPreference,
 --- a/ims/registration/registrar.go
 +++ b/ims/registration/registrar.go
-@@ -55,6 +55,7 @@
+@@ -55,6 +55,8 @@
  	RegisterExpires           time.Duration
  	IMEI                      string
  	AuthAlgorithm             string
 +	SMSOnly                   bool
++	ScopedDeregister          bool
  	RegistrationGroup         *Group
  	RegistrationID            uint32
  	RegistrationPreference    int
-@@ -1032,6 +1033,16 @@
+@@ -1032,6 +1034,16 @@
  		*challenged = true
  		return false, nil
  	default:
-+		if s.cfg.SMSOnly {
++		if s.cfg.SMSOnly || s.cfg.ScopedDeregister {
 +			if delay, ok := retryAfterDelay(resp); ok {
 +				return false, fmt.Errorf("%w: %w", &registrationRetryDelay{delay}, sip.NewResponseError(resp))
 +			}
@@ -70,7 +104,7 @@
 +
 +type registrationRetryDelay struct{ delay time.Duration }
 +
-+func (e *registrationRetryDelay) Error() string { return "IMS registration retry requested by network" }
++func (e *registrationRetryDelay) Error() string                  { return "IMS registration retry requested by network" }
 +func (e *registrationRetryDelay) retryAfterDelay() time.Duration { return e.delay }
 --- a/ims/registration/request.go
 +++ b/ims/registration/request.go
@@ -79,7 +113,7 @@
  	}
  	contact := "*"
 -	if s.cfg.RegistrationGroup != nil {
-+	if s.cfg.RegistrationGroup != nil || s.cfg.SMSOnly {
++	if s.cfg.RegistrationGroup != nil || s.cfg.SMSOnly || s.cfg.ScopedDeregister {
  		contact = s.registerContactValueForFlow(flow, contactPort) + ";expires=0"
  	}
  	return s.buildRegisterRequestForFlow(auth, "", verify, flow, contact, 0, viaPort, s.currentAuthorizationHeaderName())
@@ -93,9 +127,19 @@
  	if s.cfg.IMEI != "" {
  		params = append(params, fmt.Sprintf(`+sip.instance="<%s>"`, imeiURN(s.cfg.IMEI)))
  	}
+--- a/ims/sms/inbound.go
++++ b/ims/sms/inbound.go
+@@ -90,6 +90,7 @@
+ 		s.sendInboundDeliveryReport(ctx, msg, newRPErrorMessage(rp.Reference, rpCauseMessageTypeNotImplemented), info)
+ 		return nil
+ 	}
++	s.logger.Debug("received mobile terminated RP-DATA")
+ 	if !s.beginMTTransfer() {
+ 		s.sendInboundDeliveryReport(ctx, msg, newRPErrorMessage(rp.Reference, rpCauseMessageNotCompatibleWithState), info)
+ 		return nil
 --- /dev/null
 +++ b/android_reference.go
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,38 @@
 +package ims
 +
 +import "context"
@@ -122,3 +166,247 @@
 +	}
 +	return reg.DeregisterForShutdown(ctx)
 +}
++
++func (c *Client) RefreshAndroidReference(ctx context.Context) error {
++	active, err := c.currentActive()
++	if err != nil {
++		return err
++	}
++	reg := c.state.imsSnapshot(active).reg
++	if reg == nil || !reg.State().Registered {
++		return ErrClientNotConnected
++	}
++	return reg.Refresh(ctx)
++}
+--- a/access_vowifi.go
++++ b/access_vowifi.go
+@@ -4,6 +4,7 @@
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"log/slog"
+ 	"net"
+ 	"sync"
+ 
+@@ -15,6 +16,7 @@
+ 
+ type voWiFiAccess struct {
+ 	mu        sync.Mutex
++	logger    *slog.Logger
+ 	session   *swutunnel.Session
+ 	netstack  *ipsectransport.Netstack
+ 	tunnelCfg swutunnel.Config
+@@ -32,6 +34,7 @@
+ 		return nil, errors.Join(fmt.Errorf("opening VoWiFi userspace network stack: %w", err), setup.tunnel.Close())
+ 	}
+ 	return &voWiFiAccess{
++		logger:    c.logger,
+ 		session:   setup.tunnel,
+ 		netstack:  netstack,
+ 		tunnelCfg: setup.tunnelCfg,
+@@ -176,6 +179,16 @@
+ 	if cfg.Transport == "tcp" {
+ 		security.ListenSecureTCP = func(ctx context.Context, secureCfg imssession.SecureTCPConfig) (imssession.Transport, error) {
+ 			return a.netstack.ListenSecureTCP(ctx, ipsectransport.SecureTCPConfig{
++				OnDownlink: func(connected bool) {
++					if a.logger == nil {
++						return
++					}
++					if connected {
++						a.logger.Debug("IMS downlink TCP connected")
++					} else {
++						a.logger.Debug("IMS downlink TCP fault")
++					}
++				},
+ 				InnerLocalIP: secureCfg.InnerLocalIP,
+ 				TCPConfig: ipsectransport.TCPConfig{
+ 					LocalPort:  secureCfg.LocalPort,
+--- a/ipsec/transport/netstack_conn.go
++++ b/ipsec/transport/netstack_conn.go
+@@ -41,6 +41,7 @@
+ 
+ type SecureTCPConfig struct {
+ 	TCPConfig
++	OnDownlink   func(connected bool)
+ 	InnerLocalIP net.IP
+ 	OutboundSPI  uint32
+ 	InboundSPI   uint32
+@@ -86,11 +87,12 @@
+ }
+ 
+ type NetstackTCPConn struct {
+-	netstack *Netstack
+-	local    *net.TCPAddr
+-	remote   *net.TCPAddr
+-	passive  bool
+-	policy   *netstackSecurityPolicy
++	netstack   *Netstack
++	local      *net.TCPAddr
++	remote     *net.TCPAddr
++	passive    bool
++	onDownlink func(connected bool)
++	policy     *netstackSecurityPolicy
+ 
+ 	mu     sync.Mutex
+ 	conn   net.Conn
+@@ -156,15 +158,16 @@
+ 		return nil, fmt.Errorf("listening IMS netstack TCP: %w", err)
+ 	}
+ 	conn := &NetstackTCPConn{
+-		writeGate: make(chan struct{}, 1),
+-		netstack:  n,
+-		local:     endpoints.local,
+-		remote:    endpoints.remote,
+-		passive:   true,
+-		policy:    policy,
+-		done:      make(chan struct{}),
+-		accept:    make(chan net.Conn, 1),
+-		errCh:     make(chan error, 1),
++		writeGate:  make(chan struct{}, 1),
++		netstack:   n,
++		local:      endpoints.local,
++		remote:     endpoints.remote,
++		passive:    true,
++		onDownlink: cfg.OnDownlink,
++		policy:     policy,
++		done:       make(chan struct{}),
++		accept:     make(chan net.Conn, 1),
++		errCh:      make(chan error, 1),
+ 	}
+ 	if err := n.registerTCPListener(conn, endpoints.network); err != nil {
+ 		n.removeSecurity(policy)
+@@ -221,6 +224,9 @@
+ 			}
+ 			l.netstack.mu.Unlock()
+ 			for _, transport := range transports {
++				if transport.onDownlink != nil {
++					transport.onDownlink(false)
++				}
+ 				select {
+ 				case transport.errCh <- fmt.Errorf("accepting IMS netstack TCP connection: %w", err):
+ 				default:
+@@ -244,6 +250,9 @@
+ 		}
+ 		select {
+ 		case target.accept <- conn:
++			if target.onDownlink != nil {
++				target.onDownlink(true)
++			}
+ 		case <-target.done:
+ 			l.reportCloseError(conn.Close())
+ 		case <-l.done:
+@@ -720,6 +729,9 @@
+ 	if !t.passive {
+ 		return fmt.Errorf("%s: %w", action, err)
+ 	}
++	if t.onDownlink != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
++		t.onDownlink(false)
++	}
+ 	t.mu.Lock()
+ 	if t.conn == conn {
+ 		t.conn = nil
+@@ -909,7 +921,7 @@
+ 
+ func netstackReadError(err error) error {
+ 	if errors.Is(err, io.EOF) {
+-		return errors.New("peer closed connection")
++		return fmt.Errorf("peer closed connection: %w", err)
+ 	}
+ 	return err
+ }
+--- a/ims/session/session.go
++++ b/ims/session/session.go
+@@ -240,6 +240,12 @@
+ 		}
+ 		return s.WriteStatus(ctx, req, sipStatusBadRequest, "Bad Request")
+ 	}
++	switch req.Message.Method() {
++	case "MESSAGE":
++		s.logger.Debug("received inbound IMS SIP MESSAGE")
++	case "INVITE":
++		s.logger.Debug("received inbound IMS SIP INVITE")
++	}
+ 	s.markTransportInbound(req.Transport, req.Message)
+ 	handled, err := s.processServerTransaction(ctx, req)
+ 	if handled || err != nil {
+--- a/ims/registration/keepalive.go
++++ b/ims/registration/keepalive.go
+@@ -42,6 +42,15 @@
+ 		return
+ 	}
+ 	recommended, interval, ok := registerKeepAliveTimingFromResponse(resp, s.keepAliveInterval)
++	if sip.TransportToken(s.sess.LocalAddr()) == "TCP" && s.cfg.ScopedDeregister {
++		flow, provided := parsePositiveSeconds(resp.Header("Flow-Timer"))
++		if !provided {
++			flow = 120 * time.Second
++		}
++		if !ok || flow < recommended {
++			recommended, interval, ok = flow, percentageDuration(flow, 95), true
++		}
++	}
+ 	if !ok {
+ 		s.stopRegistrationKeepAlive("not_negotiated")
+ 		return
+@@ -123,6 +132,7 @@
+ func (s *Registrar) runRegistrationKeepAlive(done <-chan struct{}, keepalive *registrationKeepAlive, interval time.Duration) {
+ 	timer := time.NewTimer(interval)
+ 	defer timer.Stop()
++	failures := 0
+ 
+ 	for {
+ 		select {
+@@ -130,9 +140,15 @@
+ 			err := s.sendRegistrationKeepAlive(done, keepalive)
+ 			if err != nil {
+ 				s.logger.Warn("IMS RFC6223 keepalive failed", "err", err)
++				failures++
++				if s.cfg.ScopedDeregister && sip.TransportToken(s.sess.LocalAddr()) == "TCP" && failures < 3 {
++					timer.Reset(min(interval, 15*time.Second))
++					continue
++				}
+ 				s.publishRegistrationEvent(err)
+ 				return
+ 			}
++			failures = 0
+ 			s.logger.Debug("IMS RFC6223 keepalive sent", "interval", interval, "transport", sip.TransportToken(s.sess.LocalAddr()), "remote_addr", s.sess.RemoteAddr())
+ 			timer.Reset(interval)
+ 		case <-done:
+--- a/ipsec/transport/netstack/tcpip/gonet/gonet.go
++++ b/ipsec/transport/netstack/tcpip/gonet/gonet.go
+@@ -262,6 +262,20 @@
+ 	}
+ 	c.init()
+ 	return c
++}
++
++// EnableKeepAlive enables idle probes on this userspace TCP endpoint.
++func (c *TCPConn) EnableKeepAlive(period time.Duration) error {
++	idle := tcpip.KeepaliveIdleOption(period)
++	interval := tcpip.KeepaliveIntervalOption(period)
++	if err := c.ep.SetSockOpt(&idle); err != nil {
++		return c.newOpError("setkeepalive", errors.New(err.String()))
++	}
++	if err := c.ep.SetSockOpt(&interval); err != nil {
++		return c.newOpError("setkeepalive", errors.New(err.String()))
++	}
++	c.ep.SocketOptions().SetKeepAlive(true)
++	return nil
+ }
+ 
+ // Accept implements net.Conn.Accept.
+--- a/ipsec/transport/netstack_conn.go
++++ b/ipsec/transport/netstack_conn.go
+@@ -248,6 +248,13 @@
+ 			l.reportCloseError(conn.Close())
+ 			continue
+ 		}
++		// SIP keepalives use the registration flow. The separate connection
++		// opened by the P-CSCF for incoming requests needs its own idle probes.
++		if tcp, ok := conn.(*gonet.TCPConn); ok {
++			if err := tcp.EnableKeepAlive(30 * time.Second); err != nil {
++				l.netstack.session.Logger().Warn("enabling IMS downlink TCP keepalive failed", "err", err)
++			}
++		}
+ 		select {
+ 		case target.accept <- conn:
+ 			if target.onDownlink != nil {

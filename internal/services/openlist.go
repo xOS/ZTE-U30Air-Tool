@@ -3,13 +3,16 @@ package services
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	_ "github.com/ncruces/go-sqlite3/driver"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -204,6 +207,32 @@ func relocateOpenListPaths(cfg map[string]json.RawMessage, from, to string) bool
 	return changed
 }
 
+// The factory qBittorrent URL points at the U30 Air management server.
+func adaptOpenListDownloader(ctx context.Context, data string) error {
+	var native struct {
+		Database struct {
+			Type   string
+			File   string `json:"db_file"`
+			Prefix string `json:"table_prefix"`
+		}
+	}
+	if err := statefile.ReadJSON(filepath.Join(data, "config.json"), &native); err != nil {
+		return err
+	}
+	cfg := native.Database
+	if cfg.Type != "sqlite3" || cfg.File != filepath.Join(data, "data.db") || cfg.Prefix != "x_" {
+		return nil
+	}
+	uri := url.URL{Scheme: "file", Path: cfg.File, RawQuery: "mode=rw"}
+	db, err := sql.Open("sqlite3", uri.String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.ExecContext(ctx, "UPDATE x_setting_items SET value='' WHERE key='qbittorrent_url' AND value=?", "http://admin:adminadmin@localhost:8080/")
+	return err
+}
+
 func (o *OpenList) prepareAdmin(ctx context.Context, core, data string, fresh bool) error {
 	var login openListInitialLogin
 	if err := statefile.ReadJSON(o.initialPath(), &login); err != nil {
@@ -265,6 +294,9 @@ func (o *OpenList) start(ctx context.Context, cfg openListSettings) error {
 	}
 	if err := setOpenListPort(configPath, cfg.Port); err != nil {
 		return err
+	}
+	if err := adaptOpenListDownloader(ctx, data); err != nil {
+		return fmt.Errorf("无法检查 OpenList 下载器配置：%w", err)
 	}
 	if info, err := os.Stat(o.logPath()); err == nil && info.Size() > 1<<20 {
 		_ = os.Rename(o.logPath(), o.logPath()+".old")

@@ -87,6 +87,39 @@ func TestBatteryStatusChecksPowerAndDriverBeforeReportingCharge(t *testing.T) {
 	}
 }
 
+func TestZTEPDInputInUSBHostMode(t *testing.T) {
+	root := t.TempDir()
+	write := func(path, value string) {
+		t.Helper()
+		file := filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, value := range map[string]string{
+		"power_supply/ac/online": "0", "power_supply/usb/online": "0", "power_supply/bq2560x_charger/online": "0",
+		"power_supply/battery/online": "1", "power_supply/battery/status": "Full", "power_supply/battery/present": "1",
+		"typec/port0/data_role": "[host] device", "typec/port0/power_operation_mode": "usb_power_delivery",
+		"typec/port0-partner/supports_usb_power_delivery": "yes",
+	} {
+		write(path, value)
+	}
+	for _, tc := range []struct {
+		role, partner string
+		online        bool
+	}{{"source [sink]", "yes", true}, {"[source] sink", "yes", false}, {"source [sink]", "", false}} {
+		write("typec/port0/power_role", tc.role)
+		write("typec/port0-partner/supports_usb_power_delivery", tc.partner)
+		status := batteryStatusAt(filepath.Join(root, "power_supply"), filepath.Join(root, "current_cmd"))
+		if status["powerConnected"] != tc.online || (status["state"] == "Full") != tc.online {
+			t.Fatalf("role %q partner %q: %v", tc.role, tc.partner, status)
+		}
+	}
+}
+
 func TestChargePolicyAcceptsHTTPDecoderNumbers(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "current_cmd"), []byte("0 0\n"), 0600); err != nil {
@@ -144,6 +177,16 @@ func TestChargingHysteresisAndPowerPath(t *testing.T) {
 			t.Fatalf("level %.0f, power %v: got %s, err %v", step.level, step.plugs, statefile.ReadText(cmd), err)
 		}
 	}
+	policy.DirectPower = true
+	for _, step := range []struct {
+		level float64
+		held  bool
+	}{{64, false}, {65, true}, {61, true}, {60, false}} {
+		if err := control.enforce(policy, object{"percent": step.level, "power": []string{"usb"}}); err != nil || control.held != step.held {
+			t.Fatalf("external power preference at %.0f%%: held=%t, err=%v", step.level, control.held, err)
+		}
+	}
+	policy.DirectPower = false
 	high := object{"percent": 85.0, "power": []string{"usb"}}
 	if err := control.enforce(policy, high); err != nil {
 		t.Fatal(err)

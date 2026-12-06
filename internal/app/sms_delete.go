@@ -18,6 +18,7 @@ type deletePreview struct {
 	expires   time.Time
 	selection string
 	ids       []string
+	external  []sms.Position
 }
 
 const defaultSMSDB = "/data/user/0/com.android.providers.telephony/databases/mmssms.db"
@@ -82,18 +83,50 @@ func makeDeletePreview(db sms.DB, search string) (deletePreview, error) {
 }
 
 func (u *webUI) previewDelete(search ...string) (object, error) {
-	term := ""
+	term, source := "", ""
 	if len(search) > 0 {
 		term = search[0]
 	}
-	preview, err := makeDeletePreview(u.app.db, term)
-	if err != nil {
-		return nil, err
+	if len(search) > 1 {
+		source = search[1]
+	}
+	var preview deletePreview
+	var err error
+	if source != "external" {
+		preview, err = makeDeletePreview(u.app.db, term)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if source != "internal" {
+		device := ""
+		if len(search) > 2 {
+			device = u.externalFilterDevice(search[2])
+		}
+		_ = u.externalState(func(s *externalCommunicationsState) bool {
+			for _, row := range s.Messages {
+				if len(preview.ids)+len(preview.external) >= 200 {
+					break
+				}
+				if row.Read && (device == "" || device == row.Device) && externalSMSMatches(row, "", term) {
+					preview.external = append(preview.external, row.Position)
+				}
+			}
+			return false
+		})
+	}
+	if preview.token == "" && len(preview.external) > 0 {
+		preview.token, err = randomToken()
+		if err != nil {
+			return nil, err
+		}
+		preview.expires = time.Now().Add(2 * time.Minute)
 	}
 	u.mu.Lock()
 	u.deletePreview = preview
 	u.mu.Unlock()
-	return object{"token": preview.token, "count": len(preview.ids), "total": len(preview.ids)}, nil
+	count := len(preview.ids) + len(preview.external)
+	return object{"token": preview.token, "count": count, "total": count}, nil
 }
 
 func (u *webUI) deleteMessage(ctx context.Context, pos sms.Position, password string) (object, error) {
@@ -151,19 +184,24 @@ func (u *webUI) deleteRead(ctx context.Context, token string, password ...string
 		u.deletePreview = deletePreview{}
 	}
 	u.mu.Unlock()
-	if token == "" || token != preview.token || time.Now().After(preview.expires) || preview.selection == "" {
+	if token == "" || token != preview.token || time.Now().After(preview.expires) || (preview.selection == "" && len(preview.external) == 0) {
 		return nil, fmt.Errorf("预览已过期，请重新检查已读短信")
 	}
 	u.smsReadMu.Lock()
 	defer u.smsReadMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	if preview.selection == "" {
+		n, err := u.deleteExternalSnapshot(preview.external)
+		return object{"deleted": n, "changed": n}, err
+	}
 	count, err := u.app.db.Query("SELECT COUNT(*) FROM sms WHERE " + preview.selection + ";")
 	if err != nil {
 		return nil, err
 	}
 	if count == "0" {
-		return object{"deleted": 0}, nil
+		n, err := u.deleteExternalSnapshot(preview.external)
+		return object{"deleted": n, "changed": n}, err
 	}
 	credential := ""
 	if len(password) != 0 {
@@ -186,7 +224,9 @@ func (u *webUI) deleteRead(ctx context.Context, token string, password ...string
 	if err != nil {
 		return nil, fmt.Errorf("无法复核删除结果")
 	}
-	return object{"deleted": max(0, len(preview.ids)-number), "changed": max(0, len(preview.ids)-number)}, nil
+	n, err := u.deleteExternalSnapshot(preview.external)
+	deleted := max(0, len(preview.ids)-number) + n
+	return object{"deleted": deleted, "changed": deleted}, err
 }
 
 type commandFunc func(context.Context, string, ...string) ([]byte, error)

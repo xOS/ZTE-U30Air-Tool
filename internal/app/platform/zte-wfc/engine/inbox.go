@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,7 @@ type storedSMS struct {
 type smsStore struct {
 	subscription int
 	jar          string
+	external     *platformSIM
 	directory    string
 	mu           sync.Mutex
 	runID        int64
@@ -266,6 +268,9 @@ func (s *smsStore) flush(ctx context.Context) {
 		}
 		inserted, err := s.insert(ctx, raw)
 		if err != nil {
+			if s.external != nil && s.emit != nil {
+				s.emit(event{Kind: "sms-error", State: "archive"})
+			}
 			continue
 		}
 		if inserted && s.emit != nil {
@@ -286,6 +291,15 @@ func (s *smsStore) flush(ctx context.Context) {
 func (s *smsStore) insert(parent context.Context, payload []byte) (bool, error) {
 	ctx, done := context.WithTimeout(parent, 6*time.Second)
 	defer done()
+	if s.external != nil {
+		fields, err := s.external.transact(ctx, "store", base64.StdEncoding.EncodeToString(payload), "store")
+		if err == nil && len(fields) == 1 {
+			if fields[0] == "stored" || fields[0] == "duplicate" {
+				return fields[0] == "stored", nil
+			}
+		}
+		return false, errors.New("external inbox write failed")
+	}
 	proc := exec.CommandContext(ctx, "/system/bin/app_process64", "/system/bin", "dev.zte.u30air.WfcSmsStore")
 	proc.Env = append(os.Environ(), "CLASSPATH="+s.jar)
 	proc.Stdin = bytes.NewReader(append(payload, '\n'))

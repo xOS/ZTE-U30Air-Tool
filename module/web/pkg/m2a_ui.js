@@ -1,3 +1,4 @@
+import {confirmLegacyAction} from '/zte-monitor.js';
 import { updateNativeHTML } from '/zte-refresh-dom.js';
 let wasm;
 
@@ -354,7 +355,7 @@ function __wbg_get_imports() {
         return isLikeNone(ret) ? 0 : addHeapObject(ret);
     }, arguments) };
     imports.wbg.__wbg_confirm_e2474272c4d0acee = function() { return handleError(function (arg0, arg1, arg2) {
-        const ret = getObject(arg0).confirm(getStringFromWasm0(arg1, arg2));
+        const ret = confirmLegacyAction(getStringFromWasm0(arg1, arg2));
         return ret;
     }, arguments) };
     imports.wbg.__wbg_createElementNS_914d752e521987da = function() { return handleError(function (arg0, arg1, arg2, arg3, arg4) {

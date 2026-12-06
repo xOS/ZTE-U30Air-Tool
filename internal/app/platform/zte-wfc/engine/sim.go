@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"github.com/damonto/wwan-go/sim"
@@ -12,9 +13,11 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 type platformSIM struct {
@@ -104,11 +107,93 @@ func (c *platformSIM) EAPAKA(ctx context.Context, rand, autn []byte) (sim.AKARes
 	return c.authenticate(ctx, "eap", rand, autn)
 }
 
-type wifiUnderlay struct{ card *platformSIM }
+type underlayNetwork struct {
+	Interface, LocalIP string
+	DNS                []string
+}
 
-func (w wifiUnderlay) LocalIP() netip.Addr { return netip.Addr{} }
+var interfaceName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,15}$`)
+
+func (n underlayNetwork) valid() bool {
+	if !interfaceName.MatchString(n.Interface) || len(n.DNS) == 0 || len(n.DNS) > 8 {
+		return false
+	}
+	if n.LocalIP != "" {
+		if addr, err := netip.ParseAddr(n.LocalIP); err != nil || !addr.IsGlobalUnicast() {
+			return false
+		}
+	}
+	for _, server := range n.DNS {
+		if _, err := netip.ParseAddr(server); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+type wifiUnderlay struct {
+	card    *platformSIM
+	network underlayNetwork
+	relay   *relayPacketConn
+	receive *imsLineLog
+}
+
+type relayPacketConn struct {
+	net.Conn
+	peer  netip.Addr
+	local *net.UDPAddr
+}
+
+func (r *relayPacketConn) ReadFrom(data []byte) (int, net.Addr, error) {
+	packet := make([]byte, len(data)+2)
+	n, err := r.Conn.Read(packet)
+	if err != nil {
+		return 0, nil, err
+	}
+	if n < 3 {
+		return 0, nil, io.ErrUnexpectedEOF
+	}
+	return copy(data, packet[2:n]), net.UDPAddrFromAddrPort(netip.AddrPortFrom(r.peer, binary.BigEndian.Uint16(packet))), nil
+}
+
+func (r *relayPacketConn) WriteTo(data []byte, addr net.Addr) (int, error) {
+	remote, ok := addr.(*net.UDPAddr)
+	if !ok || remote.AddrPort().Addr().Unmap() != r.peer || (remote.Port != 500 && remote.Port != 4500) {
+		return 0, errors.New("unexpected relay target")
+	}
+	packet := binary.BigEndian.AppendUint16(make([]byte, 0, len(data)+2), uint16(remote.Port))
+	if _, err := r.Conn.Write(append(packet, data...)); err != nil {
+		return 0, err
+	}
+	return len(data), nil
+}
+
+func (r *relayPacketConn) LocalAddr() net.Addr { return r.local }
+
+func (w wifiUnderlay) LocalIP() netip.Addr {
+	ip, _ := netip.ParseAddr(w.network.LocalIP)
+	return ip
+}
 
 func (w wifiUnderlay) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	if w.relay != nil {
+		return []netip.Addr{w.relay.peer}, nil
+	}
+	if w.network.Interface != "" {
+		resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, protocol, _ string) (net.Conn, error) {
+			for _, value := range w.network.DNS {
+				ip, _ := netip.ParseAddr(value)
+				if ip.Is6() && ip.IsLinkLocalUnicast() && ip.Zone() == "" {
+					ip = ip.WithZone(w.network.Interface)
+				}
+				if conn, err := w.DialContext(ctx, protocol, net.JoinHostPort(ip.String(), "53")); err == nil {
+					return conn, nil
+				}
+			}
+			return nil, errors.New("selected network DNS unavailable")
+		}}
+		return resolver.LookupNetIP(ctx, network, host)
+	}
 	values, err := w.card.transact(ctx, "dns", host, "dns")
 	if err != nil {
 		return nil, err
@@ -123,19 +208,63 @@ func (w wifiUnderlay) LookupNetIP(ctx context.Context, network, host string) ([]
 	return addresses, nil
 }
 
-func bindWiFi(_, _ string, socket syscall.RawConn) error {
+func (w wifiUnderlay) bind(_, _ string, socket syscall.RawConn) error {
+	name := w.network.Interface
+	if name == "" {
+		name = "wlan0"
+	}
 	var sockErr error
 	err := socket.Control(func(fd uintptr) {
 		const bindToDevice = 25 // Linux SO_BINDTODEVICE
-		sockErr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, bindToDevice, "wlan0")
+		sockErr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, bindToDevice, name)
 	})
 	return errors.Join(err, sockErr)
 }
 
-func (wifiUnderlay) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	return (&net.Dialer{Control: bindWiFi}).DialContext(ctx, network, addr)
+func (w wifiUnderlay) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if w.relay != nil {
+		return nil, errors.New("direct access is disabled for this proxy")
+	}
+	return (&net.Dialer{Control: w.bind, Timeout: 3 * time.Second}).DialContext(ctx, network, addr)
 }
 
-func (wifiUnderlay) ListenPacket(ctx context.Context, network, addr string) (net.PacketConn, error) {
-	return (&net.ListenConfig{Control: bindWiFi}).ListenPacket(ctx, network, addr)
+func (w wifiUnderlay) ListenPacket(ctx context.Context, network, addr string) (net.PacketConn, error) {
+	if w.relay != nil {
+		local, err := net.ResolveUDPAddr(network, addr)
+		if err != nil {
+			return nil, err
+		}
+		copy := *w.relay
+		if copy.peer.Is4() {
+			local.IP = net.IPv4zero
+		} else {
+			local.IP = net.IPv6zero
+		}
+		copy.local = local
+		return &copy, nil
+	}
+	conn, err := (&net.ListenConfig{Control: w.bind}).ListenPacket(ctx, network, addr)
+	if udp, ok := conn.(*net.UDPConn); ok && w.receive != nil {
+		w.receive.socket.Store(udp)
+	}
+	return conn, err
+}
+
+// MSG_PEEK distinguishes an unread datagram from kernel memory accounting.
+// It leaves the datagram in place for the authenticated tunnel reader.
+func udpDatagramPending(conn *net.UDPConn) bool {
+	if conn == nil {
+		return false
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var pending bool
+	err = raw.Control(func(fd uintptr) {
+		var head [1]byte
+		_, _, recvErr := unix.Recvfrom(int(fd), head[:], unix.MSG_PEEK|unix.MSG_DONTWAIT)
+		pending = recvErr == nil
+	})
+	return err == nil && pending
 }

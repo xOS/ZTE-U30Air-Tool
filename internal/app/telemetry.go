@@ -473,6 +473,26 @@ func batteryStatus() object {
 	return status
 }
 
+// In USB host data mode the U30 Air can still negotiate PD as a power sink.
+// The B14 USB/AC and BQ online flags may all be zero in this configuration.
+func zteChargerInput(supplies string) string {
+	charger := statefile.ReadText(filepath.Join(supplies, "bq2560x_charger/online"))
+	if charger == "1" {
+		return "external"
+	}
+	if charger != "0" || statefile.ReadText(filepath.Join(supplies, "battery/online")) != "1" {
+		return ""
+	}
+	port := filepath.Join(filepath.Dir(supplies), "typec/port0")
+	role := statefile.ReadText(filepath.Join(port, "power_role"))
+	if (role == "sink" || strings.Contains(role, "[sink]")) &&
+		statefile.ReadText(filepath.Join(port, "power_operation_mode")) == "usb_power_delivery" &&
+		statefile.ReadText(filepath.Join(port+"-partner", "supports_usb_power_delivery")) == "yes" {
+		return "usb-pd"
+	}
+	return ""
+}
+
 func batteryStatusAt(supplies, chargeCommand string) object {
 	dir := filepath.Join(supplies, "battery") + "/"
 	sources := []string{}
@@ -488,6 +508,9 @@ func batteryStatusAt(supplies, chargeCommand string) object {
 		}
 	}
 	if len(sources) > 0 {
+		external = true
+	} else if source := zteChargerInput(supplies); source != "" {
+		sources = append(sources, source)
 		external = true
 	} else if wiredKnown == 2 {
 		external = false
@@ -648,6 +671,7 @@ func (m *radioRegistry) sample(ctx context.Context, slot string) object {
 
 var (
 	registryOperator = regexp.MustCompile(`(?i)operatorAlphaLong\s*=\s*([^,}]+)`)
+	registryReject   = regexp.MustCompile(`\brejectCause=(-?\d+)\b`)
 	wwanRegistration = regexp.MustCompile(`domain=(?:CS|PS|CS_PS) transportType=WWAN registrationState=(?:HOME|ROAMING)\b`)
 	registeredCell   = regexp.MustCompile(`domain=PS transportType=WWAN registrationState=(?:HOME|ROAMING)[^{}]*?cellIdentity=CellIdentity(Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{([^}]*)`)
 	allCells         = regexp.MustCompile(`CellInfo(?:Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{[^{}]*?mRegistered=(YES|NO)[^{}]*?CellIdentity(Nr|Lte|Wcdma|Gsm|Tdscdma):\s*\{([^}]*)`)
@@ -704,6 +728,7 @@ func parseRegistry(dump, preferred string) object {
 	channels := map[string]string{}
 	signal := map[string]string{}
 	operators := map[string]string{}
+	rejects := map[string][]string{}
 	service := map[string]bool{}
 	nrConnected := map[string]bool{}
 	displayNR := map[string]bool{}
@@ -714,6 +739,20 @@ func parseRegistry(dump, preferred string) object {
 			phone = strings.TrimPrefix(line, "Phone Id=")
 		case strings.HasPrefix(line, "mServiceState="):
 			service[phone] = wwanRegistration.MatchString(line)
+			for _, record := range strings.Split(line, "NetworkRegistrationInfo{")[1:] {
+				if !strings.Contains(record, "transportType=WWAN ") || !strings.Contains(record, "registrationState=DENIED ") {
+					continue
+				}
+				domain := strings.Fields(strings.TrimSpace(record))
+				detail := "Android 驻网被拒（DENIED）"
+				if len(domain) > 0 && strings.HasPrefix(domain[0], "domain=") {
+					detail = strings.TrimPrefix(domain[0], "domain=") + " " + detail
+				}
+				if code := registryReject.FindStringSubmatch(record); len(code) > 1 && code[1] != "0" && code[1] != "-1" {
+					detail += " · 拒绝码 " + code[1]
+				}
+				rejects[phone] = append(rejects[phone], detail)
+			}
 			nrConnected[phone] = strings.Contains(line, "nrState=CONNECTED")
 			if match := registryOperator.FindStringSubmatch(line); len(match) > 1 {
 				if name := strings.TrimSpace(match[1]); name != "null" {
@@ -761,6 +800,9 @@ func parseRegistry(dump, preferred string) object {
 		break
 	}
 	result := object{"serving": serving, "cells": cells, "nws": operators[preferred]}
+	if reasons := rejects[preferred]; len(reasons) > 0 {
+		result["registrationError"] = strings.Join(reasons, "；")
+	}
 	if inService, known := service[preferred]; known {
 		result["registered"] = inService
 	}

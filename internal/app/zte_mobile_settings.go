@@ -604,6 +604,14 @@ func (z *zteAPI) mobileSettings(ctx context.Context, password string, run comman
 			return nil, err
 		}
 		view := zteOperatorView(raw)
+		if view["selection"] == "manual_fail" {
+			view["registrationError"] = "选网结果 manual_fail"
+			if dump, err := run(ctx, "/system/bin/dumpsys", "telephony.registry"); err == nil {
+				if detail := stockText(parseRegistry(string(dump), strconv.Itoa(slot)), "registrationError"); detail != "" {
+					view["registrationError"] = detail
+				}
+			}
+		}
 		if action == "auto-operator" || (action == "operator" && view["scanning"] == false && view["mode"] != "auto_select" && view["mode"] != "manual_select") {
 			if mode := readMode(ctx); mode != "" {
 				view["mode"] = mode

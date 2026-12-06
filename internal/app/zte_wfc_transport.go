@@ -35,6 +35,64 @@ import (
 	"local/zte-u30air-tool/internal/statefile"
 )
 
+type externalWFCUnderlay struct {
+	kind, iface, localIP string
+	dns                  []string
+}
+
+func parseExternalWFCUnderlays(output string) map[string]externalWFCUnderlay {
+	links := map[string]externalWFCUnderlay{}
+	primary := connectivityLink(output, "")
+	for line := range strings.SplitSeq(output, "\n") {
+		if !strings.Contains(line, "NetworkAgentInfo{") {
+			continue
+		}
+		_, capability, _ := strings.Cut(line, "Capabilities: ")
+		fields := strings.Fields(capability)
+		if len(fields) == 0 {
+			continue
+		}
+		caps := strings.Split(fields[0], "&")
+		if !slices.Contains(caps, "INTERNET") || !slices.Contains(caps, "VALIDATED") {
+			continue
+		}
+		kind, iface := "", ""
+		if match := cellularLEDInterface.FindStringSubmatch(line); len(match) > 1 &&
+			(strings.Contains(line, "Transports: CELLULAR") || strings.Contains(line, "MOBILE[")) {
+			kind, iface = "cellular", match[1]
+		} else if strings.Contains(line, "Transports: WIFI") && strings.Contains(line, "InterfaceName: wlan0 ") {
+			kind, iface = "wifi", "wlan0"
+		}
+		if iface == "" || links[kind].iface != "" && line != primary {
+			continue
+		}
+		if dns := linkDNS(line, "DnsAddresses"); len(dns) > 0 {
+			links[kind] = externalWFCUnderlay{kind: kind, iface: iface, dns: dns}
+		}
+	}
+	return links
+}
+
+func readExternalWFCUnderlays(ctx context.Context, run commandFunc) (map[string]externalWFCUnderlay, error) {
+	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	data, err := run(probe, "/system/bin/dumpsys", "-t", "2", "connectivity")
+	if err != nil {
+		return nil, err
+	}
+	return parseExternalWFCUnderlays(string(data)), nil
+}
+
+func chooseExternalWFCUnderlay(links map[string]externalWFCUnderlay, preferred string) externalWFCUnderlay {
+	if preferred != "" && preferred != "auto" {
+		return links[preferred]
+	}
+	if wifi := links["wifi"]; wifi.iface != "" {
+		return wifi
+	}
+	return links["cellular"]
+}
+
 var zteBindWiFi func(string, string, syscall.RawConn) error
 var zteBindDevice func(string) func(string, string, syscall.RawConn) error
 
@@ -506,6 +564,9 @@ func parseWFCProxy(input object, previous wfcProxy) (wfcProxy, error) {
 }
 
 func (u *webUI) wfcTransport(ctx context.Context, input object) (object, error) {
+	if stockText(input, "source") == "external" {
+		return u.externalWFCTransport(ctx, input)
+	}
 	if !u.zteB14 || u.simDataPath == "" {
 		return nil, fmt.Errorf("当前设备不支持专用通道探测")
 	}
@@ -563,11 +624,7 @@ func (u *webUI) wfcTransport(ctx context.Context, input object) (object, error) 
 		}
 		return u.probeCarrierEPDG(ctx, stockText(input, "slot"), proxy)
 	}
-	view := object{}
-	for name, profile := range profiles {
-		view[name] = object{"url": profile.Scheme + "://" + profile.Address, "username": profile.Username, "passwordSet": profile.Password != ""}
-	}
-	result := object{"profiles": view}
+	result := object{"profiles": wfcProxyView(profiles)}
 	if action == "list" {
 		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
@@ -576,6 +633,131 @@ func (u *webUI) wfcTransport(ctx context.Context, input object) (object, error) 
 		result["independentTunnel"] = err == nil && zteBindDevice != nil
 	}
 	return result, nil
+}
+
+func wfcProxyView(profiles map[string]wfcProxy) object {
+	view := object{}
+	for name, profile := range profiles {
+		view[name] = object{"url": profile.Scheme + "://" + profile.Address, "username": profile.Username, "passwordSet": profile.Password != ""}
+	}
+	return view
+}
+
+func (u *webUI) externalWFCTransport(ctx context.Context, input object) (object, error) {
+	action := stockText(input, "action")
+	if action == "status" {
+		device := stockText(input, "device")
+		identity, _ := u.cachedExternalReadings(device)
+		if !sameZTEESIMICCID(stockText(input, "iccid"), stockText(identity, "iccid")) {
+			return object{"state": "waiting-sim"}, nil
+		}
+		cfg, err := u.externalWFCSettings(identity, object{"action": "list"})
+		if err != nil {
+			return nil, err
+		}
+		live := u.externalWFCLive(device, identity, cfg.Enabled)
+		live["voiceTest"] = cfg.VoiceTest
+		return live, nil
+	}
+	var cfg externalWFCConfig
+	var home, device string
+	var identity object
+	_, err := u.externalModem(ctx, stockText(input, "device"), 8*time.Second, func(ctx context.Context, modem externalUSBModem, send externalATSend) (object, error) {
+		device = modem.id
+		identity = readExternalIdentity(ctx, send)
+		if expected := stockText(input, "iccid"); (action != "list" || expected != "") &&
+			!sameZTEESIMICCID(expected, stockText(identity, "iccid")) {
+			return nil, fmt.Errorf("扩展设备的 SIM 或 Profile 已变化，请重新读取卡片")
+		}
+		var err error
+		cfg, err = u.externalWFCSettings(identity, input)
+		if err == nil && action != "list" && action != "test" {
+			u.rememberExternalReadings(device, identity)
+			u.staleExternalReadings(device)
+			u.wakeExternalWFC(device)
+		}
+		if err == nil && action == "test" {
+			home, err = readExternalHomePLMN(ctx, send)
+		}
+		return nil, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if action != "test" {
+		live := u.externalWFCLive(device, identity, cfg.Enabled)
+		live["voiceTest"] = cfg.VoiceTest
+		return object{"profiles": wfcProxyView(cfg.Proxies), "underlay": cfg.Underlay, "sipTransport": cfg.SIPTransport,
+			"proxyName": cfg.ProxyName, "proxyEnabled": cfg.ProxyEnabled, "live": live}, nil
+	}
+	if !u.wfcProbeMu.TryLock() {
+		return nil, fmt.Errorf("设备正在检测另一条 ePDG 通路")
+	}
+	defer u.wfcProbeMu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 27*time.Second)
+	defer cancel()
+	links, err := readExternalWFCUnderlays(ctx, u.runner())
+	if err != nil || zteBindDevice == nil {
+		return nil, fmt.Errorf("无法确认可用的底层网络")
+	}
+	link := chooseExternalWFCUnderlay(links, cfg.Underlay)
+	if link.iface == "" {
+		return nil, fmt.Errorf("所选底层网络没有已验证的互联网连接")
+	}
+	var proxy wfcProxy
+	if cfg.ProxyEnabled {
+		var ok bool
+		proxy, ok = cfg.Proxies[cfg.ProxyName]
+		if !ok {
+			return nil, fmt.Errorf("已选择的代理配置不存在")
+		}
+	}
+	dialer := zteNewWFCUnderlayDialer(link.dns, link.iface, zteBindDevice(link.iface))
+	result, err := probeWFCEPDG(ctx, dialer, carrierEPDG(home), proxy)
+	if err != nil {
+		return nil, err
+	}
+	result["underlay"], result["interface"] = link.kind, link.iface
+	return result, nil
+}
+
+func readExternalHomePLMN(ctx context.Context, send externalATSend) (string, error) {
+	_, home, err := readExternalIMSI(ctx, send)
+	return home, err
+}
+
+func parseSIMIMSI(raw string) string {
+	for line := range strings.SplitSeq(raw, "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "+CIMI:"))
+		if len(line) >= 14 && len(line) <= 15 && strings.Trim(line, "0123456789") == "" && strings.Trim(line, "0") != "" {
+			return line
+		}
+	}
+	return ""
+}
+
+func readExternalIMSI(ctx context.Context, send externalATSend) (string, string, error) {
+	const command = "AT+CIMI"
+	raw, err := send(ctx, command)
+	if err != nil {
+		return "", "", fmt.Errorf("无法读取外接 SIM 的归属网络")
+	}
+	imsi := parseSIMIMSI(raw)
+	if imsi != "" {
+		raw, err := send(ctx, "AT+CRSM=176,28589,0,0,4") // EF_AD, octet 4: MNC length.
+		if err == nil {
+			for _, row := range externalATRows(raw, "+CRSM") {
+				if len(row) == 3 && row[0] == "144" && row[1] == "0" {
+					if data, err := hex.DecodeString(row[2]); err == nil && len(data) >= 4 {
+						if digits := int(data[3] & 15); digits == 2 || digits == 3 {
+							return imsi, imsi[:3+digits], nil
+						}
+					}
+				}
+			}
+		}
+	}
+	return "", "", fmt.Errorf("未确认外接 SIM 的归属运营商和 MNC 长度")
 }
 
 // Check the logical channels used by an independent AKA client without sending
@@ -941,11 +1123,15 @@ func (u *webUI) probeCarrierEPDG(ctx context.Context, slot string, proxy wfcProx
 		return nil, err
 	}
 	dialer := zteNewWiFiDialer(servers)
+	return probeWFCEPDG(ctx, dialer, host, proxy)
+}
+
+func probeWFCEPDG(ctx context.Context, dialer *net.Dialer, host string, proxy wfcProxy) (object, error) {
 	dns, done := context.WithTimeout(ctx, 4*time.Second)
 	addresses, err := dialer.Resolver.LookupNetIP(dns, "ip", host)
 	done()
 	if err != nil || len(addresses) == 0 {
-		return nil, fmt.Errorf("上联 Wi-Fi 无法解析运营商 ePDG")
+		return nil, fmt.Errorf("所选接入网络无法解析运营商 ePDG")
 	}
 	var candidates []netip.Addr
 	var alternate netip.Addr
@@ -968,13 +1154,14 @@ func (u *webUI) probeCarrierEPDG(ctx context.Context, slot string, proxy wfcProx
 		candidates[2], candidates[3] = alternate, candidates[2]
 	}
 	ports := make([]object, 0, 2)
+	transportDialer := zteProxyDialer(dialer, proxy.Address)
 	for _, port := range []uint16{500, 4500} {
 		state := object{"port": port, "state": "not-sent"}
 		var sent, sentIPv6 int
 		for _, addr := range candidates {
 			target := netip.AddrPortFrom(addr, port)
 			attempt, stop := context.WithTimeout(ctx, 3*time.Second)
-			reached, notify, written, err := probeWFCAddress(attempt, dialer, proxy, target)
+			reached, notify, written, err := probeWFCAddress(attempt, transportDialer, proxy, target)
 			stop()
 			if written {
 				sent++

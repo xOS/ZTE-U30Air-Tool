@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/asn1"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,14 @@ var zteESIMAIDs = []string{
 	zteISDR,
 }
 
+var zteExternalESIMAIDs = []string{
+	zteESIMAIDs[0], zteESIMAIDs[1], zteISDR,
+	"A0000005591010000000008900000300",   // eSIM.me
+	"A000000559101000000000890000000300", // eSIM.me V2
+	"A0000005591010FFFFFFFF8900050500",   // 5ber
+	"A0000005591010FFFFFFFF8900000177",   // XeSIM
+}
+
 var esimChannelReply = regexp.MustCompile(`\+CCHO:\s*([0-9]+)`)
 var esimAPDUReply = regexp.MustCompile(`\+CGLA:\s*([0-9]+)\s*,\s*"?([0-9a-fA-F]+)"?`)
 var esimHost = regexp.MustCompile(`(?i)^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$`)
@@ -42,11 +51,39 @@ type esimAPDU struct {
 	run           commandFunc
 	slot, channel int
 	aid           string
+	external      externalATSend
+}
+
+// Quectel firmwares can expose an EID directly even when the APDU channel is unavailable.
+func readExternalNativeEID(ctx context.Context, send externalATSend) string {
+	raw, err := send(ctx, `AT+QESIM="eid"`)
+	if err != nil {
+		return ""
+	}
+	for _, row := range externalATRows(raw, "+QESIM") {
+		if len(row) < 2 || !strings.EqualFold(row[0], "eid") {
+			continue
+		}
+		if len(row) == 3 && row[1] == "0" && esimEID.MatchString(row[2]) {
+			return row[2]
+		}
+		if len(row) == 2 && esimEID.MatchString(row[1]) {
+			return row[1]
+		}
+	}
+	return ""
+}
+
+func (a *esimAPDU) send(ctx context.Context, command string) (string, error) {
+	if a.external != nil {
+		return a.external(ctx, command)
+	}
+	return zteAT(ctx, a.run, a.slot, command)
 }
 
 func (a *esimAPDU) close(ctx context.Context) {
 	if a.channel != 0 {
-		_, _ = zteAT(ctx, a.run, a.slot, "AT+CCHC="+strconv.Itoa(a.channel))
+		_, _ = a.send(ctx, "AT+CCHC="+strconv.Itoa(a.channel))
 		a.channel = 0
 	}
 }
@@ -64,9 +101,9 @@ func (a *esimAPDU) reply(ctx context.Context, request object) object {
 		if a.channel != 0 || !strings.EqualFold(param, a.aid) {
 			return fail
 		}
-		raw, err := zteAT(ctx, a.run, a.slot, `AT+CCHO="`+a.aid+`"`)
+		raw, err := a.send(ctx, `AT+CCHO="`+a.aid+`"`)
 		match := esimChannelReply.FindStringSubmatch(raw)
-		if err != nil || len(match) != 2 || !strings.HasSuffix(raw, "OK") {
+		if err != nil || len(match) != 2 || !strings.HasSuffix(strings.TrimSpace(raw), "OK") {
 			return fail
 		}
 		id, err := strconv.Atoi(match[1])
@@ -82,9 +119,9 @@ func (a *esimAPDU) reply(ctx context.Context, request object) object {
 		if _, err := hex.DecodeString(param); err != nil {
 			return fail
 		}
-		raw, err := zteAT(ctx, a.run, a.slot, fmt.Sprintf("AT+CGLA=%d,%d,\"%s\"", a.channel, len(param), strings.ToUpper(param)))
+		raw, err := a.send(ctx, fmt.Sprintf("AT+CGLA=%d,%d,\"%s\"", a.channel, len(param), strings.ToUpper(param)))
 		match := esimAPDUReply.FindStringSubmatch(raw)
-		if err != nil || len(match) != 3 || !strings.HasSuffix(raw, "OK") {
+		if err != nil || len(match) != 3 || !strings.HasSuffix(strings.TrimSpace(raw), "OK") {
 			return fail
 		}
 		n, err := strconv.Atoi(match[1])
@@ -146,8 +183,9 @@ func esimHTTP(ctx context.Context, host string, input object) object {
 }
 
 func (u *webUI) esim(ctx context.Context, input object) (object, error) {
+	external := stockText(input, "source") == "external"
 	slot, err := strconv.Atoi(stockText(input, "slot"))
-	if err != nil || (slot != 0 && slot != 1) {
+	if !external && (err != nil || (slot != 0 && slot != 1)) {
 		return nil, fmt.Errorf("请选择有效的 SIM 卡槽")
 	}
 	action, host := stockText(input, "action"), ""
@@ -191,6 +229,9 @@ func (u *webUI) esim(ctx context.Context, input object) (object, error) {
 		}
 	default:
 		return nil, fmt.Errorf("未知的 eSIM 操作")
+	}
+	if external {
+		return u.externalESIM(ctx, input, action, host, args)
 	}
 	reading := action == "" || action == "list"
 	if !u.atMutex.TryLock() && !(reading && zteWait(ctx, 4*time.Second, func(context.Context) bool { return u.atMutex.TryLock() })) {
@@ -787,10 +828,32 @@ func (u *webUI) esimInventory(ctx context.Context, slot int) object {
 		}
 	}
 	numbers := zteSIMPhoneNumbers(ctx, run)
+	if active == "" && (result["simState"] == "READY" || result["simState"] == "LOADED") {
+		active = zteESIMModemICCID(ctx, run, slot)
+	}
 	if active != "" {
 		result["iccid"] = active
 		if number := numbers[active]; number != "" {
 			result["phoneNumber"] = number
+		}
+	}
+	if active != "" || (result["simState"] != "ABSENT" && result["simState"] != "") {
+		if raw, err := zteAT(ctx, run, slot, "AT+CIMI"); err == nil {
+			result["imsi"] = parseSIMIMSI(raw)
+		}
+		send := func(ctx context.Context, cmd string) (string, error) { return zteAT(ctx, run, slot, cmd) }
+		if raw, err := send(ctx, "AT+CEREG?"); err == nil {
+			addExternalATReading(result, "AT+CEREG?", raw)
+			finishSIMReadings(ctx, send, result)
+		}
+		if dump, err := run(ctx, "/system/bin/dumpsys", "telephony.registry"); err == nil {
+			reg := parseRegistry(string(dump), strconv.Itoa(slot))
+			if reason := stockText(reg, "registrationError"); reason != "" {
+				result["registrationError"] = strings.Trim(strings.Join([]string{reason, stockText(result, "registrationError")}, "；"), "；")
+			}
+			if reg["registered"] == true {
+				result["wwanRegistered"] = true
+			}
 		}
 	}
 	cards := make([]object, 0, len(zteESIMAIDs))
@@ -822,6 +885,7 @@ func (u *webUI) esimInventory(ctx context.Context, slot int) object {
 		seen[eid] = true
 		cards = append(cards, card)
 	}
+	u.addESIMChipDetails(ctx, cards, esimAPDU{run: run, slot: slot})
 	result["cards"] = cards
 	result["activeEid"] = selected
 	if selected == "" && len(cards) != 0 {
@@ -837,6 +901,283 @@ func (u *webUI) esimInventory(ctx context.Context, slot int) object {
 }
 
 func (u *webUI) runESIM(ctx context.Context, slot int, aid, host string, args []string) (object, error) {
+	return u.runESIMOnModem(ctx, esimAPDU{run: u.runner(), slot: slot, aid: aid}, host, args)
+}
+
+func (u *webUI) externalESIM(ctx context.Context, input object, action, host string, args []string) (object, error) {
+	if action == "recover" {
+		return nil, fmt.Errorf("请在设备管理中重启扩展设备后重新读取 eSIM")
+	}
+	reading := action == "" || action == "list"
+	limit := 100 * time.Second
+	if reading {
+		limit = 23 * time.Second
+	}
+	return u.externalModem(ctx, stockText(input, "device"), limit, func(ctx context.Context, modem externalUSBModem, send externalATSend) (object, error) {
+		if !reading && u.externalLinkActive(modem.id) {
+			return nil, fmt.Errorf("切换或修改外接 Profile 前请断开外接网卡")
+		}
+		if !reading {
+			reply, err := send(ctx, "AT+CLCC")
+			voice, known := parseZTEVoiceCall(reply)
+			if err != nil || !known || voice.state != "idle" {
+				return nil, fmt.Errorf("请先结束外接通话")
+			}
+		}
+		wanted, wantedEID := stockText(input, "aid"), stockText(input, "eid")
+		if !reading && (!slices.Contains(zteExternalESIMAIDs, wanted) || !esimEID.MatchString(wantedEID)) {
+			return nil, fmt.Errorf("请选择扩展设备的 EID")
+		}
+		aids := zteExternalESIMAIDs
+		if !reading {
+			aids = []string{wanted}
+		}
+		active, _ := readExternalAT(ctx, send, "AT+QCCID")
+		activeICCID := stockText(active, "iccid")
+		cards := []object{}
+		seenEID := map[string]bool{}
+		activeEID := ""
+		for i, aid := range aids {
+			if ctx.Err() != nil || reading && i >= len(zteESIMAIDs) && len(cards) > 0 {
+				break
+			}
+			bridge := esimAPDU{aid: aid, external: send}
+			bridge.reply(ctx, object{"func": "logic_channel_open", "param": aid})
+			if bridge.channel == 0 {
+				continue
+			}
+			eid := bridge.readEID(ctx)
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			bridge.close(cleanup)
+			cancel()
+			if eid == "" {
+				data, _ := u.runESIMOnModem(ctx, bridge, "", []string{"chip", "info"})
+				eid = stockText(data, "eid")
+			}
+			if eid == "" || seenEID[eid] {
+				continue
+			}
+			seenEID[eid] = true
+			if !reading {
+				if aid == wanted && eid == wantedEID {
+					result, err := u.runESIMOnModem(ctx, bridge, host, args)
+					if err == nil && (action == "enable" || action == "disable" && sameZTEESIMICCID(activeICCID, args[2])) {
+						confirmExternalProfile(ctx, send, action, args[2], result)
+					}
+					return result, err
+				}
+				continue
+			}
+			data, err := u.runESIMOnModem(ctx, bridge, "", []string{"profile", "list"})
+			card := object{"aid": aid, "eid": eid, "profiles": []object{}}
+			if err == nil {
+				card["profiles"] = data["profiles"]
+				profiles, _ := data["profiles"].([]object)
+				for _, profile := range profiles {
+					if sameZTEESIMICCID(activeICCID, stockText(profile, "iccid")) {
+						activeEID = eid
+					}
+				}
+			} else {
+				card["error"] = err.Error()
+			}
+			cards = append(cards, card)
+		}
+		if !reading {
+			return nil, fmt.Errorf("外接 eUICC 已变化，请刷新 EID 后重试")
+		}
+		if ctx.Err() != nil && len(cards) == 0 {
+			return nil, fmt.Errorf("eUICC 探测超时，请重新读取")
+		}
+		if len(cards) == 0 {
+			if eid := readExternalNativeEID(ctx, send); eid != "" {
+				cards = append(cards, object{"eid": eid, "readOnly": true, "error": "已读取 EID，未取得 Profile 管理通道"})
+			}
+		}
+		u.addESIMChipDetails(ctx, cards, esimAPDU{external: send})
+		return object{"cards": cards, "activeEid": activeEID, "iccid": activeICCID, "partial": ctx.Err() != nil}, nil
+	})
+}
+
+// Enumerate profiles first so optional chip metadata never displaces a later EID.
+func (u *webUI) addESIMChipDetails(ctx context.Context, cards []object, bridge esimAPDU) {
+	for _, card := range cards {
+		bridge.aid = stockText(card, "aid")
+		if ctx.Err() != nil || bridge.aid == "" {
+			continue
+		}
+		info, err := u.runESIMOnModem(ctx, bridge, "", []string{"chip", "info"})
+		if err == nil && info["eid"] == card["eid"] {
+			card["details"] = info["details"]
+		}
+	}
+}
+
+func confirmExternalProfile(ctx context.Context, send externalATSend, action, target string, result object) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+	defer cancel()
+	if waitZTEESIMStable(ctx, 5*time.Second, func(ctx context.Context) bool {
+		current, err := readExternalAT(ctx, send, "AT+QCCID")
+		if err != nil && action == "enable" {
+			return false
+		}
+		sim, err := readExternalAT(ctx, send, "AT+CPIN?")
+		return err == nil && externalProfileReady(action, target, stockText(current, "iccid"), stockText(sim, "sim"))
+	}) {
+		result["switchState"] = "verified"
+		return
+	}
+	result["switchState"] = "unconfirmed"
+	// Preserve the selected RF mode. A full module restart is a fallback for normal mode only.
+	radio, err := readExternalAT(ctx, send, "AT+CFUN?")
+	if err != nil || stockText(radio, "radio") != "1" {
+		return
+	}
+	callReply, err := send(ctx, "AT+CLCC")
+	voice, known := parseZTEVoiceCall(callReply)
+	if err != nil || !known || voice.state != "idle" {
+		return
+	}
+	if _, err := send(ctx, "AT+CFUN=1,1"); err == nil {
+		result["rebooting"] = true
+		result["switchState"] = "recovering"
+	}
+}
+
+func externalProfileReady(action, target, current, sim string) bool {
+	if !sameZTEESIMICCID(target, current) {
+		return action == "disable" && (current != "" && sim == "READY" || current == "" && sim == "NOT INSERTED")
+	}
+	return action == "enable" && (sim == "READY" || sim == "SIM PIN" || sim == "SIM PUK")
+}
+
+func (u *webUI) externalSIMStatus(ctx context.Context, input object) (object, error) {
+	result, err := u.externalModem(ctx, stockText(input, "device"), 12*time.Second, func(ctx context.Context, _ externalUSBModem, send externalATSend) (object, error) {
+		if slices.Contains([]string{"pin", "pin-enable", "pin-disable", "pin-change", "puk"}, stockText(input, "action")) {
+			return manageExternalModem(ctx, send, input)
+		}
+		if stockText(input, "action") == "wfc-check" {
+			return externalWFCReadiness(ctx, send), nil
+		}
+		info := object{}
+		for _, cmd := range []string{"AT+CPIN?", "AT+QCCID", "AT+CIMI", "AT+CNUM", "AT+CEREG?", "AT+COPS?", "AT+QNWINFO", "AT+CSQ",
+			`AT+CLCK="SC",2`, `AT+QPINC="SC"`} {
+			raw, err := send(ctx, cmd)
+			if err == nil {
+				addExternalATReading(info, cmd, raw)
+			}
+		}
+		finishSIMReadings(ctx, send, info)
+		if raw, err := send(ctx, "AT+CGSN"); err == nil {
+			if fields := esimIMEI.FindStringSubmatch(raw); len(fields) > 1 {
+				info["imei"] = fields[1]
+			}
+		}
+		if raw, err := send(ctx, `AT+QCFG="ims"`); err == nil {
+			for _, fields := range externalATRows(raw, "+QCFG") {
+				if len(fields) > 1 && fields[0] == "ims" {
+					info["imsEnabled"] = fields[1] == "1"
+				}
+			}
+		}
+		return info, nil
+	})
+	if err == nil && stockText(input, "action") == "wfc-check" {
+		if links, err := readExternalWFCUnderlays(ctx, u.runner()); err == nil {
+			result["wifiConnected"] = links["wifi"].iface != ""
+			result["cellularConnected"] = links["cellular"].iface != ""
+			if link := chooseExternalWFCUnderlay(links, "auto"); link.iface != "" {
+				result["underlay"], result["interface"] = link.kind, link.iface
+			}
+		}
+	}
+	return result, err
+}
+
+func externalWFCReadiness(ctx context.Context, send externalATSend) object {
+	info := object{"usim": "unknown", "isim": "unknown"}
+	aids, complete := readExternalAKAApplications(ctx, send)
+	for _, application := range []string{"usim", "isim"} {
+		aid := aids[application]
+		if aid == "" {
+			if complete {
+				info[application] = "not-listed"
+			}
+			continue
+		}
+		card := esimAPDU{external: send, aid: aid}
+		card.reply(ctx, object{"func": "logic_channel_open", "param": aid})
+		info[application] = "listed"
+		if card.channel != 0 {
+			info[application] = "accessible"
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			card.close(cleanup)
+			cancel()
+		}
+	}
+	return info
+}
+
+func readExternalAKAApplications(ctx context.Context, send externalATSend) (map[string]string, bool) {
+	complete := false
+	aids := map[string]string{}
+	for record := 1; record <= 16 && ctx.Err() == nil; record++ {
+		// EF_DIR belongs to the card's master file. +CRSM only reads the record.
+		raw, err := send(ctx, fmt.Sprintf("AT+CRSM=178,12032,%d,4,0", record))
+		rows := externalATRows(raw, "+CRSM")
+		if err != nil || len(rows) == 0 || len(rows[0]) < 2 {
+			break
+		}
+		fields := rows[0]
+		if fields[0] == "106" && fields[1] == "131" || fields[0] == "148" && fields[1] == "2" {
+			complete = true
+			break
+		}
+		if fields[0] != "144" || fields[1] != "0" || len(fields) != 3 {
+			break
+		}
+		for _, aid := range externalSIMDirectoryAIDs(fields[2]) {
+			switch {
+			case strings.HasPrefix(aid, "A0000000871002") && aids["usim"] == "":
+				aids["usim"] = aid
+			case strings.HasPrefix(aid, "A0000000871004") && aids["isim"] == "":
+				aids["isim"] = aid
+			}
+		}
+		if len(aids) == 2 {
+			break
+		}
+	}
+	return aids, complete
+}
+
+func externalSIMDirectoryAIDs(record string) []string {
+	raw, err := hex.DecodeString(record)
+	if err != nil || len(raw) > 256 {
+		return nil
+	}
+	var result []string
+	for len(raw) > 0 && raw[0] == 0x61 {
+		var template asn1.RawValue
+		raw, err = asn1.Unmarshal(raw, &template)
+		if err != nil {
+			break
+		}
+		for entries := template.Bytes; len(entries) > 0; {
+			var field asn1.RawValue
+			entries, err = asn1.Unmarshal(entries, &field)
+			if err != nil {
+				break
+			}
+			if field.Class == asn1.ClassApplication && field.Tag == 15 && !field.IsCompound && len(field.Bytes) >= 7 && len(field.Bytes) <= 16 {
+				result = append(result, fmt.Sprintf("%X", field.Bytes))
+			}
+		}
+	}
+	return result
+}
+
+func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, args []string) (object, error) {
 	limit := 8 * time.Second
 	if args[1] != "info" && args[1] != "list" {
 		ctx = context.WithoutCancel(ctx)
@@ -847,14 +1188,13 @@ func (u *webUI) runESIM(ctx context.Context, slot int, aid, host string, args []
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	a := esimAPDU{run: u.runner(), slot: slot, aid: aid}
 	defer func() {
 		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 		defer stop()
 		a.close(cleanup)
 	}()
 	cmd := exec.CommandContext(ctx, u.lpacPath, args...)
-	cmd.Env = []string{"LPAC_APDU=stdio", "LPAC_HTTP=stdio", "LPAC_CUSTOM_ISD_R_AID=" + aid}
+	cmd.Env = []string{"LPAC_APDU=stdio", "LPAC_HTTP=stdio", "LPAC_CUSTOM_ISD_R_AID=" + a.aid}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -902,11 +1242,26 @@ func (u *webUI) runESIM(ctx context.Context, slot int, aid, host string, args []
 		return nil, fmt.Errorf("eSIM 操作未完成，请确认对应卡槽的 eUICC 或激活码有效")
 	}
 	if args[1] == "info" {
-		eid := stockText(asObject(result["data"]), "eidValue")
+		data := asObject(result["data"])
+		eid := stockText(data, "eidValue")
 		if !esimEID.MatchString(eid) {
 			return nil, fmt.Errorf("卡片未提供有效的 EID")
 		}
-		return object{"eid": eid}, nil
+		info := asObject(data["EUICCInfo2"])
+		details := object{}
+		for _, key := range []string{"profileVersion", "svn", "euiccFirmwareVer", "euiccCategory", "globalplatformVersion", "sasAcreditationNumber", "extCardResource", "rspCapability", "uiccCapability"} {
+			if info[key] != nil {
+				details[key] = info[key]
+			}
+		}
+		if cert := asObject(info["certificationDataObject"]); cert["platformLabel"] != nil {
+			details["platformLabel"] = cert["platformLabel"]
+		}
+		if addresses := asObject(data["EuiccConfiguredAddresses"]); addresses != nil {
+			details["defaultDpAddress"] = addresses["defaultDpAddress"]
+			details["rootDsAddress"] = addresses["rootDsAddress"]
+		}
+		return object{"eid": eid, "details": details}, nil
 	}
 	if args[1] == "list" {
 		profiles := make([]object, 0)
@@ -914,7 +1269,8 @@ func (u *webUI) runESIM(ctx context.Context, slot int, aid, host string, args []
 			row := asObject(entry)
 			if id := stockText(row, "iccid"); zteICCID.MatchString(id) {
 				profiles = append(profiles, object{"iccid": canonicalZTEESIMICCID(id), "nickname": stockText(row, "profileNickname"),
-					"name": stockText(row, "profileName", "serviceProviderName"), "state": stockText(row, "profileState")})
+					"name": stockText(row, "profileName"), "provider": stockText(row, "serviceProviderName"),
+					"class": stockText(row, "profileClass"), "applicationAid": stockText(row, "isdpAid"), "state": stockText(row, "profileState")})
 			}
 		}
 		return object{"profiles": profiles}, nil

@@ -21,10 +21,19 @@ type chargePolicy struct {
 	Notify      bool `json:"notify"`
 	Resume      int  `json:"resume"`
 	Stop        int  `json:"stop"`
+	DirectPower bool `json:"directPower,omitempty"`
 	SyncFactory bool `json:"syncFactory,omitempty"`
 }
 
 var defaultChargePolicy = chargePolicy{Notify: true, Resume: 60, Stop: 80}
+
+func (p chargePolicy) pauseLevel() int {
+	if p.DirectPower {
+		// Leave a recharge band above the reserve to avoid cycling the charger.
+		return min(p.Stop, p.Resume+5)
+	}
+	return p.Stop
+}
 
 type chargeNotice struct {
 	title, body string
@@ -76,8 +85,8 @@ func (a *app) batteryLiveStatus() object {
 	a.mu.Lock()
 	policy := a.config.Charging
 	a.mu.Unlock()
-	if policy.Enabled && policy.Stop < 100 {
-		status["chargingLimit"] = policy.Stop
+	if policy.Enabled && policy.pauseLevel() < 100 {
+		status["chargingLimit"] = policy.pauseLevel()
 	} else if active {
 		if seconds, ok := sysNumber(battery+"time_to_full_now", 1).(float64); ok && seconds > 0 && seconds <= 24*60*60 {
 			status["secondsUntilFull"] = seconds
@@ -186,7 +195,7 @@ func (c *chargeControl) enforce(policy chargePolicy, status object) error {
 	}
 	level, validLevel := status["percent"].(float64)
 	hold := policy.Enabled && externalPower(status) && validLevel && level >= 0 && level <= 100 &&
-		(level >= float64(policy.Stop) || (c.held && level > float64(policy.Resume)))
+		(level >= float64(policy.pauseLevel()) || (c.held && level > float64(policy.Resume)))
 	if !hold {
 		return c.release(false)
 	}
@@ -270,6 +279,16 @@ func (a *app) saveChargePolicy(input object) error {
 			return fmt.Errorf("原厂充电区间同步开关值无效")
 		}
 	}
+	direct := next.Charging.DirectPower
+	if raw, changed := input["directPower"]; changed {
+		var ok bool
+		if direct, ok = raw.(bool); !ok {
+			return fmt.Errorf("外部电源优先设置无效")
+		}
+	}
+	if enabled && direct && (c.zte == nil || !ztePowerPathSupported()) {
+		return fmt.Errorf("设备未声明独立供电路径")
+	}
 	if enabled && syncFactory {
 		if c.zte == nil {
 			return fmt.Errorf("设备未提供可调的原厂充电区间")
@@ -278,7 +297,7 @@ func (a *app) saveChargePolicy(input object) error {
 			return err
 		}
 	}
-	next.Charging = chargePolicy{Enabled: enabled, Notify: notify, Resume: resume, Stop: stop, SyncFactory: syncFactory}
+	next.Charging = chargePolicy{Enabled: enabled, Notify: notify, Resume: resume, Stop: stop, SyncFactory: syncFactory, DirectPower: direct}
 	if err := statefile.SaveJSON(a.configPath(), next); err != nil {
 		return fmt.Errorf("无法保存充电管理设置")
 	}
@@ -303,13 +322,16 @@ func (a *app) chargingStatus(status object) object {
 	a.mu.Unlock()
 	_, _, supported := c.command()
 	c.withDriverState(status)
-	view := object{"policy": policy, "supported": supported, "paused": c.managedPause(status),
+	view := object{"pauseLevel": policy.pauseLevel(), "policy": policy, "supported": supported, "paused": c.managedPause(status),
 		"state": c.chargeState(status), "barkReady": barkReady, "error": c.fault, "noticeError": c.noticeError}
 	if c.zte != nil {
 		if current, err := c.zte.readRange(); err == nil {
 			view["factoryRange"] = current
 		}
 		view["factoryError"] = c.factoryError
+		view["directPowerSupported"] = supported && ztePowerPathSupported()
+		view["inputOnline"] = c.zte.powerPathReady()
+		view["batteryMA"] = status["ma"]
 	}
 	return view
 }
@@ -455,14 +477,44 @@ func newZTEChargeVote(dir string) (*zteChargeVote, func()) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err := systemCommand(ctx, "/system/bin/mount", "-t", "debugfs", "-o", "ro,nosuid,nodev,noexec", "debugfs", point); err != nil {
+	if _, err := systemCommand(ctx, "/system/bin/mount", "-t", "debugfs", "-o", "ro,nosuid,nodev,noexec", "debugfs", point); err == nil {
+		return vote, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, _ = systemCommand(ctx, "/system/bin/umount", point)
+		}
+	}
+	// A live read-write debugfs superblock may reject a second read-only
+	// mount with EBUSY. Pin only the FCC status file for fresh seq_file reads.
+	stage, err := os.MkdirTemp(dir, ".charge-read-")
+	if err != nil {
 		return nil, func() {}
 	}
-	return vote, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_, _ = systemCommand(ctx, "/system/bin/umount", point)
+	defer os.Remove(stage)
+	if _, err = systemCommand(ctx, "/system/bin/mount", "-t", "debugfs", "-o", "nosuid,nodev,noexec", "debugfs", stage); err != nil {
+		return nil, func() {}
 	}
+	status, openErr := os.Open(filepath.Join(stage, zteChargeStatusFile))
+	detach, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	_, detachErr := systemCommand(detach, "/system/bin/umount", "-l", stage)
+	if openErr != nil || detachErr != nil {
+		if status != nil {
+			_ = status.Close()
+		}
+		if detachErr != nil {
+			cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, _ = systemCommand(cleanup, "/system/bin/umount", stage)
+		}
+		return nil, func() {}
+	}
+	vote.statusFile = fmt.Sprintf("/proc/self/fd/%d", status.Fd())
+	if _, known := vote.paused(); !known {
+		_ = status.Close()
+		return nil, func() {}
+	}
+	return vote, func() { _ = status.Close() }
 }
 
 type zteChargeRange struct {
@@ -568,10 +620,14 @@ func (z *zteChargeVote) paused() (bool, bool) {
 	return zteReadChargeVote(statefile.ReadText(z.statusFile))
 }
 
-func (z *zteChargeVote) powerPathReady() bool {
+func ztePowerPathSupported() bool {
 	flag, err := os.ReadFile(ztePowerPath)
-	return err == nil && bytes.Equal(flag, []byte{0, 0, 0, 1}) &&
-		statefile.ReadText("/sys/class/power_supply/bq2560x_charger/online") == "1"
+	return err == nil && bytes.Equal(flag, []byte{0, 0, 0, 1})
+}
+
+func (z *zteChargeVote) powerPathReady() bool {
+	return ztePowerPathSupported() &&
+		zteChargerInput("/sys/class/power_supply") != ""
 }
 
 func (z *zteChargeVote) setPaused(paused bool) error {

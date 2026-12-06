@@ -42,71 +42,78 @@ var refreshDOMJS []byte
 var monitorJS []byte
 
 type webUI struct {
-	app             *app
-	assets          string
-	release         string
-	stock           stockAPI
-	mu              sync.Mutex
-	passwordHash    [32]byte
-	authUntil       time.Time
-	factoryPassword string
-	sessionAuthMu   sync.Mutex
-	sessionRetryAt  time.Time
-	sessions        webSessions
-	deletePreview   deletePreview
-	command         commandFunc
-	maintenance     maintenanceState
-	ota             *otaControl
-	rebootSchedule  *rebootControl
-	powerSaving     *powerSavingControl
-	zteLogMu        sync.Mutex
-	zteLogStarted   time.Time
-	tailscale       services.Tailscale
-	adbMutex        sync.Mutex
-	internetSpeedMu sync.Mutex
-	wiredADBPath    string
-	simDataPath     string
-	lpacPath        string
-	wfcTunnelPath   string
-	wfcSMS          zteWFCSMS
-	simDataMu       sync.Mutex
-	atMutex         sync.Mutex
-	esimChanging    atomic.Bool
-	smsReadMu       sync.Mutex
-	callTaskMu      sync.Mutex
-	callTaskLoaded  bool
-	callTaskSample  callTask
-	callTaskChecked int64
-	clients         clientSettings
-	hosts           hostMappings
-	firewall        firewallSettings
-	dns             dnsSettings
-	batteryLED      batteryIndicator
-	physicalKeys    *powerkey.Control
-	networkLED      networkIndicator
-	ledScheme       indicatorScheme
-	monitor         deviceMonitor
-	live            liveMonitor
-	networkRates    networkRateMonitor
-	registry        radioRegistry
-	mobileRadioData mobileRadioCache
-	apnCache        apnCache
-	traffic         trafficMonitor
-	trafficGuard    quotaGuard
-	wifiUplink      wifi.Uplink
-	repeater        zteRepeater
-	zteB14          bool
-	zteB14Station   bool
-	volte           volteControl
-	wfcProxyMu      sync.Mutex
-	wfcProbeMu      sync.Mutex
-	wfcHistoryMu    sync.Mutex
-	wfcHistory      [2]wfcProbeHistory
-	wfcHistoryReady bool
-	ssh             sshserver.Server
-	openList        services.OpenList
-	networkTuning   nettuning.Tuning
-	controlMu       sync.Mutex
+	app              *app
+	assets           string
+	release          string
+	stock            stockAPI
+	mu               sync.Mutex
+	passwordHash     [32]byte
+	authUntil        time.Time
+	factoryPassword  string
+	sessionAuthMu    sync.Mutex
+	sessionRetryAt   time.Time
+	sessions         webSessions
+	deletePreview    deletePreview
+	command          commandFunc
+	maintenance      maintenanceState
+	ota              *otaControl
+	rebootSchedule   *rebootControl
+	powerSaving      *powerSavingControl
+	zteLogMu         sync.Mutex
+	zteLogStarted    time.Time
+	tailscale        services.Tailscale
+	adbMutex         sync.Mutex
+	internetSpeedMu  sync.Mutex
+	wiredADBPath     string
+	simDataPath      string
+	lpacPath         string
+	wfcTunnelPath    string
+	wfcSMS           zteWFCSMS
+	simDataMu        sync.Mutex
+	atMutex          sync.Mutex
+	externalUSBMu    sync.Mutex
+	externalATLocks  sync.Map
+	externalUSBLink  *externalUSBLink
+	externalComms    externalCommunications
+	externalSettings externalSettings
+	externalWFC      sync.Map
+	externalCellular sync.Map
+	esimChanging     atomic.Bool
+	smsReadMu        sync.Mutex
+	callTaskMu       sync.Mutex
+	callTaskLoaded   bool
+	callTaskSample   callTask
+	callTaskChecked  int64
+	clients          clientSettings
+	hosts            hostMappings
+	firewall         firewallSettings
+	dns              dnsSettings
+	batteryLED       batteryIndicator
+	physicalKeys     *powerkey.Control
+	networkLED       networkIndicator
+	ledScheme        indicatorScheme
+	monitor          deviceMonitor
+	live             liveMonitor
+	networkRates     networkRateMonitor
+	registry         radioRegistry
+	mobileRadioData  mobileRadioCache
+	apnCache         apnCache
+	traffic          trafficMonitor
+	trafficGuard     quotaGuard
+	wifiUplink       wifi.Uplink
+	repeater         zteRepeater
+	zteB14           bool
+	zteB14Station    bool
+	volte            volteControl
+	wfcProxyMu       sync.Mutex
+	wfcProbeMu       sync.Mutex
+	wfcHistoryMu     sync.Mutex
+	wfcHistory       [2]wfcProbeHistory
+	wfcHistoryReady  bool
+	ssh              sshserver.Server
+	openList         services.OpenList
+	networkTuning    nettuning.Tuning
+	controlMu        sync.Mutex
 }
 
 func (u *webUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -312,6 +319,19 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		data = u.liveStatus(r.Context(), password)
 	case "/v1/live/rates":
 		data = u.networkRates.sample(r.Context(), u.runner())
+	case "/v1/external/usb":
+		w.Header().Set("Cache-Control", "no-store")
+		if stockText(input, "action") == "sms-send" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(67 * time.Second))
+		}
+		if action := stockText(input, "action"); slices.Contains([]string{"scan-operators", "operator", "registration-diagnosis"}, action) {
+			limit := 58 * time.Second
+			if action == "scan-operators" {
+				limit = 158 * time.Second
+			}
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(limit))
+		}
+		data, err = u.externalUSB(r.Context(), input)
 	case "/v1/wifi/repeater":
 		w.Header().Set("Cache-Control", "no-store")
 		if stockText(input, "action") == "save" {
@@ -403,11 +423,16 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		data, err = speedUpload(input)
 	case "/v1/status":
 		data = u.app.forwardStatus()
+	case "/v1/notifications/bark":
+		if input["test"] == true {
+			err = u.app.testBarkNotification(r.Context())
+		}
+		data = u.externalBarkStatus()
 	case "/v1/header-status":
 		battery := batteryStatus()
 		data = object{"percent": battery["percent"], "batteryState": battery["state"], "present": battery["present"]}
 		if unread, countErr := u.app.db.UnreadCount(); countErr == nil {
-			data["unread"] = unread
+			data["unread"] = unread + u.externalUnread()
 		}
 	case "/v1/devices/config":
 		data, err = u.setClient(r.Context(), password, input)
@@ -468,38 +493,71 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 	case "/v1/devices/alerts":
 		data, err = u.app.clientAlertSettings(input)
 	case "/v1/calls/alerts":
+		if stockText(input, "source") == "external" {
+			data, err = u.externalLineSettings(r.Context(), input, "call-notify")
+			if err == nil {
+				u.app.mu.Lock()
+				data["configured"] = u.app.config.Key != ""
+				u.app.mu.Unlock()
+				u.includeExternalCallAlerts(data)
+			}
+			break
+		}
 		if _, changed := input["enabled"]; changed {
 			err = u.app.setCallAlertPolicy(input)
 		}
 		data = u.app.callAlertStatus()
 	case "/v1/calls/auto-answer":
-		if u.stock.zte == nil {
+		if stockText(input, "source") == "external" {
+			data, err = u.externalLineSettings(r.Context(), input, "call-answer")
+		} else if u.stock.zte == nil {
 			err = fmt.Errorf("当前设备不支持自动接听")
 		} else {
 			data, err = u.app.callAutoAnswerSettings(input)
 		}
 	case "/v1/calls/auto-reject":
-		if u.stock.zte == nil {
+		if stockText(input, "source") == "external" {
+			data, err = u.externalLineSettings(r.Context(), input, "call-reject")
+		} else if u.stock.zte == nil {
 			err = fmt.Errorf("当前设备不支持自动拒接")
 		} else {
 			data, err = u.app.callAutomationSettings(input, true)
 		}
 	case "/v1/calls/history":
-		calls := u.browserCallLog()
-		data, err = calls.history(r.Context(), input)
+		data, err = u.externalCallHistory(r.Context(), input)
 	case "/v1/calls/callback":
 		calls := u.browserCallLog()
-		if u.stock.zte == nil {
+		if stockText(input, "source") == "external" {
+			data, err = u.externalCallback(input)
+			if err == nil {
+				if stockText(data, "device") == "" {
+					data["device"] = stockText(input, "device")
+				}
+				data, err = u.externalCallControl(r.Context(), "dial", data)
+			}
+		} else if u.stock.zte == nil {
 			err = calls.callBack(r.Context(), input)
 		} else {
 			var number string
-			if number, err = calls.callbackNumber(r.Context(), input); err == nil {
+			id, _ := strconv.ParseInt(stockText(input, "id"), 10, 64)
+			if id >= externalRecordBase {
+				var stored object
+				stored, err = u.externalCallback(object{"id": input["id"], "at": input["at"], "source": "internal"})
+				number = stockText(stored, "number")
+			} else {
+				number, err = calls.callbackNumber(r.Context(), input)
+			}
+			if err == nil {
 				data, err = u.startCallTask(r.Context(), number)
 			}
 		}
 	case "/v1/calls/regions":
 		data = phoneRegions(r.Context(), u.runner())
 	case "/v1/calls/dial":
+		if stockText(input, "source") == "external" {
+			data, err = u.externalCallControl(r.Context(), "dial", input)
+			break
+		}
 		var number string
 		number, err = dialNumber(input)
 		if err == nil {
@@ -511,23 +569,63 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			}
 		}
 	case "/v1/calls/tasks":
-		if u.stock.zte != nil {
+		source := stockText(input, "source")
+		if u.stock.zte != nil && source != "external" {
 			data, err = u.callTasks(r.Context())
 		} else {
 			data = object{"tasks": []callTask{}}
 		}
+		var tasks []callTask
+		var revision int64
+		tasks, revision = u.externalCallSnapshot(stockText(input, "device"))
+		if source == "internal" || source == "external" {
+			filtered := tasks[:0]
+			for _, task := range tasks {
+				if task.Source == source {
+					filtered = append(filtered, task)
+				}
+			}
+			tasks = filtered
+		}
+		if len(tasks) > 0 {
+			if data == nil {
+				data, err = object{"tasks": []callTask{}}, nil
+			}
+			data["tasks"] = append(data["tasks"].([]callTask), tasks...)
+		}
+		if data != nil {
+			data["historyRevision"] = fmt.Sprintf("%s/%d", stockText(data, "historyRevision"), revision)
+			if source == "external" {
+				data["idleConfirmed"] = len(tasks) == 0
+			}
+		}
 	case "/v1/calls/status":
-		if u.stock.zte != nil {
+		if stockText(input, "source") == "external" {
+			tasks, _ := u.externalCallSnapshot(stockText(input, "device"))
+			data = object{"state": "idle"}
+			if len(tasks) > 0 {
+				task := tasks[0]
+				data = object{"state": task.State, "number": task.Number}
+			}
+		} else if u.stock.zte != nil {
 			data, err = u.phoneTaskStatus(r.Context())
 		} else {
 			data, err = phoneStatus(r.Context(), u.runner())
 		}
 	case "/v1/calls/hangup":
-		if u.stock.zte != nil {
+		if stockText(input, "source") == "external" {
+			data, err = u.externalCallControl(r.Context(), "hangup", input)
+		} else if u.stock.zte != nil {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(20 * time.Second))
 			data, err = u.finishCallTask(r.Context(), input["force"] == true)
 		} else {
 			data, err = hangUpPhone(r.Context(), u.runner())
+		}
+	case "/v1/calls/external-action":
+		if action := stockText(input, "action"); action == "answer" || action == "reject" {
+			data, err = u.externalCallControl(r.Context(), action, input)
+		} else {
+			err = fmt.Errorf("未知的外接通话操作")
 		}
 	case "/v1/battery/charging":
 		if _, changed := input["enabled"]; changed {
@@ -631,6 +729,9 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		data, err = u.zteWiFiCalling(r.Context(), input)
 	case "/v1/mobile/wfc-transport":
 		limit := 31 * time.Second
+		if stockText(input, "source") == "external" && stockText(input, "action") == "test" {
+			limit = 39 * time.Second
+		}
 		if stockText(input, "action") == "test-tunnel" {
 			limit = 47 * time.Second
 		}
@@ -640,7 +741,9 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(limit))
 		data, err = u.wfcTransport(r.Context(), input)
 	case "/v1/mobile/settings":
-		if u.stock.zte == nil {
+		if stockText(input, "source") == "external" {
+			data, err = u.externalSIMStatus(r.Context(), input)
+		} else if u.stock.zte == nil {
 			err = fmt.Errorf("当前固件未提供中兴移动网络设置")
 		} else if stockText(input, "action") == "sim-data" {
 			data = u.zteSIMManagement(r.Context())
@@ -675,8 +778,13 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		}
 		data, err = u.stockCommand(r, password, input)
 	case "/v1/sms/list":
-		data, err = u.app.db.List(input)
+		data, err = u.consoleSMSList(input)
 	case "/v1/sms/send":
+		if stockText(input, "source") == "external" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(67 * time.Second))
+			data, err = u.sendExternalConsoleSMS(r.Context(), input)
+			break
+		}
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(60 * time.Second))
 		if u.stock.zte != nil {
 			number, message := jsonvalue.Text(input["number"]), jsonvalue.Text(input["message"])
@@ -696,21 +804,50 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		}
 	case "/v1/sms/ussd":
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(35 * time.Second))
-		if u.stock.zte != nil {
+		if stockText(input, "source") == "external" {
+			data, err = u.externalUSSD(r.Context(), input)
+		} else if u.stock.zte != nil {
 			data, err = u.stock.zte.sendUSSD(r.Context(), password, input)
 		} else {
 			err = fmt.Errorf("当前设备未提供中兴 USSD 接口")
 		}
 	case "/v1/sms/preview-read":
-		data, err = u.previewDelete(jsonvalue.Text(input["search"]))
+		data, err = u.previewDelete(jsonvalue.Text(input["search"]), stockText(input, "source"), stockText(input, "device"))
 	case "/v1/sms/delete-read":
 		data, err = u.deleteRead(r.Context(), jsonvalue.Text(input["token"]), password)
 	case "/v1/sms/read-all":
-		data, err = u.markMatchingInboxRead(r.Context(), jsonvalue.Text(input["search"]))
+		search := jsonvalue.Text(input["search"])
+		source := stockText(input, "source")
+		if source != "external" {
+			data, err = u.markMatchingInboxRead(r.Context(), search)
+		} else {
+			data = object{}
+		}
+		if err == nil && source != "internal" {
+			var n int
+			n, err = u.changeExternalMessages(sms.Position{}, "all", search, stockText(input, "device"))
+			total := stockInt(data, "changed") + n
+			data["changed"], data["marked"], data["updated"], data["count"] = total, total, total, total
+			if data["unread"] != nil {
+				data["unread"] = stockInt(data, "unread") + u.externalUnread()
+			}
+		}
 	case "/v1/sms/mark-read", "/v1/sms/mark-unread":
 		pos, parseErr := sms.ParsePosition(jsonvalue.Text(input["date"]), jsonvalue.Text(input["id"]))
 		if parseErr != nil {
 			err = parseErr
+		} else if pos.ID >= externalRecordBase {
+			flag := r.URL.Path == "/v1/sms/mark-read"
+			action := "unread"
+			if flag {
+				action = "read"
+			}
+			var changed int
+			changed, err = u.changeExternalMessages(pos, action, "")
+			if err == nil && changed == 0 {
+				err = fmt.Errorf("找不到这条外接短信")
+			}
+			data = object{"read": flag, "changed": changed}
 		} else if r.URL.Path == "/v1/sms/mark-unread" {
 			data, err = u.markMessageUnread(r.Context(), pos)
 		} else {
@@ -720,6 +857,10 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		pos, parseErr := sms.ParsePosition(jsonvalue.Text(input["date"]), jsonvalue.Text(input["id"]))
 		if parseErr != nil || input["confirmed"] != true {
 			err = fmt.Errorf("请确认需要删除的短信")
+		} else if pos.ID >= externalRecordBase {
+			var n int
+			n, err = u.changeExternalMessages(pos, "delete", "")
+			data = object{"deleted": n}
 		} else {
 			data, err = u.deleteMessage(r.Context(), pos, password)
 		}
@@ -734,7 +875,11 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			data, err = u.usbSettings(r.Context(), password, input)
 		}
 	case "/v1/at":
-		data, err = u.atQuery(r.Context(), jsonvalue.Text(input["command"]), stockInt(input, "timeoutMs"), input["confirmed"] == true)
+		if stockText(input, "source") == "external" {
+			data, err = u.externalATConsole(r.Context(), input)
+		} else {
+			data, err = u.atQuery(r.Context(), jsonvalue.Text(input["command"]), stockInt(input, "timeoutMs"), input["confirmed"] == true)
+		}
 	case "/v1/maintenance/prepare":
 		if u.stock.zte != nil {
 			writeError(w, http.StatusGone, "设备配置还原与固件升级已移除")

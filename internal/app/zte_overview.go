@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +72,16 @@ func (u *webUI) zteLiveStatus(ctx context.Context, password string) object {
 		view["radio"] = radio
 	}
 	view["rates"] = u.networkRates.sample(ctx, u.runner())
+	expansions := []object{}
+	u.externalCellular.Range(func(_, raw any) bool {
+		line := raw.(object)
+		if at, ok := line["sampledAt"].(int64); ok && now.UnixMilli()-at < 45000 {
+			expansions = append(expansions, line)
+		}
+		return true
+	})
+	slices.SortFunc(expansions, func(a, b object) int { return strings.Compare(stockText(a, "id"), stockText(b, "id")) })
+	view["externalCellular"] = expansions
 	return view
 }
 

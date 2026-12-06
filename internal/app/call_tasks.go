@@ -10,6 +10,10 @@ import (
 )
 
 type callTask struct {
+	Source        string `json:"source,omitempty"`
+	Transport     string `json:"transport,omitempty"`
+	Device        string `json:"device,omitempty"`
+	DeviceName    string `json:"deviceName,omitempty"`
 	Number        string `json:"number,omitempty"`
 	At            int64  `json:"at"`
 	Seen          bool   `json:"seen"`

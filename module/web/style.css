@@ -355,7 +355,7 @@ h3 { font-size: 13px; font-weight: 650; }
 .sms-total { display: flex; align-items: center; gap: 6px 8px; font-size: 12px; margin: 0px; flex-wrap: wrap; }
 .sms-total > strong { font-size: 26px; line-height: 1.3; font-weight: 750; letter-spacing: -0.5px; overflow-wrap: anywhere; max-width: 100%; }
 .sms-state { font-size: 11px; white-space: nowrap; flex: 0 0 auto; color: var(--muted); }
-.sms-full { min-width: 0px; max-width: 100%; word-break: break-word; padding: 0px 18px 18px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.8; max-height: min(48dvh, 360px); overflow: auto; overscroll-behavior: contain; border-top: 1px solid var(--card-border); }
+.sms-full { min-width: 0px; max-width: 100%; word-break: break-word; padding: 12px 18px 18px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.8; max-height: min(48dvh, 360px); overflow: auto; overscroll-behavior: contain; border-top: 1px solid var(--card-border); }
 .sms-pagination { display: grid; grid-template-columns: minmax(0px, 1fr) auto minmax(0px, 1fr); align-items: center; gap: 16px; margin: 24px 0px 0px; padding-top: 20px; }
 .sms-pagination > span { text-align: center; font-size: 13px; line-height: 1.6; }
 .sms-pagination small { display: block; font-size: 11px; margin-top: 3px; }
@@ -2010,11 +2010,13 @@ form button[type="submit"] ~ :is(output, [aria-live="polite"]) { clear: both; }
 .header-actions #header-battery[data-jump]:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 
 
-#app {
+:root {
   --action-accent: #ff6900;
   --action-base: rgb(255 105 0 / .05);
   --action-neutral: rgb(107 114 128 / .10);
   --action-selected: rgb(255 105 0 / .10);
+}
+#app {
   --action-height: 36px;
   --action-width: 100px;
 }
@@ -2333,6 +2335,60 @@ aside > #zte-wifi-qr {
 [data-monitor-rows="ssh-service"] code { overflow-wrap: anywhere; white-space: pre-line; }
 :is([data-monitor-rows="ssh-service"], [data-monitor-rows="openlist-service"]) .advanced-actions { margin-top: 0; }
 [data-monitor-rows="openlist-service"] .field-note { overflow-wrap: anywhere; }
+#app .zte-openlist-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: 12px;
+}
+#app .zte-openlist-cards > section { align-content: start; padding: 14px; }
+#app .zte-openlist-cards [data-monitor-rows="openlist-update"] {
+  display: flex;
+  align-items: center;
+  align-content: flex-start;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+#app .zte-openlist-cards [data-monitor-rows="openlist-update"] > :is(h4, output) { flex-basis: 100%; }
+#app .zte-openlist-cards output:empty { display: none; }
+#app [data-monitor-rows="openlist-config"] > form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+#app [data-monitor-rows="openlist-config"] .field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  margin: 0;
+  white-space: nowrap;
+}
+#app [data-monitor-rows="openlist-config"] .field > span { margin: 0; }
+#app [data-monitor-rows="openlist-config"] input {
+  box-sizing: border-box;
+  text-align: center;
+  appearance: textfield;
+  padding-block: 0;
+  line-height: normal;
+  inline-size: 5.5rem;
+  min-inline-size: 0;
+  padding-inline: 8px;
+}
+#app [data-monitor-rows="openlist-config"] input::-webkit-inner-spin-button,
+#app [data-monitor-rows="openlist-config"] input::-webkit-outer-spin-button { appearance: none; margin: 0; }
+@media (max-width: 340px) {
+  #app [data-monitor-rows="openlist-config"] > form { gap: 5px; }
+  #app [data-monitor-rows="openlist-config"] .field { gap: 4px; }
+  #app [data-monitor-rows="openlist-config"] .field > span { font-size: 12px; }
+  #app [data-monitor-rows="openlist-config"] input { inline-size: 4rem; padding-inline: 4px; }
+  #app [data-monitor-rows="openlist-config"] form button { min-width: 0; padding-inline: 5px; }
+}
+#app [data-monitor-rows="openlist-config"] button[type="submit"] {
+  width: auto;
+  margin: 0;
+  white-space: nowrap;
+}
 [data-monitor-rows="network-tuning"] .advanced-fields { display: block; }
 [data-monitor-rows="network-tuning"] {
   container: zte-network-tuning / inline-size;
@@ -2379,13 +2435,13 @@ aside > #zte-wifi-qr {
   line-height: 1.25;
   text-align: center;
 }
-#app :is(.sms-filters, .zte-network-status-tabs, .zte-call-tabs, nav.segmented:has(> [data-action^="adv:group:"])) {
+#app :is(.sms-filters, .zte-network-status-tabs, .zte-call-tabs, .zte-line-tabs, nav.segmented:has(> [data-action^="adv:group:"])) {
   padding: 4px;
   gap: 4px;
   background: #eff6ff;
   border-color: #e0ecf9;
 }
-#app :is(.sms-filters, .zte-network-status-tabs, .zte-call-tabs, nav.segmented:has(> [data-action^="adv:group:"])) > .segment {
+#app :is(.sms-filters, .zte-network-status-tabs, .zte-call-tabs, .zte-line-tabs, nav.segmented:has(> [data-action^="adv:group:"])) > .segment {
   min-inline-size: 0;
   padding-inline: 8px;
   background: transparent;
@@ -2396,13 +2452,13 @@ aside > #zte-wifi-qr {
   font-weight: 600;
   white-space: nowrap;
 }
-#app :is(.sms-filters, .zte-network-status-tabs, .zte-call-tabs, nav.segmented:has(> [data-action^="adv:group:"])) > .segment[aria-pressed="true"] {
+#app :is(.sms-filters, .zte-network-status-tabs, .zte-call-tabs, .zte-line-tabs, nav.segmented:has(> [data-action^="adv:group:"])) > .segment[aria-pressed="true"] {
   background: #dbeeff;
   color: #14567d;
   border-color: #b7d6ef;
   font-weight: 700;
 }
-#app :is(.sms-filters, .zte-network-status-tabs, .zte-call-tabs, nav.segmented:has(> [data-action^="adv:group:"])) > .segment:focus-visible {
+#app :is(.sms-filters, .zte-network-status-tabs, .zte-call-tabs, .zte-line-tabs, nav.segmented:has(> [data-action^="adv:group:"])) > .segment:focus-visible {
   outline: 2px solid #14567d;
   outline-offset: 1px;
 }
@@ -2502,7 +2558,7 @@ aside > #zte-wifi-qr {
 }
 .zte-cellular-summary .zte-metric strong { font-size: 24px; }
 .zte-cellular-heading { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.zte-cellular-heading [data-cell-carrier] { color: var(--muted); font-weight: 600; }
+.zte-cellular-heading :is([data-cell-carrier], [data-external-cellular]) { color: var(--muted); font-weight: 600; }
 .zte-live-card .zte-cellular-metrics { gap: 4px; }
 .zte-live-card .zte-cellular-metrics small { padding: 3px 6px; }
 .zte-live-card progress[data-bar="signal"] { height: 8px; }
@@ -3065,4 +3121,388 @@ aside > #zte-wifi-qr {
 #app :is(.field-note, .hint, .section-description):not(:empty, [hidden])
   + :is(.advanced-actions, .zte-compact-controls) {
   margin-block-start: var(--action-note-gap);
+}
+
+.zte-module-layout[data-mode="external"] { grid-template-columns: minmax(0, 1fr); }
+.zte-external-devices:not(:empty) { display: grid; gap: 12px; margin-block-start: 12px; }
+.zte-external-device {
+  display: grid;
+  min-inline-size: 0;
+  gap: 8px;
+  padding-block-start: 12px;
+  border-block-start: 1px solid var(--card-border);
+}
+.zte-external-device > :is(h3, dl, .advanced-actions) { margin: 0; }
+.zte-external-device .list-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px 14px;
+}
+.zte-external-device dd { margin: 0; min-inline-size: 0; text-align: end; overflow-wrap: anywhere; }
+.zte-external-device dt { flex: none; }
+[data-monitor-rows="external-usb"] .advanced-actions > output {
+  min-inline-size: 0;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.zte-line-tabs > .segment { flex: 1 1 auto; }
+.zte-call-history > .field { max-inline-size: 340px; }
+
+#app .zte-device-manager {
+  container-type: inline-size;
+  padding: 0;
+  background: none;
+  box-shadow: none;
+}
+#app .zte-device-manager > .zte-section-title { display: none; }
+#app .zte-device-manager > .advanced-content { margin: 0; }
+.zte-device-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-panel);
+}
+@container (min-width: 760px) {
+  .zte-device-workspace { grid-template-columns: minmax(230px, 24%) minmax(0, 1fr); }
+}
+.zte-device-workspace :is(.zte-device-rail, .zte-external-devices, .zte-external-device) { min-inline-size: 0; margin: 0; }
+.zte-device-workspace .zte-device-rail {
+  display: grid;
+  gap: 16px;
+  padding: 16px;
+}
+.zte-device-rail > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.zte-device-rail > header h3, .zte-device-header h3 { margin: 0; }
+.zte-device-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-inline-size: 0;
+}
+.zte-device-filters .field { flex: 1 1 108px; min-inline-size: 0; margin: 0; }
+.zte-device-filters input[type="search"] { width: 100%; min-inline-size: 0; }
+.zte-device-filter { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.zte-device-filter input {
+  appearance: none;
+  display: grid;
+  place-items: center;
+  inline-size: 17px;
+  block-size: 17px;
+  margin: 0;
+  border: 1px solid #a9bacb;
+  border-radius: 5px;
+  background: var(--card);
+  cursor: pointer;
+}
+.zte-device-filter input:checked { background: #00c951; border-color: #00c951; }
+.zte-device-filter input:checked::after {
+  content: '';
+  inline-size: 8px;
+  block-size: 5px;
+  border: solid #fff;
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+}
+.zte-device-filter input:focus-visible { outline: 2px solid #14567d; outline-offset: 2px; }
+.zte-device-rail > output, .zte-device-filter, .zte-device-empty, .zte-device-header small,
+.zte-device-feedback { color: var(--muted); font-size: 12px; }
+.zte-device-rail > output:empty { display: none; }
+.zte-device-choices {
+  display: grid;
+  gap: 8px;
+  max-block-size: min(52vh, 620px);
+  overflow-y: auto;
+}
+#app .zte-extension-device-choice {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr);
+  align-items: center;
+  min-block-size: 48px;
+  block-size: auto;
+  min-inline-size: 0;
+  padding: 8px 12px;
+  gap: 9px;
+  inline-size: 100%;
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface-low);
+  color: var(--ink);
+  font: inherit;
+  line-height: 1.35;
+  cursor: pointer;
+  text-align: start;
+}
+#app .zte-extension-device-choice[aria-pressed="true"] {
+  background: #dbeeff;
+  color: #14567d;
+}
+.zte-extension-device-choice :is(strong, small) {
+  display: block;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.zte-extension-device-choice small { color: var(--muted); font-size: 12px; margin-block-start: 2px; }
+.zte-device-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.zte-device-dot[data-tone="online"] { background: #00c951; }
+.zte-device-workspace .zte-external-device { border: 0; padding: 18px; gap: 16px; }
+.zte-device-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  min-inline-size: 0;
+}
+.zte-device-mark {
+  display: grid;
+  place-items: center;
+  color: var(--primary);
+}
+.zte-device-identity-row { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; min-inline-size: 0; }
+.zte-device-header h3 { font-size: 19px; overflow-wrap: anywhere; }
+.zte-device-state { color: var(--muted); font-size: 12px; }
+.zte-device-state[data-tone="online"] { color: var(--green); }
+.zte-device-state[data-tone="pending"] { color: var(--primary); }
+.zte-device-feedback { grid-column: 2 / -1; }
+.zte-device-feedback:empty, .zte-device-operation:empty { display: none; }
+#app .zte-device-workspace-tabs {
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  margin: 0;
+  overflow-x: auto;
+}
+#app .zte-device-workspace-tabs > .segment { flex: 1 0 auto; }
+.zte-device-workspace-section { display: grid; min-inline-size: 0; gap: 12px; }
+.zte-device-workspace-section > :is(h4, dl, pre, .form-grid, .advanced-actions) { margin: 0; }
+.zte-device-workspace-section > pre { overflow: auto; }
+.zte-device-workspace-section form { min-inline-size: 0; }
+.zte-external-command-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 10px 12px;
+}
+.zte-external-command-form:has(.select-trigger) { grid-template-columns: minmax(130px, 1fr) minmax(0, 2fr) auto; }
+.zte-external-command-form .field { margin: 0; min-inline-size: 0; }
+.zte-external-command-form .field > input { width: 100%; min-inline-size: 0; }
+.zte-external-command-form > .button { margin: 0; }
+.zte-external-bands { display: grid; grid-column: 1 / -1; gap: 10px; }
+.zte-external-bands :is(h4, p, .field, .advanced-actions) { margin: 0; }
+.zte-external-bands .field { max-inline-size: 340px; }
+.zte-external-bands .zte-band-choices { gap: 8px; }
+#app .zte-external-bands .zte-band-choices > .button {
+  inline-size: auto;
+  min-inline-size: 48px;
+}
+#app .zte-device-facts .zte-external-share-note { margin: 0; line-height: 1.5; }
+@container (max-width: 590px) {
+  .zte-external-command-form:has(.select-trigger) { grid-template-columns: minmax(0, 1fr) auto; }
+  .zte-external-command-form .field:has(.select-trigger) { grid-column: 1 / -1; }
+}
+.zte-device-rename > div { display: flex; align-items: end; flex-wrap: wrap; gap: 8px 12px; }
+.zte-device-rename .field { flex: 0 1 320px; min-inline-size: 0; }
+.zte-device-rename > div > .advanced-actions { margin: 0; }
+.zte-device-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.zte-device-facts > .zte-device-workspace-section, .zte-fact-surface, #app .zte-reading-grid > .list-row {
+  background: var(--surface-low);
+  padding: 14px;
+  border-radius: 12px;
+}
+.zte-device-facts > :is(.zte-device-connection, :last-child) { grid-column: 1 / -1; }
+.zte-device-connection { grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; }
+.zte-device-connection h4 { grid-column: 1 / -1; }
+.zte-device-connection-text { margin: 0; color: var(--muted); font-size: 13px; }
+.zte-device-connection strong { font-size: clamp(17px, 3vw, 24px); font-variant-numeric: tabular-nums; }
+.zte-device-facts .list-row { padding-block: 5px; }
+.zte-device-workspace [hidden] { display: none !important; }
+@container (max-width: 1050px) {
+  .zte-device-header { grid-template-columns: auto minmax(0, 1fr); }
+  .zte-device-header :is(.advanced-actions, .zte-device-feedback) { grid-column: 1 / -1; }
+}
+@container (max-width: 590px) {
+  .zte-device-workspace :is(.zte-device-rail,.zte-external-device) { padding: 12px; }
+  .zte-device-facts { grid-template-columns: minmax(0, 1fr); }
+  #app .zte-device-workspace-tabs:has(> .segment:nth-child(5)) {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border-radius: 18px;
+  }
+}
+
+.zte-settings-facts > :last-child { grid-column: auto; }
+.zte-sim-wfc, .zte-sim-profile-controls { background: var(--surface-low); border-radius: 12px; padding: 14px; min-width: 0; }
+.zte-wfc-progress small { white-space: normal; overflow-wrap: anywhere; }
+
+#app .zte-reading-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 10px;
+}
+#app .zte-reading-grid > .list-row {
+  display: grid;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+#app .zte-reading-grid > .list-row > :is(strong, small) { text-align: start; }
+#app .zte-fact-surface > :is(h4, p, output, code) { margin: 0; overflow-wrap: anywhere; }
+#app .zte-fact-surface > [hidden] { display: none; }
+
+.zte-confirm-dialog {
+  box-sizing: border-box;
+  inline-size: fit-content;
+  min-inline-size: min(216px, calc(100% - 32px));
+  max-inline-size: min(272px, calc(100% - 32px));
+  max-block-size: calc(100dvh - 32px);
+  margin: auto;
+  padding: 14px 16px 13px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: var(--menu-shadow);
+  font-family: inherit;
+  text-align: start;
+}
+.zte-confirm-dialog::backdrop { background: rgb(26 32 40 / .16); }
+.zte-confirm-dialog header { margin: 0; padding: 0; }
+.zte-confirm-dialog header h2 { margin: 0; font-size: 14px; font-weight: 650; line-height: 1.4; color: inherit; }
+.zte-confirm-dialog header h2::before {
+  content: "";
+  display: inline-block;
+  width: 3px;
+  height: .85em;
+  margin-inline-end: 7px;
+  border-radius: 999px;
+  background: var(--action-accent);
+}
+.zte-confirm-dialog p { margin: 6px 0 13px; font-size: 12.5px; line-height: 1.55; color: var(--muted); overflow-wrap: anywhere; }
+.zte-confirm-actions { display: flex; justify-content: flex-end; align-items: center; gap: 7px; }
+.zte-confirm-actions .button {
+  box-sizing: border-box; flex: none; width: auto; min-width: 52px; height: 28px; min-height: 28px;
+  margin: 0; padding: 0 12px; border: 0; border-radius: 999px; box-shadow: none;
+  font-size: 12px; font-weight: 550; line-height: 1.2;
+}
+.zte-confirm-actions .button.quiet { background: var(--action-neutral); color: var(--ink); }
+.zte-confirm-actions .button.primary { background: var(--action-accent); color: #fff; }
+.zte-confirm-actions .button:focus-visible { outline: 2px solid var(--action-accent); outline-offset: 2px; }
+.zte-euicc-directory {
+  container-type: inline-size;
+  min-inline-size: 0;
+  margin-block-start: 12px;
+}
+.zte-euicc-directory[hidden] { display: none; }
+.zte-sim-detail-panels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+@container (min-width: 760px) {
+  .zte-sim-detail-panels:has(> div:not([hidden])) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.zte-euicc-directory section {
+  display: grid;
+  gap: 8px;
+  min-inline-size: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-low);
+}
+.zte-euicc-directory :is(h4, p, dl) { margin: 0; }
+.zte-euicc-directory dl > div {
+  display: grid;
+  grid-template-columns: minmax(6em, 9em) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 0;
+  border-block-start: 1px solid var(--outline-variant);
+}
+.zte-euicc-directory dt { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.zte-euicc-directory dd {
+  min-width: 0;
+  margin: 0;
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.zte-euicc-directory .zte-sim-identifier dd { font-variant-numeric: tabular-nums; }
+@container (max-width: 420px) {
+  .zte-euicc-directory dl > div { grid-template-columns: minmax(0, 7em) minmax(0, 1fr); }
+}
+[data-monitor-rows="external-sim"] > .zte-euicc-directory { margin-block-start: 24px; }
+
+.zte-sim-wfc { display: grid; gap: 12px; }
+[data-monitor-rows="external-sim"] > .zte-sim-wfc { padding: 14px; }
+.zte-wfc-settings > .zte-switch-row, .zte-wfc-diagnostics > .zte-switch-row {
+  padding-inline: 8px;
+  min-block-size: 38px;
+}
+.zte-sim-wfc > :is(.field-note, .zte-switch-row) { margin: 0; }
+.zte-sim-wfc > .zte-switch-row h3 { font-size: 16px; }
+.zte-sim-wfc > output.field-note {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--ink);
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.zte-sim-wfc :is(.zte-wfc-settings, .zte-wfc-diagnostics > .advanced-fields) {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 10px;
+}
+.zte-sim-wfc .field { margin: 0; min-width: 0; }
+.zte-wfc-stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr)); gap: 10px; }
+.zte-wfc-stages > section, .zte-wfc-diagnostics {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  min-width: 0;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--card);
+}
+.zte-wfc-diagnostics > :is(h3, h4, .hint, dl, .advanced-actions) { margin: 0; }
+.zte-wfc-diagnostics output:empty { display: none; }
+.zte-wfc-diagnostics output { min-width: 0; overflow-wrap: anywhere; }
+#app .zte-wfc-diagnostics .advanced-actions > .button { flex: 0 0 auto; }
+.zte-wfc-stages .zte-wfc-progress {
+  grid-template-columns: repeat(var(--zte-wfc-columns, 3), minmax(0, 1fr));
+  margin: 0;
+}
+.zte-wfc-stages .zte-wfc-progress li:not(:last-child)::before { display: block; }
+.zte-wfc-stages .zte-wfc-progress li { padding: 16px 4px 0; font-size: 13px; }
+.zte-wfc-stages .zte-wfc-progress small { font-size: 12px; line-height: 1.5; margin-top: 4px; }
+.zte-wfc-stages .zte-wfc-progress li[data-state="ready"] small { color: #167044; }
+
+.zte-module-layout [data-monitor-rows="openlist-service"] {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 12px;
+}
+[data-monitor-rows="openlist-service"] > output { grid-column: 1 / -1; }
+[data-monitor-rows="openlist-service"] > output:empty { display: none; }
+#app [data-monitor-rows="openlist-service"] .zte-tail-autostart { justify-content: flex-start; }
+.zte-openlist-controls { display: grid; gap: 8px; justify-self: end; }
+.zte-openlist-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+#app .zte-openlist-actions > .button { min-width: 0; margin: 0; }
+#app .zte-openlist-actions > .button[hidden] { display: none; }
+.zte-openlist-actions > .button:last-child { grid-column: 2; }
+@media (max-width: 520px) {
+  .zte-module-layout [data-monitor-rows="openlist-service"] { grid-template-columns: minmax(0, 1fr); }
 }

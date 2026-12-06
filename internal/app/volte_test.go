@@ -197,6 +197,16 @@ func TestZTEWiFiCallingLiveSMSEvidence(t *testing.T) {
 	if got := sample(); got["sendState"] != "delivered" {
 		t.Fatalf("an early delivery receipt was overwritten by acceptance: %v", got)
 	}
+	apply(wfcSMSEvent{Kind: "downlink", State: "tcp-fault"})
+	apply(wfcSMSEvent{Kind: "downlink", State: "keepalive-ok"})
+	apply(wfcSMSEvent{Kind: "downlink", State: "refresh-succeeded"})
+	if got := sample(); got["downlinkInterrupted"] != true || got["registered"] != true || got["receivedAt"] != int64(0) {
+		t.Fatalf("a registration refresh masked a broken receive path: %v", got)
+	}
+	apply(wfcSMSEvent{Kind: "downlink", State: "tcp-connected"})
+	if got := sample(); got["downlinkInterrupted"] != nil || got["receivedAt"] != int64(0) {
+		t.Fatalf("a replacement connection inherited delivery evidence: %v", got)
+	}
 	state["wifiConnected"] = false
 	if got := sample(); got != nil {
 		t.Fatalf("a disconnected Wi-Fi network showed live SMS evidence: %v", got)

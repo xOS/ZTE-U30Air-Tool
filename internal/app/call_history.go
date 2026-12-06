@@ -14,11 +14,17 @@ import (
 const callHistoryPageSize = 30
 
 type callHistoryEntry struct {
-	ID       int64  `json:"id"`
-	At       int64  `json:"at"`
-	Duration int64  `json:"duration"`
-	Type     int64  `json:"type"`
-	Number   string `json:"number,omitempty"`
+	Source     string `json:"source,omitempty"`
+	Transport  string `json:"transport,omitempty"`
+	SIM        string `json:"simKey,omitempty"`
+	IMSKey     string `json:"imsKey,omitempty"`
+	Device     string `json:"device,omitempty"`
+	DeviceName string `json:"deviceName,omitempty"`
+	ID         int64  `json:"id"`
+	At         int64  `json:"at"`
+	Duration   int64  `json:"duration"`
+	Type       int64  `json:"type"`
+	Number     string `json:"number,omitempty"`
 }
 
 func (db deviceCallLog) history(ctx context.Context, input object) (object, error) {

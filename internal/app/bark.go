@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const defaultServer = "https://api.day.app"
@@ -88,7 +89,7 @@ func sendBarkGroupContext(ctx context.Context, client *http.Client, config setti
 		return err
 	}
 	data, err := json.Marshal(map[string]string{
-		"device_key": config.Key, "title": title, "body": body, "group": group,
+		"device_key": config.Key, "title": title, "body": body, "group": group, "level": "active",
 	})
 	if err != nil {
 		return fmt.Errorf("准备 Bark 消息失败")
@@ -113,4 +114,16 @@ func sendBarkGroupContext(ctx context.Context, client *http.Client, config setti
 		return fmt.Errorf("Bark 未确认发送，请检查设备密钥和服务器")
 	}
 	return nil
+}
+
+func (a *app) testBarkNotification(ctx context.Context) error {
+	a.mu.Lock()
+	config := a.config
+	a.mu.Unlock()
+	if config.Key == "" {
+		return fmt.Errorf("请先保存 Bark 地址")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	return sendBarkGroupContext(ctx, a.client, config, "ZTE 通知测试", "这是一条来自 U30 Air 的测试通知。", "ZTE 通知测试")
 }
