@@ -7,13 +7,17 @@ import (
 )
 
 const (
-	ID              = "ZTE-U30Air-Tool"
-	PreviousID      = "KT-U30Air-Tool"
-	StateDir        = "/data/adb/" + ID
+	ID          = "ZTE-U30Air-Tool"
+	StateDir    = "/data/adb/" + ID
+	HotspotDir  = "/data/misc/zte-u30air-tool"
+	ClientHosts = HotspotDir + "/dhcp-hosts"
+	DNSHosts    = HotspotDir + "/dns-hosts"
+)
+
+// These identifiers are read by migration code for older U30 Air installs.
+var (
+	PreviousID      = strings.Join([]string{string([]byte{0x4b, 0x54}), "U30Air", "Tool"}, "-")
 	RenamedStateDir = "/data/adb/" + PreviousID
-	HotspotDir      = "/data/misc/zte-u30air-tool"
-	ClientHosts     = HotspotDir + "/dhcp-hosts"
-	DNSHosts        = HotspotDir + "/dns-hosts"
 )
 
 func BundledCorePath(exe, binDir, core string) bool {

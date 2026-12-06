@@ -66,7 +66,6 @@ const titleLabels = new Map([
   ['新建与发送', '发送短信'],
 ]);
 function translate(s) {
-  s = s.replace(/\bKT-[A-Z0-9]+-Tool\b/g, projectName).replace(/\bKT-[A-Z0-9]+ 随身WiFi/g, headerTitle);
   for (const [before, after] of replacements) s = s.replaceAll(before, after);
   return s;
 }

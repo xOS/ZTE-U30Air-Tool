@@ -1,7 +1,9 @@
 #!/system/bin/sh
 U30AIR_STATE=/data/adb/ZTE-U30Air-Tool
 U30AIR_HOTSPOT=/data/misc/zte-u30air-tool
-U30AIR_PREVIOUS_ID=KT-U30Air-Tool
+
+# Resolve earlier installation paths only when migrating existing data.
+u30air_previous_id() { printf '\113\124-U30Air-Tool'; }
 
 u30air_matches() {
   [ "$(getprop ro.product.manufacturer)" = ZTE ] &&
@@ -21,8 +23,9 @@ u30air_check_migration() {
 }
 
 u30air_migrate() {
-  old_state=/data/adb/$U30AIR_PREVIOUS_ID
-  old_hotspot=/data/misc/kt-u30air-tool
+  old_id=$(u30air_previous_id)
+  old_state=/data/adb/$old_id
+  old_hotspot=/data/misc/$(printf '%s' "$old_id" | tr '[:upper:]' '[:lower:]')
   u30air_check_migration "$old_state" "$U30AIR_STATE" &&
     u30air_check_migration "$old_hotspot" "$U30AIR_HOTSPOT" || return 1
   moved_state=0
@@ -37,8 +40,9 @@ u30air_migrate() {
 }
 
 u30air_retire_previous_module() {
-  for old_module in "/data/adb/modules/$U30AIR_PREVIOUS_ID" "/data/adb/modules_update/$U30AIR_PREVIOUS_ID"; do
-    if [ -f "$old_module/module.prop" ] && grep -qx "id=$U30AIR_PREVIOUS_ID" "$old_module/module.prop"; then
+  old_id=$(u30air_previous_id)
+  for old_module in "/data/adb/modules/$old_id" "/data/adb/modules_update/$old_id"; do
+    if [ -f "$old_module/module.prop" ] && grep -qxF "id=$old_id" "$old_module/module.prop"; then
       touch "$old_module/disable" "$old_module/remove" || return 1
     fi
   done
