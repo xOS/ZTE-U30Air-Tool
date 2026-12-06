@@ -41,6 +41,7 @@ type app struct {
 	calls               callAlertControl
 	clientAlertSent     int64
 	clientAlertError    string
+	clientAlertWake     chan struct{}
 }
 
 func (a *app) configPath() string   { return filepath.Join(a.dir, "config.json") }
@@ -96,6 +97,7 @@ func (a *app) commitSettingsLocked(config settings) error {
 	if err := statefile.SaveJSON(a.configPath(), config); err != nil {
 		return fmt.Errorf("无法保存 Bark 设置")
 	}
+	clientAlertsChanged := a.config.clientAlertsActive() != config.clientAlertsActive()
 	a.config = config
 	if config.Enabled {
 		a.status = "正在等待新短信"
@@ -108,6 +110,12 @@ func (a *app) commitSettingsLocked(config settings) error {
 	}
 	a.wakeBattery()
 	a.calls.signal()
+	if clientAlertsChanged {
+		select {
+		case a.clientAlertWake <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 

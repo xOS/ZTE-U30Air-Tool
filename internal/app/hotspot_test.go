@@ -134,6 +134,35 @@ func TestClientArrivalNotification(t *testing.T) {
 	}
 }
 
+func TestClientAlertWorkerWakesOnlyWhenMonitoringChanges(t *testing.T) {
+	a := app{dir: t.TempDir(), clientAlertWake: make(chan struct{}, 1)}
+	config := settings{Server: "https://api.day.app", Key: "fixture"}
+	if err := a.save(config, false); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-a.clientAlertWake:
+	default:
+		t.Fatal("configuring Bark did not wake the arrival watcher")
+	}
+	if _, err := a.clientAlertSettings(object{"enabled": false}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-a.clientAlertWake:
+	default:
+		t.Fatal("disabling arrival notifications did not wake the watcher for cleanup")
+	}
+	if err := a.save(config, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-a.clientAlertWake:
+		t.Fatal("saving unrelated settings woke the disabled watcher")
+	default:
+	}
+}
+
 func TestZTEClientSnapshotDetectsArrivalWithoutHostapdEvent(t *testing.T) {
 	const old, joined = "02:11:22:33:44:55", "02:11:22:33:44:56"
 	status := "state=ENABLED\nnum_sta[0]=2"

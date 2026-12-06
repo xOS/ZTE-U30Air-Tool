@@ -300,11 +300,13 @@ func (f *firewallSettings) serveUPnP(ctx context.Context, run commandFunc, seria
 	}
 	defer closeService()
 	ids := upnpIDs(serial)
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(2 * time.Second)
+	timer.Stop()
+	defer timer.Stop()
 	for {
 		var config firewallConfig
-		up := statefile.ReadJSON(f.path, &config) == nil && config.Enabled && config.UPnP
+		readErr := statefile.ReadJSON(f.path, &config)
+		up := readErr == nil && config.Enabled && config.UPnP
 		prefix := netip.Prefix{}
 		if up {
 			prefix = readFirewallNetwork().gateway
@@ -339,10 +341,17 @@ func (f *firewallSettings) serveUPnP(ctx context.Context, run commandFunc, seria
 		f.mu.Lock()
 		f.upnpReady, f.upnpError = current.IsValid(), errorText
 		f.mu.Unlock()
+		var tick <-chan time.Time
+		if up || readErr != nil {
+			timer.Reset(2 * time.Second)
+			tick = timer.C
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-f.upnpWake:
+			timer.Stop()
+		case <-tick:
 		}
 	}
 }

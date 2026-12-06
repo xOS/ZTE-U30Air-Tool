@@ -83,6 +83,7 @@ func Run() {
 	a := &app{dir: *dir, db: db, client: httpclient.New(), config: settings{Server: defaultServer, Device: "U30 Air", Prefix: "新短信", Interval: 15, Battery: defaultBatteryPolicy, Charging: defaultChargePolicy},
 		status: "已停止转发", wake: make(chan struct{}, 1), batteryWake: make(chan struct{}, 1)}
 	a.calls.wake = make(chan struct{}, 1)
+	a.clientAlertWake = make(chan struct{}, 1)
 	a.charge = chargeControl{marker: filepath.Join(*dir, "charge-hold.json"), wake: make(chan struct{}, 1)}
 	fingerprint, _ := systemCommand(context.Background(), getpropPath, "ro.build.fingerprint")
 	zteB14 := strings.TrimSpace(string(fingerprint)) == zteVoLTEFirmware
@@ -135,6 +136,7 @@ func Run() {
 	ui.firewall.path = filepath.Join(*dir, "firewall.json")
 	ui.firewall.dnsPath = firewallDNSFile
 	ui.firewall.wake = make(chan struct{}, 1)
+	ui.firewall.upnpWake = make(chan struct{}, 1)
 	ui.batteryLED.initialize(*dir)
 	ui.physicalKeys = powerkey.New(filepath.Join(*dir, "physical-keys.json"))
 	ui.networkLED.zte = ui.stock.zte

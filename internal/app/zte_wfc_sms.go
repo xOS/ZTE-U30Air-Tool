@@ -100,19 +100,22 @@ func (s *zteWFCSMS) refresh() {
 
 func (u *webUI) runWFCSMS(ctx context.Context) {
 	s := &u.wfcSMS
-	timer := time.NewTicker(8 * time.Second)
+	timer := time.NewTimer(8 * time.Second)
+	timer.Stop()
 	defer timer.Stop()
 	defer s.stop()
-	for {
-		if ctx.Err() != nil {
-			return
+	for ctx.Err() == nil {
+		var tick <-chan time.Time
+		if s.reconcile(ctx, u) {
+			timer.Reset(8 * time.Second)
+			tick = timer.C
 		}
-		s.reconcile(ctx, u)
 		select {
 		case <-ctx.Done():
 			return
-		case <-timer.C:
+		case <-tick:
 		case <-s.wake:
+			timer.Stop()
 		}
 	}
 }
@@ -159,17 +162,11 @@ func (u *webUI) nativeWFCExternalNetwork() wfcEngineNetwork {
 	return wfcEngineNetwork{Interface: link.iface, LocalIP: link.address.Addr().String(), DNS: dns}
 }
 
-func (u *webUI) readWFCSMSProfile(ctx context.Context) (wfcSMSProfile, string) {
+func (u *webUI) readWFCSMSProfile(ctx context.Context, policy map[string]bool) (wfcSMSProfile, string) {
 	if u.stock.zte == nil || u.esimChanging.Load() {
 		return wfcSMSProfile{}, "off"
 	}
 	run := u.runner()
-	u.volte.mu.Lock()
-	policy, err := u.loadWiFiCallingPolicies(ctx, run)
-	u.volte.mu.Unlock()
-	if err != nil || len(policy) == 0 {
-		return wfcSMSProfile{}, "off"
-	}
 	slot := int(u.stock.zte.slot.Load())
 	if slot < 0 || slot > 1 {
 		return wfcSMSProfile{}, "off"
@@ -268,9 +265,27 @@ func (u *webUI) nativeWFCProxy(key string, input object) (string, map[string]wfc
 	return selected[key], profiles, nil
 }
 
-func (s *zteWFCSMS) reconcile(parent context.Context, u *webUI) {
+func (s *zteWFCSMS) reconcile(parent context.Context, u *webUI) bool {
 	ctx, done := context.WithTimeout(parent, 4*time.Second)
-	profile, state := u.readWFCSMSProfile(ctx)
+	var profile wfcSMSProfile
+	state := "off"
+	var watch bool
+	if u.stock.zte != nil {
+		u.volte.mu.Lock()
+		policy, err := u.loadWiFiCallingPolicies(ctx, u.runner())
+		u.volte.mu.Unlock()
+		if err != nil {
+			watch = true
+		} else {
+			for _, enabled := range policy {
+				if enabled {
+					watch = true
+					profile, state = u.readWFCSMSProfile(ctx, policy)
+					break
+				}
+			}
+		}
+	}
 	done()
 	s.mu.Lock()
 	changed := s.profile != profile
@@ -283,7 +298,7 @@ func (s *zteWFCSMS) reconcile(parent context.Context, u *webUI) {
 	current := s.process
 	if current != nil && current.profile == profile && state == "connecting" {
 		s.mu.Unlock()
-		return
+		return watch
 	}
 	s.state = state
 	retry := time.Now().Before(s.retryAt)
@@ -295,7 +310,7 @@ func (s *zteWFCSMS) reconcile(parent context.Context, u *webUI) {
 		s.mu.Unlock()
 	}
 	if state != "connecting" || retry || parent.Err() != nil {
-		return
+		return watch
 	}
 	process, err := s.start(parent, u.wfcTunnelPath, profile)
 	if err != nil {
@@ -303,7 +318,7 @@ func (s *zteWFCSMS) reconcile(parent context.Context, u *webUI) {
 		s.state = "unavailable"
 		s.retryAt = time.Now().Add(time.Minute)
 		s.mu.Unlock()
-		return
+		return watch
 	}
 	s.mu.Lock()
 	session := time.Now().UnixNano()
@@ -322,6 +337,7 @@ func (s *zteWFCSMS) reconcile(parent context.Context, u *webUI) {
 	s.process = process
 	s.mu.Unlock()
 	go s.readEvents(process)
+	return watch
 }
 
 func (s *zteWFCSMS) start(parent context.Context, helper string, profile wfcSMSProfile) (*wfcSMSProcess, error) {

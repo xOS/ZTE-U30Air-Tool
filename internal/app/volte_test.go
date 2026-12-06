@@ -174,6 +174,29 @@ func TestZTEWiFiCallingKeepsExplicitProfileSettingsAndDefaultsOff(t *testing.T) 
 	}
 }
 
+func TestWFCSMSWaitsWhenAllProfilesAreDisabled(t *testing.T) {
+	ui := webUI{simDataPath: filepath.Join(t.TempDir(), "sim-data.json")}
+	ui.stock.zte = &zteAPI{}
+	probes := 0
+	ui.command = func(context.Context, string, ...string) ([]byte, error) {
+		probes++
+		return []byte("ABSENT\n"), nil
+	}
+	path := ui.simDataPath + ".wfc"
+	if err := statefile.SaveJSON(path, map[string]bool{"profile": false}); err != nil {
+		t.Fatal(err)
+	}
+	if polling := ui.wfcSMS.reconcile(t.Context(), &ui); polling || probes != 0 || ui.wfcSMS.state != "off" {
+		t.Fatalf("disabled Wi-Fi Calling still probes: polling=%v probes=%d state=%q", polling, probes, ui.wfcSMS.state)
+	}
+	if err := statefile.SaveJSON(path, map[string]bool{"profile": true}); err != nil {
+		t.Fatal(err)
+	}
+	if polling := ui.wfcSMS.reconcile(t.Context(), &ui); !polling || probes != 1 {
+		t.Fatalf("enabled Wi-Fi Calling must keep looking for its SIM: polling=%v probes=%d", polling, probes)
+	}
+}
+
 func TestZTEWiFiCallingLiveSMSEvidence(t *testing.T) {
 	profile := wfcSMSProfile{slot: 1, subscription: 4, key: "active-profile"}
 	process := &wfcSMSProcess{profile: profile, pending: map[string]chan wfcSMSEvent{"submit-1": make(chan wfcSMSEvent, 1)}}

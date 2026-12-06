@@ -24,6 +24,16 @@ func (s settings) clientAlertsEnabled() bool {
 	return s.ClientAlerts == nil || *s.ClientAlerts
 }
 
+func (s settings) clientAlertsActive() bool {
+	return s.clientAlertsEnabled() && s.Key != ""
+}
+
+func (a *app) clientAlertsActive() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.config.clientAlertsActive()
+}
+
 func (a *app) clientAlertSettings(input object) (object, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -97,7 +107,13 @@ func (u *webUI) readClientArrivals(ctx context.Context, out chan<- clientStation
 			timeout = time.Second
 		}
 		_ = conn.SetDeadline(time.Now().Add(timeout))
+		if ctx.Err() != nil {
+			return
+		}
 		n, err := conn.Read(packet[:])
+		if ctx.Err() != nil {
+			return
+		}
 		if networkErr, ok := err.(net.Error); ok && networkErr.Timeout() && !pingPending {
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			if _, err := conn.Write([]byte("PING")); err != nil {
@@ -186,6 +202,8 @@ func zteNewStations(previous, current map[string]bool) []string {
 }
 
 func (u *webUI) watchClientArrivals(ctx context.Context, out chan<- clientArrival) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	zone := readDeviceTimeZone(ctx, u.runner())
 	events := make(chan clientStationEvent, 64)
 	go u.watchClientArrivalEvents(ctx, events)
@@ -194,11 +212,6 @@ func (u *webUI) watchClientArrivals(ctx context.Context, out chan<- clientArriva
 	var online map[string]bool
 	var relay *zteRepeaterInfo
 	var watching bool
-	enabled := func() bool {
-		u.app.mu.Lock()
-		defer u.app.mu.Unlock()
-		return u.app.config.clientAlertsEnabled() && u.app.config.Key != ""
-	}
 	queue := func(mac string, count int, source *zteRepeaterInfo) {
 		select {
 		case out <- clientArrival{mac: mac, count: count, at: time.Now().In(zone), relay: source}:
@@ -209,8 +222,8 @@ func (u *webUI) watchClientArrivals(ctx context.Context, out chan<- clientArriva
 	}
 	poll := func() {
 		source := u.repeater.live.Load()
-		if !enabled() {
-			online, relay, watching = nil, source, false
+		if !u.app.clientAlertsActive() {
+			online, watching = nil, false
 			return
 		}
 		if source != relay {
@@ -245,13 +258,17 @@ func (u *webUI) watchClientArrivals(ctx context.Context, out chan<- clientArriva
 		select {
 		case <-ctx.Done():
 			return
+		case <-u.app.clientAlertWake:
+			if !u.app.clientAlertsActive() {
+				return
+			}
 		case <-ticker.C:
 			poll()
 		case event := <-events:
 			if relay != nil || u.repeater.live.Load() != nil {
 				continue
 			}
-			if !enabled() {
+			if !u.app.clientAlertsActive() {
 				online, watching = nil, false
 				continue
 			}
@@ -348,7 +365,19 @@ func (e clientArrival) body() string {
 
 func (u *webUI) clientAlertWorker(ctx context.Context) {
 	arrivals := make(chan clientArrival, 64)
-	go u.watchClientArrivals(ctx, arrivals)
+	go func() {
+		for ctx.Err() == nil {
+			if u.app.clientAlertsActive() {
+				u.watchClientArrivals(ctx, arrivals)
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-u.app.clientAlertWake:
+			}
+		}
+	}()
 	u.deliverClientArrivals(ctx, arrivals)
 }
 
@@ -389,7 +418,7 @@ func (u *webUI) deliverClientArrivals(ctx context.Context, arrivals <-chan clien
 			u.app.mu.Lock()
 			config := u.app.config
 			u.app.mu.Unlock()
-			if !config.clientAlertsEnabled() || config.Key == "" {
+			if !config.clientAlertsActive() {
 				pending = nil
 				continue
 			}

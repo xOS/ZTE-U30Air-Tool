@@ -55,6 +55,7 @@ type firewallSettings struct {
 	upnpReady bool
 	upnpError string
 	wake      chan struct{}
+	upnpWake  chan struct{}
 }
 
 type firewallLink struct {
@@ -360,6 +361,10 @@ func (f *firewallSettings) route(ctx context.Context, run commandFunc, input obj
 		config, f.leases, f.key, f.fault = next, leases, fmt.Sprint(network), ""
 		select {
 		case f.wake <- struct{}{}:
+		default:
+		}
+		select {
+		case f.upnpWake <- struct{}{}:
 		default:
 		}
 	default:

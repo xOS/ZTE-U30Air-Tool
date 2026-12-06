@@ -813,6 +813,7 @@ function syncBottomNotice() {
 function queueHeader(delay = 30000) {
   clearTimeout(headerTimer);
   headerTimer = undefined;
+  if (document.hidden) headerRequest?.abort();
   if (!password || document.hidden || !app.querySelector('.header-actions')) return;
   headerTimer = setTimeout(async () => {
     headerTimer = undefined;
@@ -2530,6 +2531,16 @@ function setSampling(delay = 0) {
   }
 }
 
+const pausedPolls = new WeakMap();
+
+function canPoll(node, resume) {
+  if (!node.isConnected) return false;
+  if (!document.hidden) return true;
+  pausedPolls.set(node, resume);
+  node.dataset.pausedPoll = '';
+  return false;
+}
+
 const dataRefreshers = new WeakMap();
 
 function registerRefresh(node, read) {
@@ -3136,7 +3147,7 @@ function phoneDialog(onChange) {
     }).finally(() => { regionButton.disabled = false; });
   };
   async function updateCall() {
-    if (reading || !tracking || !dialog.open || !dialog.isConnected) return;
+    if (reading || !tracking || !dialog.open || !canPoll(dialog, updateCall)) return;
     reading = true;
     try {
       const {state:current} = await (await post('calls/status', {source,device})).json();
@@ -3165,7 +3176,7 @@ function phoneDialog(onChange) {
     } finally {
       reading = false;
       clearTimeout(timer);
-      if (tracking && dialog.open && dialog.isConnected) timer = setTimeout(updateCall, 1200);
+      if (tracking && dialog.open && canPoll(dialog, updateCall)) timer = setTimeout(updateCall, 1200);
     }
   }
   async function begin(path, fields, display) {
@@ -3497,7 +3508,7 @@ function callHistoryPanel() {
     if (!records.length) setText(output, '正在读取通话记录');
     try {
       let data = await (await post('calls/history', {filter, cursor, source:requested,device})).json();
-      if (!section.isConnected || outdated()) return;
+      if (!canPoll(section, loadTasks) || outdated()) return;
       const updated = [...data.calls];
       for (let i = 1; !cursor && i < pages && data.next; i++) {
         data = await (await post('calls/history', {filter, cursor:data.next, source:requested,device})).json();
@@ -3544,12 +3555,9 @@ function callHistoryPanel() {
   }
 
   async function loadTasks() {
-    if (!section.isConnected || taskReading) return;
+    if (taskReading) return;
     clearTimeout(taskTimer);
-    if (document.hidden) {
-      taskTimer = setTimeout(loadTasks, 4000);
-      return;
-    }
+    if (!canPoll(section, loadTasks)) return;
     taskReading = true;
     const requested = source;
     const device=requested==='external'?callDeviceView:'';
@@ -3614,7 +3622,7 @@ function callHistoryPanel() {
       }
     } finally {
       taskReading = false;
-      if (section.isConnected) taskTimer = setTimeout(loadTasks, outdated()?0:next);
+      if (canPoll(section, loadTasks)) taskTimer = setTimeout(loadTasks, outdated()?0:next);
     }
   }
 }
@@ -4310,19 +4318,16 @@ function externalUSBPanel() {
       if (card.isConnected) setText(status, error.message);
       return false;
     } finally {
-      if (card.isConnected) timer = setTimeout(poll, 5000);
+      if (canPoll(card, poll)) timer = setTimeout(poll, 5000);
     }
   });
   let lastATPoll = 0;
   const poll = () => {
-    if (!card.isConnected) return;
-    if (document.hidden) timer = setTimeout(poll, 5000);
-    else {
-      void refresh();
-      if (Date.now() - lastATPoll >= 12000) {
-        lastATPoll = Date.now();
-        for (const entry of list.children) if (!entry.hidden) void entry.refreshAT?.();
-      }
+    if (!canPoll(card, poll)) return;
+    void refresh();
+    if (Date.now() - lastATPoll >= 12000) {
+      lastATPoll = Date.now();
+      for (const entry of list.children) if (!entry.hidden) void entry.refreshAT?.();
     }
   };
   scan.addEventListener('click', async () => {
@@ -5600,14 +5605,14 @@ function externalWFCProxyPanel(device, conditionActions, conditionDetails) {
 
   async function poll() {
     const current=iccid;
-    if (!panel.isConnected || !current) return;
+    if (!current || !canPoll(panel, poll)) return;
     try {
-      if (!busy && !document.hidden && !panel.closest('[hidden]')) {
+      if (!busy && !panel.closest('[hidden]')) {
         const live=await request('status');
         if (current===iccid && !busy) renderLive(live);
       }
     } catch {} finally {
-      if (current===iccid && panel.isConnected) timer=setTimeout(poll,3000);
+      if (current===iccid && canPoll(panel, poll)) timer=setTimeout(poll,3000);
     }
   }
 
@@ -6686,10 +6691,10 @@ function sshPanel() {
   const readStatus = registerRefresh(card, () => update());
   const poll = () => {
     clearTimeout(timer);
-    if (!card.isConnected) return;
+    if (!canPoll(card, poll)) return;
     timer = setTimeout(() => {
-      if (!card.isConnected) return;
-      if (document.hidden || busy) poll();
+      if (!canPoll(card, poll)) return;
+      if (busy) poll();
       else void readStatus();
     }, 5000);
   };
@@ -6836,10 +6841,10 @@ function openListPanels() {
   const readStatus = registerRefresh(service, () => update());
   function poll() {
     clearTimeout(timer);
-    if (!service.isConnected) return;
+    if (!canPoll(service, poll)) return;
     timer = setTimeout(() => {
-      if (!service.isConnected) return;
-      if (busy || document.hidden) poll();
+      if (!canPoll(service, poll)) return;
+      if (busy) poll();
       else void readStatus();
     }, data?.update?.running ? 1600 : 5000);
   }
@@ -7357,6 +7362,7 @@ function mountVoLTE(page) {
   let timer;
   let retries = 0;
   let refreshing = false;
+  const retry = () => { if (canPoll(section, retry)) void refresh(); };
   async function refresh(enabled) {
     clearTimeout(timer);
     if (!section.isConnected || refreshing) return;
@@ -7370,11 +7376,11 @@ function mountVoLTE(page) {
       toggle.checked = state.enabled;
       status.textContent = state.imsSMS === true ? 'IMS 短信可用' : state.enabled
         ? '已开启 · IMS 短信尚未就绪' : '已关闭 · 5G SA 下可能无法接收短信';
-      if (state.enabled && state.imsSMS !== true && retries++ < 5) timer = setTimeout(refresh, 4000);
+      if (state.enabled && state.imsSMS !== true && retries++ < 5) timer = setTimeout(retry, 4000);
     } catch (error) {
       toggle.checked = state?.enabled === true;
       status.textContent = error.message;
-      if (!state && retries++ < 5) timer = setTimeout(refresh, 4000);
+      if (!state && retries++ < 5) timer = setTimeout(retry, 4000);
     } finally {
       refreshing = false;
       toggle.disabled = !state;
@@ -7908,9 +7914,9 @@ function mountWifiUplink(page) {
   void refresh();
   if (zte) {
     const update = async () => {
-      if (!card.isConnected || !password) return;
-      if (!document.hidden && !card.closest('[hidden]')) await refresh();
-      if (card.isConnected && password) setTimeout(update, 15000);
+      if (!password || !canPoll(card, update)) return;
+      if (!card.closest('[hidden]')) await refresh();
+      if (password && canPoll(card, update)) setTimeout(update, 15000);
     };
     setTimeout(update, 15000);
   }
@@ -8599,15 +8605,16 @@ function mountTailscale(page) {
   const updateButton = actionButton('检查更新');
   const updateOutput = document.createElement('output');
   let updateTimer;
+  const pollUpdate = async () => {
+    if (!canPoll(card, pollUpdate)) return;
+    try { showUpdate((await (await post('tailscale')).json()).update); }
+    catch (error) { updateOutput.textContent = error.message; updateButton.disabled = false; }
+  };
   const showUpdate = state => {
     clearTimeout(updateTimer);
     updateOutput.textContent = state?.message || '更新来源 pkgs.tailscale.com';
     updateButton.disabled = !!state?.running;
-    if (state?.running) updateTimer = setTimeout(async () => {
-      if (!card.isConnected) return;
-      try { showUpdate((await (await post('tailscale')).json()).update); }
-      catch (error) { updateOutput.textContent = error.message; updateButton.disabled = false; }
-    }, 1500);
+    if (state?.running && canPoll(card, pollUpdate)) updateTimer = setTimeout(pollUpdate, 1500);
   };
   updateButton.addEventListener('click', async () => {
     try { showUpdate(await (await post('tailscale', { action: 'update' })).json()); }
@@ -9224,6 +9231,13 @@ app.addEventListener('keydown', event => {
 document.addEventListener('visibilitychange', () => {
   setSampling();
   queueHeader(0);
+  if (document.hidden) return;
+  for (const node of app.querySelectorAll('[data-paused-poll]')) {
+    const resume = pausedPolls.get(node);
+    pausedPolls.delete(node);
+    delete node.dataset.pausedPoll;
+    void resume?.();
+  }
 });
 window.addEventListener('online', () => {
   if (currentConnectionNotice()) queueHeader(0);
