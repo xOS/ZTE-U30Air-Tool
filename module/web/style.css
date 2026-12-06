@@ -1307,14 +1307,13 @@ html, body { background: var(--canvas); }
   display: grid;
   gap: var(--overview-gap);
 }
-.zte-overview-quick, .zte-overview-details, .zte-overview-stack,
+.zte-overview-quick, .zte-overview-details,
 .zte-overview-connectivity, .zte-overview-primary, .zte-overview-secondary {
   display: grid;
   min-width: 0;
   gap: var(--overview-gap);
 }
 .zte-overview-quick { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.zte-overview-stack { grid-template-rows: minmax(min-content, 1fr) auto; }
 .zte-overview-connectivity { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .zte-overview-primary, .zte-overview-secondary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 @container (max-width: 730px) {
@@ -1342,18 +1341,16 @@ html, body { background: var(--canvas); }
 }
 .zte-live-card:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .zte-live-card small { color: var(--muted); font-size: 11px; }
-:is(.zte-overview-quick > .zte-live-card, .zte-overview-stack > [data-live-card="clients"]) {
+.zte-overview-quick > .zte-live-card {
   justify-content: space-between;
   gap: 6px;
   padding: 10px 11px;
 }
 .zte-overview-connectivity > .zte-live-card, .zte-overview-primary > [data-live-card="cpu"] { justify-content: space-between; }
-.zte-overview-stack .zte-traffic-total { margin-block-start: auto; }
 .zte-overview-quick .zte-live-title { gap: 5px; font-size: 13px; }
 .zte-overview-quick .zte-live-icon { width: 20px; height: 20px; }
 .zte-overview-quick .zte-live-icon .icon { width: 18px; height: 18px; }
 .zte-overview-quick .zte-card-arrow { width: auto; min-width: 12px; height: 20px; }
-.zte-overview-stack [data-live-card="clients"] .zte-metric strong { font-size: 24px; }
 .zte-overview-quick > :is([data-live-card="uptime"], [data-live-card="speed"]) {
   container: overview-reading / inline-size;
   gap: 4px;
@@ -2435,38 +2432,6 @@ aside > #zte-wifi-qr {
   line-height: 1.25;
   text-align: center;
 }
-#app :is(.sms-filters, .zte-network-status-tabs, .zte-call-tabs, .zte-line-tabs, nav.segmented:has(> [data-action^="adv:group:"])) {
-  padding: 4px;
-  gap: 4px;
-  background: #eff6ff;
-  border-color: #e0ecf9;
-}
-#app :is(.sms-filters, .zte-network-status-tabs, .zte-call-tabs, .zte-line-tabs, nav.segmented:has(> [data-action^="adv:group:"])) > .segment {
-  min-inline-size: 0;
-  padding-inline: 8px;
-  background: transparent;
-  color: #44566c;
-  border: 0;
-  box-shadow: none;
-  font-size: 14px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-#app :is(.sms-filters, .zte-network-status-tabs, .zte-call-tabs, .zte-line-tabs, nav.segmented:has(> [data-action^="adv:group:"])) > .segment[aria-pressed="true"] {
-  background: #dbeeff;
-  color: #14567d;
-  border-color: #b7d6ef;
-  font-weight: 700;
-}
-#app :is(.sms-filters, .zte-network-status-tabs, .zte-call-tabs, .zte-line-tabs, nav.segmented:has(> [data-action^="adv:group:"])) > .segment:focus-visible {
-  outline: 2px solid #14567d;
-  outline-offset: 1px;
-}
-
-@media (max-width: 430px) {
-  #app nav.segmented.zte-call-tabs > .segment { font-size: 13px; padding-inline: 3px; }
-}
-
 #app:not(:has(.zte-live-dashboard)) .page-heading h1 + p,
 #app .login-card h1 + p {
   display: none;
@@ -3127,6 +3092,7 @@ aside > #zte-wifi-qr {
 .zte-external-devices:not(:empty) { display: grid; gap: 12px; margin-block-start: 12px; }
 .zte-external-device {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-inline-size: 0;
   gap: 8px;
   padding-block-start: 12px;
@@ -3214,9 +3180,9 @@ aside > #zte-wifi-qr {
   transform: translateY(-1px) rotate(-45deg);
 }
 .zte-device-filter input:focus-visible { outline: 2px solid #14567d; outline-offset: 2px; }
-.zte-device-rail > output, .zte-device-filter, .zte-device-empty, .zte-device-header small,
+.zte-device-list-body > output, .zte-device-filter, .zte-device-empty, .zte-device-header small,
 .zte-device-feedback { color: var(--muted); font-size: 12px; }
-.zte-device-rail > output:empty { display: none; }
+.zte-device-list-body > output:empty { display: none; }
 .zte-device-choices {
   display: grid;
   gap: 8px;
@@ -3331,11 +3297,6 @@ aside > #zte-wifi-qr {
 @container (max-width: 590px) {
   .zte-device-workspace :is(.zte-device-rail,.zte-external-device) { padding: 12px; }
   .zte-device-facts { grid-template-columns: minmax(0, 1fr); }
-  #app .zte-device-workspace-tabs:has(> .segment:nth-child(5)) {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    border-radius: 18px;
-  }
 }
 
 .zte-settings-facts > :last-child { grid-column: auto; }

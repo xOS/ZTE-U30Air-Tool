@@ -1049,24 +1049,29 @@ function moduleShortcuts(container, style, names) {
 }
 
 let activeSidebar;
-let sidebarScroll = 0;
+let sidebarScrollTop = 0;
+let sidebarScrollLeft = 0;
 let sidebarFocus;
 
 function rememberSidebarScroll() {
-  if (activeSidebar?.isConnected && activeSidebar.clientHeight) sidebarScroll = activeSidebar.scrollTop;
+  if (activeSidebar?.isConnected && activeSidebar.clientHeight) {
+    sidebarScrollTop = activeSidebar.scrollTop;
+    sidebarScrollLeft = activeSidebar.scrollLeft;
+  }
 }
 
 function restoreSidebar(sidebar) {
   if (sidebar === activeSidebar) return;
   activeSidebar = sidebar;
   if (!sidebar) {
-    sidebarScroll = 0;
+    sidebarScrollTop = sidebarScrollLeft = 0;
     sidebarFocus = undefined;
     return;
   }
   // The legacy renderer replaces the entire sidebar on some routes.
   // Restore after the custom navigation groups are present.
-  sidebar.scrollTop = sidebarScroll;
+  sidebar.scrollTop = sidebarScrollTop;
+  sidebar.scrollLeft = sidebarScrollLeft;
   if (sidebarFocus && !sidebarFocus.isConnected && document.activeElement === document.body) {
     const attribute = sidebarFocus.hasAttribute('data-module') ? 'data-module' : 'data-action';
     const id = CSS.escape(sidebarFocus.getAttribute(attribute));
@@ -1133,6 +1138,15 @@ function groupNavigation() {
   for (const item of app.querySelectorAll(native + '.active, .more-card' + native + '.selected')) {
     if (current === 'network-settings') item.removeAttribute('aria-current');
     else if (location.hash === '#more') item.setAttribute('aria-current', 'page');
+  }
+  if (sidebar && !sidebar.querySelector('.zte-sidebar-more')) {
+    const more = document.createElement('button');
+    more.className = 'nav-item zte-sidebar-more';
+    more.type = 'button';
+    more.setAttribute('aria-haspopup', 'dialog');
+    more.innerHTML = glyph('openlist') + '<span>更多</span>';
+    more.addEventListener('click', () => app.querySelector('#more-button')?.click());
+    sidebar.insertBefore(more, sidebar.querySelector('footer'));
   }
   restoreSidebar(sidebar);
 }
@@ -1330,7 +1344,9 @@ function mountLive(root) {
       '<span class="zte-rate-grid">' + rate('download', '下载', 'down') + rate('upload', '上传', 'up') + '</span>', 'diagnostics') +
     liveCard('hardware', 'load', '系统负载',
       '<span class="zte-load-summary" title="Linux 平均负载包含可运行任务和不可中断等待任务。等于在线核心数时圆环走半圈。">' +
-      loadPeriods.map(minutes => meter('load-' + minutes, minutes + ' 分钟')).join('') + '</span>');
+      loadPeriods.map(minutes => meter('load-' + minutes, minutes + ' 分钟')).join('') + '</span>') +
+    liveCard('nav:devices', 'clients', '在线设备',
+      '<span class="zte-metric"><strong data-reading="clients">—</strong><small data-reading="clientsSource">台 · Wi-Fi 热点</small></span>');
   const connectivity =
     liveCard('nav:wifi', 'wifi', 'Wi‑Fi',
       '<span class="zte-wifi-summary" data-wifi-role="hotspot" hidden><span class="zte-wifi-identity"><small>热点已开启</small>' +
@@ -1362,9 +1378,7 @@ function mountLive(root) {
       '<span class="zte-overview-readings zte-battery-readings">' + reading('power', '充电状态') + reading('powerSource', '供电来源') +
       reading('batteryVoltage', '电池电压') + reading('batteryCurrent', '电池电流') + reading('chargingTime', '充电时长') +
       reading('chargeTarget', '充电目标') + reading('batteryCycles', '等效充电循环') + reading('batteryHealth', '电池健康') + '</span>') +
-    '<div class="zte-overview-stack">' + liveCard('traffic', 'traffic', '流量用量', trafficMetrics()) +
-    liveCard('nav:devices', 'clients', '在线设备',
-      '<span class="zte-metric"><strong data-reading="clients">—</strong><small data-reading="clientsSource">台 · Wi-Fi 热点</small></span>') + '</div>' +
+    liveCard('traffic', 'traffic', '流量用量', trafficMetrics()) +
     liveCard('hardware', 'cpu', 'CPU 详情',
       '<span class="zte-chart-row">' + meter('cpu', 'CPU 占用') + meter('cpu-temperature', 'CPU 温度') + '</span>' +
       '<span class="zte-chip-row"><small data-reading="cpuOnline" hidden></small><small data-reading="cpuClock0" hidden></small>' +
@@ -1380,10 +1394,10 @@ function mountLive(root) {
       '</span><small data-reading="cellUnavailable" hidden></small>', 'mobile');
   const interfaces = liveCard('network-status', 'interfaces', '网络接口',
       '<span class="zte-overview-interfaces" data-monitor-rows="overview-interfaces"></span><small data-reading="interfaceSummary" hidden></small>');
-  root.innerHTML = '<div class="zte-overview-quick">' + quick + '</div><div class="zte-overview-details">' +
+  root.innerHTML = '<div class="zte-overview-quick">' + quick + '</div><section class="panel zte-overview-details"><h2>运行状态</h2>' +
     '<div class="zte-overview-connectivity">' + connectivity + '</div>' +
     '<div class="zte-overview-primary">' + powerTrafficAndCPU + '</div>' +
-    '<div class="zte-overview-secondary">' + resources + baseStation + interfaces + '</div></div>';
+    '<div class="zte-overview-secondary">' + resources + baseStation + interfaces + '</div></section>';
   if (zte) mountOverviewPower(root);
 }
 
@@ -1863,7 +1877,7 @@ function wifiBand(frequency) {
 function uplinkMeasurements(state) {
   return Object.entries({
     band:wifiBand(state.frequency), standard:state.standard, frequency:number(state.frequency, ' MHz'),
-    signal:number(state.rssi, ' dBm'), speed:number(state.linkSpeed, ' Mbps'), ip:state.ip,
+    signal:number(state.rssi, ' dBm'), speed:Number.isFinite(state.linkSpeed) && state.linkSpeed >= 0 ? formatNetworkRate(state.linkSpeed * 1000) : '', ip:state.ip,
   }).filter(([,value]) => value);
 }
 
@@ -2300,7 +2314,7 @@ function render() {
       item.channel == null ? '' : 'ARFCN ' + item.channel, item.rsrp == null ? '' : item.rsrp + ' dBm']
       .filter(Boolean).join(' ')).join(' · ') || (Array.isArray(radio.modemNeighbors) ? '未检测到' : '')],
     ['活动 APN', radio.c_apn], ['蜂窝 IPv4', radio.wan_ipv4], ['蜂窝 IPv6', radio.wan_ipv6],
-    ['下载 / 上传速率', radio.dds != null && radio.uds != null ? radio.dds + ' / ' + radio.uds + ' kbps' : ''],
+    ['下载 / 上传速率', radio.dds != null && radio.uds != null ? [radio.dds, radio.uds].map(rate => formatNetworkRate(Number(rate))).join(' / ') : ''],
   ]);
   rows('interfaces', interfaces.length ? interfaces.map(iface =>
     [iface.name, [iface.addresses.join(', '), iface.rx != null && iface.tx != null ? '收 ' + mib(iface.rx) + ' / 发 ' + mib(iface.tx) : ''].filter(Boolean).join(' · ')]) : [['网络接口', '']]);
@@ -2371,11 +2385,13 @@ function canSample() {
 }
 
 function formatNetworkRate(rate, compact = false) {
-  if (!Number.isFinite(rate)) return '—';
-  const [value, unit, precision] = rate >= 1e6 ? [rate / 1e6, 'Gbps', 2] : rate >= 1000 ? [rate / 1000, 'Mbps', 2]
-    : rate > 0 && rate < 1 ? [rate * 1000, 'bps', 0] : [rate, 'kbps', rate >= 10 || rate === 0 ? 0 : 1];
-  const digits = value.toFixed(precision);
-  return compact ? Number(digits) + unit : digits + ' ' + unit;
+  if (!Number.isFinite(rate) || rate < 0) return '—';
+  // Modem and traffic measurements use decimal kilobits per second.
+  const bytesPerSecond = rate * 125;
+  const [value, unit] = bytesPerSecond >= 1e9 ? [bytesPerSecond / 1e9, 'GB/s']
+    : bytesPerSecond >= 1e6 ? [bytesPerSecond / 1e6, 'MB/s']
+    : bytesPerSecond >= 1e3 ? [bytesPerSecond / 1e3, 'KB/s'] : [bytesPerSecond, 'B/s'];
+  return Number(value.toFixed(2)) + (compact ? '' : ' ') + unit;
 }
 
 function renderNetworkRates(source, rates = {}) {
@@ -2539,6 +2555,39 @@ function syncSettingsPage(page, name) {
   if (heading && heading.textContent !== title) heading.textContent = title;
 }
 
+const adminTabs = new Map();
+
+function syncAdminControls() {
+  const refresh = app.querySelector('.page-heading button.refresh');
+  if (refresh && !refresh.querySelector('.zte-refresh-label')) {
+    const label = document.createElement('span');
+    label.className = 'zte-refresh-label';
+    label.textContent = '刷新';
+    refresh.append(label);
+  }
+  const groups = new Set(app.querySelectorAll('.segmented, .sms-filters'));
+  for (const [group, disconnect] of adminTabs) {
+    if (groups.has(group)) continue;
+    disconnect();
+    adminTabs.delete(group);
+  }
+  for (const group of groups) {
+    if (adminTabs.has(group)) continue;
+    const position = () => {
+      const active = group.querySelector(':scope > .segment:is(.active, [aria-pressed="true"], [aria-selected="true"])');
+      group.style.setProperty('--tab-slider-left', (active?.offsetLeft || 0) + 'px');
+      group.style.setProperty('--tab-slider-width', (active?.offsetWidth || 0) + 'px');
+    };
+    const changes = new MutationObserver(position);
+    changes.observe(group, {subtree:true, childList:true, attributes:true,
+      attributeFilter:['class', 'hidden', 'aria-pressed', 'aria-selected']});
+    const sizes = new ResizeObserver(position);
+    sizes.observe(group);
+    adminTabs.set(group, () => {changes.disconnect(); sizes.disconnect();});
+    position();
+  }
+}
+
 function sync() {
   if (password === sessionMarker && !signingOut) rememberSession();
   barkForm();
@@ -2642,6 +2691,7 @@ function sync() {
     telemetry = undefined;
   }
   refreshSymbols();
+  syncAdminControls();
   setSampling();
 }
 
@@ -3506,7 +3556,24 @@ function externalUSBPanel() {
   rail.className='panel zte-device-rail';
   const railTitle=document.createElement('h3');
   railTitle.className='zte-section-title';
-  railTitle.textContent='设备列表';
+  const toggleList = actionButton('设备列表');
+  toggleList.className = 'zte-device-list-toggle';
+  toggleList.setAttribute('aria-controls', 'zte-device-list-body');
+  const marker = document.createElement('span');
+  marker.className = 'zte-disclosure-chevron';
+  marker.setAttribute('aria-hidden', 'true');
+  toggleList.append(marker);
+  railTitle.append(toggleList);
+  const railBody = document.createElement('div');
+  railBody.id = 'zte-device-list-body';
+  railBody.className = 'zte-device-list-body';
+  try {railBody.hidden = sessionStorage.getItem('zte-device-list-collapsed') === 'true';} catch {}
+  toggleList.setAttribute('aria-expanded', String(!railBody.hidden));
+  toggleList.addEventListener('click', () => {
+    railBody.hidden = !railBody.hidden;
+    toggleList.setAttribute('aria-expanded', String(!railBody.hidden));
+    try {sessionStorage.setItem('zte-device-list-collapsed', String(railBody.hidden));} catch {}
+  });
   const search=document.createElement('input');
   search.type='search';
   search.placeholder='搜索设备、接口';
@@ -3523,7 +3590,7 @@ function externalUSBPanel() {
   status.textContent = '正在读取 USB 状态';
   const scanResult = document.createElement('output');
   scanResult.setAttribute('aria-live', 'polite');
-  railHeader.append(railTitle,scan);
+  railHeader.append(railTitle);
   const filters=document.createElement('div');
   filters.className='zte-device-filters';
   const searchField=document.createElement('label');
@@ -3552,7 +3619,8 @@ function externalUSBPanel() {
   }
   search.addEventListener('input',filterDevices);
   onlineOnly.addEventListener('change',filterDevices);
-  rail.append(railHeader,filters,chooser,noMatches,status,scanResult);
+  railBody.append(scan,filters,chooser,noMatches,status,scanResult);
+  rail.append(railHeader,railBody);
   workspace.append(rail,list);
   content.append(workspace);
 
@@ -5075,14 +5143,14 @@ function renderESIMDirectory(container, inventory, sim, selectedEID, selectedICC
     list.hidden = !selectedICCID;
     const data=card.details || {}, resource=data.extCardResource || {};
     const rows=card.profiles || [];
-    const bytes=n=>Number.isSafeInteger(n) && n>=0 ? n.toLocaleString()+' B' : '';
+    const kilobytes = n => Number.isSafeInteger(n) && n >= 0 ? (n / 1024).toLocaleString(undefined, {maximumFractionDigits:3}) + ' KB' : '';
     facts(info,[['EID',card.eid,true],['管理 AID',card.aid,true],
       ['状态',card.eid===inventory.activeEid?'当前使用':undefined],
       ['Profile 数量',Array.isArray(card.profiles)?rows.length:undefined],
       ['芯片平台',data.platformLabel],['芯片类别',data.euiccCategory],['芯片固件',data.euiccFirmwareVer],
       ['Profile 规范版本',data.profileVersion],['规范版本号（SVN）',data.svn],['GlobalPlatform',data.globalplatformVersion],
-      ['已安装应用数',resource.installedApplication],['剩余非易失存储',bytes(resource.freeNonVolatileMemory)],
-      ['剩余易失存储',bytes(resource.freeVolatileMemory)],['SAS 认证号',data.sasAcreditationNumber],
+      ['已安装应用数',resource.installedApplication],['剩余非易失存储',kilobytes(resource.freeNonVolatileMemory)],
+      ['剩余易失存储',kilobytes(resource.freeVolatileMemory)],['SAS 认证号',data.sasAcreditationNumber],
       ['默认 SM-DP+',data.defaultDpAddress],['根 SM-DS',data.rootDsAddress],
       ['RSP 能力',data.rspCapability?.join('、')],['UICC 能力',data.uiccCapability?.join('、')]]);
     setText(note,card.error || '');

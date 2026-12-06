@@ -1,0 +1,560 @@
+/* ServerStatus frontend admin layout, surfaces and control palette.
+   Adapted to the existing console nodes so their handlers and state stay attached. */
+:root {
+  color-scheme: light;
+  --admin-background: #f3f6fa;
+  --admin-ink: rgba(0, 0, 0, .86);
+  --admin-muted: rgba(0, 0, 0, .54);
+  --admin-line: rgba(34, 36, 38, .12);
+  --admin-blue: #03a9f4;
+  --admin-green: var(--green);
+  --admin-orange: #f2711c;
+  --admin-red: #f44336;
+  --admin-violet: #6435c9;
+  --admin-shadow: 0 6px 18px rgba(15, 23, 42, .08);
+  --admin-panel: linear-gradient(180deg, rgba(255, 255, 255, .82), rgba(255, 255, 255, .64)), rgba(255, 255, 255, .78);
+  --admin-chrome-inset: 8px;
+  --card: rgba(255, 255, 255, .90);
+  --card-border: rgba(255, 255, 255, .72);
+  --surface: #fff;
+  --surface-low: #f3f6fa;
+  --ink: var(--admin-ink);
+  --muted: var(--admin-muted);
+  --primary: #2185d0;
+  --error: var(--admin-red);
+  --outline-variant: rgba(34, 36, 38, .10);
+  --menu-shadow: 0 18px 50px rgba(15, 23, 42, .18);
+  --action-accent: var(--admin-blue);
+  font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+  color: var(--admin-ink);
+  background: var(--admin-background);
+}
+body { background: var(--admin-background); color: var(--admin-ink); font-size: 13px; }
+html:has(#app > .topbar) { scroll-padding-top: 76px; }
+
+#app:has(> .topbar) {
+  --admin-sidebar-width: 146px;
+  --admin-main-max: 1240px;
+  --admin-shell-gutter: 16px;
+  --admin-layout-gap: 16px;
+  display: grid;
+  grid-template-columns: var(--admin-sidebar-width) minmax(0, min(var(--admin-main-max),
+    calc(100% - var(--admin-sidebar-width) - var(--admin-layout-gap))));
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-areas: "side header" "side main";
+  align-items: start;
+  justify-content: center;
+  column-gap: var(--admin-layout-gap);
+  min-height: 100vh;
+  padding: var(--admin-chrome-inset) var(--admin-shell-gutter);
+  background: var(--admin-background);
+  color: var(--admin-ink);
+}
+#app > :is(.topbar, .sidebar) {
+  position: sticky;
+  inset: auto;
+  top: var(--admin-chrome-inset);
+  margin: 0;
+  border: 1px solid rgba(255, 255, 255, .68);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .74);
+  box-shadow: 0 4px 18px rgba(15, 23, 42, .05);
+  backdrop-filter: saturate(150%) blur(12px);
+  -webkit-backdrop-filter: saturate(150%) blur(12px);
+}
+#app > .topbar {
+  grid-area: header;
+  z-index: 105;
+  width: 100%;
+  min-height: 58px;
+}
+#app > .topbar > div {
+  min-height: 56px;
+  padding: 10px 12px;
+  align-items: start;
+}
+#app .topbar .brand {
+  display: grid;
+  grid-template-columns: 30px minmax(0, auto);
+  grid-template-areas: "logo name" "logo sub";
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 2px;
+  min-height: 36px;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: normal;
+  line-height: 1.1;
+}
+#app .topbar .brand > .brand-mark { grid-area: logo; background: transparent; }
+#app .topbar .brand > span:not(.brand-mark) {
+  grid-area: name;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#app .topbar .brand::after {
+  grid-area: sub;
+  content: "管理后台";
+  color: rgba(0, 0, 0, .48);
+  font-size: 11px;
+  line-height: 1.1;
+}
+#app > .topbar .header-actions {
+  width: max-content;
+  padding: 2px;
+  gap: 2px;
+  border: 1px solid rgba(255, 255, 255, .7);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .74);
+  box-shadow: 0 4px 18px rgba(15, 23, 42, .08);
+  backdrop-filter: blur(10px);
+}
+#app .topbar .header-actions :is(.icon-button, #header-battery[data-jump]) {
+  width: 30px;
+  height: 28px;
+  min-width: 30px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
+}
+#app .header-actions [data-action="nav:sms"] > svg { color: var(--glyph-amber); }
+#app .header-actions [data-action="logout"] > svg { color: var(--admin-red); }
+
+#app > .sidebar {
+  display: flex;
+  grid-area: side;
+  z-index: 40;
+  width: 100%;
+  min-width: 0;
+  height: calc(100vh - var(--admin-chrome-inset) * 2);
+  height: calc(100dvh - var(--admin-chrome-inset) * 2);
+  padding: 12px 10px;
+  gap: 4px;
+  overflow: auto;
+  background: rgba(255, 255, 255, .78);
+  box-shadow: 0 4px 18px rgba(15, 23, 42, .06);
+}
+#app > .sidebar .zte-nav-group { display: contents; }
+#app > .sidebar :is(.zte-nav-label, footer) { display: none; }
+#app > .sidebar .nav-item {
+  display: flex;
+  flex: none;
+  justify-content: flex-start;
+  align-items: center;
+  width: 100%;
+  min-height: 34px;
+  margin: 0;
+  padding: 8px 10px;
+  gap: 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(0, 0, 0, .64);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+#app > .sidebar .nav-item > :is(.icon, .zte-glyph) {
+  flex: none;
+  width: 21px;
+  height: 21px;
+  stroke-width: 2;
+}
+@media (min-width: 768px) {
+  #app > .sidebar .nav-item > :is(.icon, .zte-glyph) { padding: 1px; }
+}
+#app > .sidebar .zte-sidebar-more { display: none; }
+#app > .sidebar .nav-item > span { overflow: hidden; text-overflow: ellipsis; }
+#app > .sidebar .nav-item:is(:hover, [aria-current="page"]),
+#app:not([data-module-page]) > .sidebar .nav-item.active {
+  border-radius: 999px;
+  color: rgba(0, 0, 0, .88);
+  background: rgba(255, 255, 255, .82);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, .06);
+}
+#app > .sidebar .nav-item[data-action="nav:overview"] { --glyph: var(--admin-blue); }
+#app > .sidebar :is([data-action="nav:wifi"], [data-action="nav:forward"]) { --glyph: var(--admin-green); }
+#app > .sidebar :is([data-module="traffic"], [data-module="hardware"], [data-module="indicators"]) { --glyph: #f88400; }
+#app > .sidebar :is([data-module="hosts"], [data-module="ssh"], [data-module="tail-net"]) { --glyph: var(--admin-violet); }
+#app > .sidebar :is([data-action="nav:sms"], [data-module="calls"]) { --glyph: var(--admin-red); }
+
+#app > .main {
+  display: flex;
+  flex-direction: column;
+  grid-area: main;
+  align-self: stretch;
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 16px 0 0;
+}
+#app > .main > #page-content { flex: 1 0 auto; min-width: 0; }
+#app > .main > .page-footer {
+  position: static;
+  min-height: 42px;
+  margin: 16px 0 0;
+  padding: 10px 15px;
+  border: 1px solid rgba(255, 255, 255, .7);
+  border-radius: 12px;
+  color: rgba(0, 0, 0, .7);
+  background: rgba(255, 255, 255, .7);
+  box-shadow: 0 -4px 20px rgba(0, 0, 0, .06);
+  backdrop-filter: blur(10px);
+  font-size: 12px;
+  font-weight: 700;
+}
+#app > .main > .page-footer:empty { display: none; }
+#app > .main > #notice { left: 16px; right: 16px; bottom: 62px; }
+
+#app .page-heading {
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+#app .page-heading h1 { font-size: 20px; line-height: 1.25; font-weight: 700; letter-spacing: normal; }
+#app .page-heading p { margin: 3px 0 0; font-size: 12px; font-weight: 600; color: var(--admin-muted); }
+#app :is(.page-heading h1, .zte-section-title:is(h2))::before { content: none; }
+#app .zte-section-title { font-size: 17px; line-height: 1.25; font-weight: 700; }
+#app .page-heading .refresh {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  flex: 0 0 auto;
+  width: max-content;
+  min-width: 64px;
+  height: 32px;
+  min-height: 32px;
+  margin: 0;
+  padding: 0 9px;
+  gap: 6px;
+  border: 1px solid var(--admin-line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .5);
+  color: rgba(0, 0, 0, .7);
+}
+#app .page-heading .refresh > svg { display: block; flex: none; width: 15px; height: 15px; color: var(--admin-blue); }
+#app .page-heading .refresh::after { content: none; }
+.zte-refresh-label { display: block; flex: none; font-size: 13px; font-weight: 700; line-height: 1; white-space: nowrap; }
+
+#app :is(.panel, .zte-fact-surface) {
+  border: 1px solid rgba(255, 255, 255, .72);
+  border-radius: 10px;
+  background: var(--admin-panel);
+  box-shadow: var(--admin-shadow);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+#app :is(.zte-euicc-directory section, .zte-wfc-diagnostics, .zte-wfc-stages > section) {
+  border: 1px solid rgba(34, 36, 38, .08);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .55);
+}
+#app :is(.button, .text-button, button[type="submit"]):not(.select-trigger, .choice-option) {
+  width: auto;
+  min-width: 60px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--admin-line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .82);
+  color: rgba(0, 0, 0, .7);
+  box-shadow: none;
+  font-weight: 700;
+}
+#app :is(.button.primary, button[type="submit"]):not(:disabled) {
+  border-color: rgba(3, 169, 244, .34);
+  background: var(--admin-blue);
+  color: #fff;
+}
+#app .button.danger:not(:disabled) { border-color: rgba(244, 67, 54, .24); background: var(--admin-red); color: #fff; }
+#app :is(.button, button[type="submit"]):disabled { opacity: .72; color: var(--admin-muted); }
+#app :is(input, select, textarea):not([type="checkbox"], [type="radio"], [type="range"], [type="hidden"], [type="file"]),
+#app button.select-trigger,
+#app .search-input {
+  border: 1px solid rgba(34, 36, 38, .13);
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, .86);
+  color: rgba(0, 0, 0, .82);
+  box-shadow: none;
+}
+#app :is(.field, .password-field) :is(input, select):not([type="checkbox"], [type="radio"], [type="range"], [type="hidden"]),
+#app .select-trigger { min-height: 34px; }
+#app :is(.field, .password-field) :is(input, select, textarea):focus-visible,
+#app .select-trigger:focus-visible {
+  border-color: rgba(3, 169, 244, .52);
+  box-shadow: 0 0 0 3px rgba(3, 169, 244, .12);
+}
+#app :is(textarea, .field > textarea) { border-radius: 24px; }
+#app input[type="file"]::file-selector-button { border-radius: 999px; }
+#app :is(.select-trigger, .segment, .choice-option, .zte-dial-keys button) { border-radius: 999px; }
+#app .field > span:first-child { color: rgba(0, 0, 0, .68); font-size: 12px; font-weight: 700; }
+#app button.select-trigger { justify-content: space-between; background-image: none; }
+#app button.select-trigger:disabled { background-color: var(--surface-low); color: var(--admin-muted); }
+#app .zte-picker-list {
+  border: 1px solid var(--admin-line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .98);
+  box-shadow: var(--admin-shadow);
+}
+#app .choice-option[aria-selected="true"] {
+  background: rgba(3, 169, 244, .11);
+  color: #17618b;
+}
+
+/* ServerStatus public tabs-wrapper, with the slider rendered without changing
+   the parent of existing tab buttons or their native click handlers. */
+#app :is(.segmented, .sms-filters) {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  justify-self: start;
+  gap: 0;
+  width: max-content;
+  max-width: 100%;
+  min-width: 0;
+  margin-inline: 0 auto;
+  padding: 5px 3px;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: none;
+  white-space: nowrap;
+  border: 1px solid var(--card-border);
+  border-radius: 22px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .72), rgba(255, 255, 255, .5)), rgba(255, 255, 255, .85);
+  box-shadow: var(--admin-shadow);
+  backdrop-filter: saturate(165%) blur(16px);
+  -webkit-backdrop-filter: saturate(165%) blur(16px);
+}
+#app :is(.segmented, .sms-filters)::-webkit-scrollbar { display: none; }
+#app :is(.segmented, .sms-filters)::before {
+  position: absolute;
+  z-index: 1;
+  top: 5px;
+  bottom: 5px;
+  left: var(--tab-slider-left, 0);
+  width: var(--tab-slider-width, 0);
+  border-radius: 17px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .8), rgba(255, 255, 255, .58)), var(--card);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, .08);
+  content: "";
+  pointer-events: none;
+  transition: left .3s ease, width .3s ease;
+}
+#app :is(.segmented, .sms-filters) > .segment {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  gap: 4px;
+  width: auto;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  margin: 0 3px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 17px;
+  background: transparent;
+  box-shadow: none;
+  color: #777;
+  font-size: 15px;
+  font-weight: 400;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+#app :is(.segmented, .sms-filters) > .segment:is(.active, [aria-selected="true"], [aria-pressed="true"]) {
+  color: #333;
+  font-weight: 700;
+}
+#app :is(.segmented, .sms-filters) > .segment:hover { color: #333; }
+#app :is(.segmented, .sms-filters) > .segment:focus-visible { outline-offset: -2px; }
+@media (prefers-reduced-motion: reduce) {
+  #app :is(.segmented, .sms-filters)::before { transition: none; }
+}
+
+#app .switch input:checked + span { background: var(--green); }
+
+#app #page-content :is(.form-panel, .info-panel, .status-panel, .sms-panel, .devices-panel) {
+  padding: 14px;
+}
+#app form[data-submit="save-wifi"] > :is(.field, .password-field) { margin-block: 10px; }
+#app form[data-submit="save-wifi"] .password-field > .field { margin-block: 0; }
+#app form[data-submit="save-wifi"] .field > span { margin-block-end: 5px; }
+#app #page-content :is(.section-head, .zte-device-header, .zte-call-toolbar) {
+  row-gap: 10px;
+}
+#app #page-content :is(.section-head, .zte-device-header) :is(h2, h3) {
+  margin-block: 0;
+  font-size: 17px;
+  line-height: 1.25;
+}
+#app #page-content :is(.advanced-stack, .zte-module-layout, .zte-device-facts) {
+  gap: 12px;
+}
+#app #page-content :is(.list-row, .config-row, .zte-call-item) {
+  min-width: 0;
+  border-color: rgba(34, 36, 38, .08);
+}
+#app #page-content :is(.sms-card, .device-row.client-card, .config-row) {
+  border: 1px solid rgba(34, 36, 38, .08);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .62);
+  box-shadow: none;
+}
+#app #page-content .sms-card.unread { border-color: rgba(3, 169, 244, .27); }
+#app #page-content :is(.field-note, .section-description, .hint) { color: var(--admin-muted); }
+#app #page-content :is(output, .field-note, .config-row strong) { overflow-wrap: anywhere; }
+
+#app .zte-device-manager > .advanced-content.detail-grid { padding-block-start: 12px; }
+.zte-device-list-body { display: grid; gap: 12px; }
+.zte-device-list-body > .button { justify-self: start; }
+.zte-device-list-body > p { margin: 0; }
+.zte-device-list-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 6px 0 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+.zte-device-list-toggle .zte-disclosure-chevron {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.zte-device-list-toggle[aria-expanded="true"] .zte-disclosure-chevron { transform: rotate(225deg); }
+.zte-device-workspace:has(.zte-device-list-toggle[aria-expanded="false"]) {
+  grid-template-columns: minmax(0, 1fr);
+}
+#app .zte-overview-quick { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+#app .zte-overview-quick > .zte-live-card { grid-column: auto; padding: 13px 14px; min-height: 91px; }
+#app .zte-overview-quick .zte-live-title { padding-inline-end: 34px; color: var(--admin-muted); font-size: 12px; font-weight: 700; }
+#app .zte-overview-quick .zte-live-icon {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid rgba(255, 255, 255, .66);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .54);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, .04);
+}
+#app .zte-overview-quick .zte-card-arrow { display: none; }
+#app .zte-overview-quick .zte-uptime { font-size: clamp(16px, 2.2vw, 26px); }
+#app .zte-overview-quick [data-live-card="clients"] .zte-metric strong { font-size: 26px; }
+#app .zte-overview-details { gap: 10px; padding: 14px; }
+#app .zte-overview-details > h2 { margin: 0 0 2px; font-size: 17px; }
+#app .zte-overview-details .zte-live-card {
+  border: 1px solid rgba(34, 36, 38, .08);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .55);
+  box-shadow: none;
+}
+@media (hover: hover) {
+  #app button.zte-live-card:hover { border-color: rgba(3, 169, 244, .22); background: rgba(255, 255, 255, .92); }
+}
+#app .zte-overview-primary > [data-live-card="cpu"] { grid-column: auto; }
+
+#app .login-wrap { min-height: 100svh; }
+#app .login-card { max-width: 420px; padding: 22px; border-radius: 12px; }
+#app .login-card h1 { font-size: 20px; letter-spacing: normal; }
+#app .login-card .button { width: 100%; }
+.zte-confirm-dialog, .zte-phone-dialog {
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, .92);
+  box-shadow: var(--menu-shadow);
+  backdrop-filter: saturate(150%) blur(14px);
+}
+.zte-confirm-dialog::backdrop, .zte-phone-dialog::backdrop { background: rgba(15, 23, 42, .32); }
+.zte-confirm-dialog header h2::before { content: none; }
+
+@media (max-width: 1024px) {
+  #app .zte-overview-quick { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #app .zte-overview-primary > [data-live-card="cpu"] { grid-column: 1 / -1; }
+}
+@media (max-width: 767px) {
+  #app:has(> .topbar) {
+    --admin-shell-gutter: 10px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto minmax(0, 1fr);
+    grid-template-areas: "header" "side" "main";
+    min-height: 100svh;
+    padding-inline: var(--admin-shell-gutter);
+  }
+  #app > .topbar { min-height: 44px; }
+  #app > .topbar > div { min-height: 44px; align-items: center; padding: 8px 10px; }
+  #app .topbar .brand {
+    grid-template-columns: 28px minmax(0, auto) auto;
+    grid-template-areas: "logo name sub";
+    min-height: 36px;
+  }
+  #app > .sidebar {
+    position: relative;
+    top: auto;
+    z-index: 35;
+    flex-direction: row;
+    height: auto;
+    margin-block-start: 8px;
+    padding: 8px 12px;
+    border-radius: 999px;
+    gap: 6px;
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    scrollbar-width: none;
+  }
+  #app > .sidebar .nav-item {
+    width: auto;
+    min-height: 32px;
+    border: 1px solid rgba(255, 255, 255, .58);
+    border-radius: 999px;
+    background: rgba(255, 255, 255, .48);
+  }
+  #app > .sidebar .zte-sidebar-more { display: flex; }
+  #app > .sidebar .nav-item > :is(.icon, .zte-glyph) {
+    flex: none;
+    width: 20px;
+    height: 20px;
+  }
+  #app > .sidebar .nav-item[aria-current="page"],
+  #app:not([data-module-page]) > .sidebar .nav-item.active { background: rgba(255, 255, 255, .92); }
+  #app > .main { padding: 12px 0 0; }
+  #app .zte-overview-details { padding: 10px; }
+}
+@media (max-width: 900px) {
+  #app > :is(.mobile-navigation, .navigation-glass-planes) { display: none; }
+}
+@media (max-width: 650px) {
+  #app .zte-overview-quick > .zte-live-card { min-height: 83px; padding: 9px; }
+  #app .zte-overview-quick .zte-live-icon { top: 8px; right: 8px; width: 24px; height: 24px; }
+  #app .zte-overview-quick .zte-live-title { padding-inline-end: 23px; }
+  #app .zte-overview-quick .zte-gauge { width: clamp(25px, 9vw, 52px); }
+  #app .zte-overview-quick .zte-gauge strong { font-size: 10px; }
+}
+@media (max-width: 420px) {
+  #app .topbar .brand { grid-template-columns: 28px minmax(0, auto); grid-template-areas: "logo name"; }
+  #app .topbar .brand::after { display: none; }
+}
