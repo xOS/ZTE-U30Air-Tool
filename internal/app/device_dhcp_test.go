@@ -112,6 +112,27 @@ func TestClientHostsFile(t *testing.T) {
 	}
 }
 
+func TestClearUnusedReservationsKeepsOnlineAndNamedDevices(t *testing.T) {
+	prefs := map[string]clientPreference{
+		"online":      {Name: "在线设备", FixedIP: "192.168.0.10"},
+		"unresolved":  {FixedIP: "192.168.0.14"},
+		"different":   {Name: "正在使用另一地址", FixedIP: "192.168.0.15"},
+		"ip-in-use":   {Name: "地址仍在用", FixedIP: "192.168.0.11"},
+		"offline":     {Name: "离线设备", FixedIP: "192.168.0.12"},
+		"unnamed":     {FixedIP: "192.168.0.13"},
+		"already-dyn": {Name: "自动分配"},
+	}
+	released := clearUnusedReservations(prefs,
+		map[string]bool{"online": true, "unresolved": true, "different": true},
+		map[string]bool{"online": true, "different": true}, map[string]bool{"192.168.0.10": true, "192.168.0.11": true})
+	if len(released) != 3 || len(prefs) != 6 ||
+		prefs["offline"] != (clientPreference{Name: "离线设备"}) || prefs["unnamed"] != (clientPreference{}) ||
+		prefs["different"] != (clientPreference{Name: "正在使用另一地址"}) || prefs["unresolved"].FixedIP == "" ||
+		prefs["online"].FixedIP == "" || prefs["ip-in-use"].FixedIP == "" || prefs["already-dyn"].Name != "自动分配" {
+		t.Fatalf("unexpected release result: %v, %v", released, prefs)
+	}
+}
+
 func TestZTEOnlineClientAddressesUseBridgeAndLiveLeases(t *testing.T) {
 	const first, second, third = "02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03"
 	neighbors := parseNeighborIPs("192.168.0.20 dev br0 lladdr " + first + " REACHABLE\n" +

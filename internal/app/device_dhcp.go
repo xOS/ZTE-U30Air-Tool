@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/xml"
 	"fmt"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/insomniacslk/dhcp/dhcpv4"
 
 	"local/zte-u30air-tool/internal/moduleinfo"
 	"local/zte-u30air-tool/internal/statefile"
@@ -167,7 +170,80 @@ func (u *webUI) nativeHotspotDHCP(ctx context.Context, password, action string) 
 		return nil, fmt.Errorf("无效的热点 DHCP 操作")
 	}
 	ready, status := reservationStatusOn(ctx, run, zteLAN)
-	return object{"staged": settings.Gateway != "", "active": ready, "status": status}, nil
+	return object{"staged": settings.Gateway != "", "active": ready, "status": status,
+		"canRelease": ready || u.repeater.live.Load() != nil}, nil
+}
+
+func releaseUnusedHotspotLeases(ctx context.Context, keep func(string, string) bool) (released, pending []string) {
+	released, pending = []string{}, []string{}
+	remaining := hotspotLeases()
+	for mac, lease := range remaining {
+		if keep(mac, lease.ip) {
+			delete(remaining, mac)
+		}
+	}
+	if len(remaining) == 0 {
+		return released, pending
+	}
+	subnet, _ := hotspotIPv4(zteLAN)
+	station, _ := openZTEHostapd()
+	if station != nil {
+		defer station.Close()
+	}
+	if subnet != nil && station != nil && zteBindDevice != nil {
+		dialer := net.Dialer{Control: zteBindDevice(zteLAN)}
+		if conn, err := dialer.DialContext(ctx, "udp4", net.JoinHostPort(subnet.IP.String(), "67")); err == nil {
+			defer conn.Close()
+			for attempt := 0; attempt < 3 && len(remaining) > 0 && ctx.Err() == nil; attempt++ {
+				_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+				for mac, lease := range remaining {
+					if ctx.Err() != nil {
+						break
+					}
+					status, err := zteHostapdRequest(ctx, station, "STA "+mac)
+					if err == nil && strings.TrimSpace(status) == "FAIL" && hotspotLeases()[mac] == lease {
+						sendHotspotLeaseRelease(conn, subnet, mac, lease)
+					}
+				}
+				_ = zteWait(ctx, 600*time.Millisecond, func(context.Context) bool {
+					current := hotspotLeases()
+					for mac, lease := range remaining {
+						if current[mac].ip != lease.ip {
+							released = append(released, lease.ip)
+							delete(remaining, mac)
+						}
+					}
+					return len(remaining) == 0
+				})
+			}
+		}
+	}
+	for _, lease := range remaining {
+		pending = append(pending, lease.ip)
+	}
+	return released, pending
+}
+
+// Send the standard local dnsmasq lease release without rewriting its open lease file.
+func sendHotspotLeaseRelease(conn net.Conn, subnet *net.IPNet, mac string, lease hotspotLease) {
+	ip := net.ParseIP(lease.ip)
+	if !subnet.Contains(ip) {
+		return
+	}
+	hw, _ := net.ParseMAC(mac)
+	packet, err := dhcpv4.New(dhcpv4.WithHwAddr(hw), dhcpv4.WithClientIP(ip),
+		dhcpv4.WithMessageType(dhcpv4.MessageTypeRelease), dhcpv4.WithOption(dhcpv4.OptServerIdentifier(subnet.IP)))
+	if err != nil {
+		return
+	}
+	if lease.clientID != "" {
+		id, err := hex.DecodeString(strings.ReplaceAll(lease.clientID, ":", ""))
+		if err != nil || len(id) > 255 {
+			return
+		}
+		packet.UpdateOption(dhcpv4.OptGeneric(dhcpv4.OptionClientIdentifier, id))
+	}
+	_, _ = conn.Write(packet.ToBytes())
 }
 
 func hotspotDHCPRange(gateway, first, last, lease string) (string, error) {

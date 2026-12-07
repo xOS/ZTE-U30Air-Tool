@@ -9045,9 +9045,13 @@ function mountHotspotReservations(devices) {
   section.className = 'advanced-actions';
   section.hidden = true;
   const button = actionButton('启用固定IP');
+  const release = actionButton('释放 IP');
+  release.disabled = true;
   const state = document.createElement('output');
   state.setAttribute('aria-live', 'polite');
-  section.append(button, state);
+  const releaseResult = document.createElement('output');
+  releaseResult.setAttribute('aria-live', 'polite');
+  section.append(button, release, state, releaseResult);
   devices.append(section);
   let current;
   const run = async action => {
@@ -9063,9 +9067,28 @@ function mountHotspotReservations(devices) {
       if (action !== 'status') showSaveResult(state, 'error', error);
     } finally {
       button.disabled = false;
+      release.disabled = current?.canRelease !== true;
+      release.title = release.disabled ? '需要已启用的固定 IP 或 Wi-Fi 中继' : '';
     }
   };
   button.addEventListener('click', () => { if (current) void run(current.staged ? 'cancel' : 'enable'); });
+  release.addEventListener('click', async () => {
+    if (!await confirmAction('解除当前未使用的固定 IP，并回收离线设备的 DHCP 租约？在线设备正在用的地址和已保存的名称会保留。')) return;
+    button.disabled = release.disabled = true;
+    showSaveResult(releaseResult, 'pending', '', '释放');
+    try {
+      const data = await (await post('devices/release-ip', {confirmed:true})).json();
+      const [reservations, leases, pending] = [data.reservations, data.leases, data.pending].map(rows => rows?.length || 0);
+      const summary = [reservations ? '解除固定 ' + reservations + ' 条' : '',
+        leases ? '回收租约 ' + leases + ' 条' : '', pending ? '尚有 ' + pending + ' 条租约未确认释放' : ''].filter(Boolean).join(' · ');
+      showSaveResult(releaseResult, pending ? 'error' : 'success', summary || '当前没有可释放的地址', pending ? '校验' : '释放');
+    } catch (error) {
+      showSaveResult(releaseResult, 'error', error, '释放');
+    } finally {
+      button.disabled = false;
+      release.disabled = current?.canRelease !== true;
+    }
+  });
   void run('status');
 }
 

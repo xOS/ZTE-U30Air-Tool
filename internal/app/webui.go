@@ -435,6 +435,8 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		}
 	case "/v1/devices/config":
 		data, err = u.setClient(r.Context(), password, input)
+	case "/v1/devices/release-ip":
+		data, err = u.releaseUnusedClientIPs(r.Context(), password, input["confirmed"] == true)
 	case "/v1/devices/hotspot-dhcp":
 		data, err = u.nativeHotspotDHCP(r.Context(), password, stockText(input, "action"))
 	case "/v1/device/keys":

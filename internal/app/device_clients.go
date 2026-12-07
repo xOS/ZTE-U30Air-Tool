@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -256,7 +257,10 @@ func parseNeighborIPs(output string) map[string]string {
 	return addresses
 }
 
-type hotspotLease struct{ ip, name string }
+type hotspotLease struct {
+	ip, name, clientID string
+	expires            int64
+}
 
 func hotspotLeases() map[string]hotspotLease {
 	return parseHotspotLeases(statefile.ReadText(hotspotLeaseFile), time.Now().Unix())
@@ -278,7 +282,11 @@ func parseHotspotLeases(input string, now int64) map[string]hotspotLease {
 		if name == "*" {
 			name = ""
 		}
-		leases[mac] = hotspotLease{ip, name}
+		lease := hotspotLease{ip: ip, name: name, expires: expires}
+		if len(fields) > 4 && fields[4] != "*" {
+			lease.clientID = fields[4]
+		}
+		leases[mac] = lease
 	}
 	return leases
 }
@@ -529,6 +537,114 @@ func (u *webUI) setClient(ctx context.Context, password string, input object) (o
 		ready, status = false, "reload"
 	}
 	return object{"preference": next, "reservationsReady": ready, "reservationsStatus": status}, nil
+}
+
+func (u *webUI) releaseUnusedClientIPs(ctx context.Context, password string, confirmed bool) (object, error) {
+	if !confirmed || u.stock.zte == nil {
+		return nil, fmt.Errorf("请先确认释放离线设备的 IP")
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+	defer cancel()
+	c := &u.clients
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ready, _ := u.clientReservationStatus(ctx); !ready {
+		return nil, fmt.Errorf("请先启用热点固定 IP 或连接由控制台管理的 Wi-Fi 中继")
+	}
+	relay := u.repeater.live.Load()
+	online := object{}
+	if err := u.readDeviceLists(ctx, password, online, true); err != nil {
+		return nil, err
+	}
+	var stations map[string]bool
+	var known bool
+	iface := zteLAN
+	if relay == nil {
+		stations, known = zteOnlineStations(ctx)
+	} else {
+		relay.refreshStations(ctx)
+		if snapshot := relay.stations.Load(); snapshot != nil {
+			stations, known = maps.Clone(snapshot.online), true
+		}
+		iface = relay.iface
+	}
+	if !known || u.repeater.live.Load() != relay || ctx.Err() != nil {
+		return nil, fmt.Errorf("在线设备名单暂未稳定，请刷新后再试")
+	}
+	protectedIPs := map[string]bool{}
+	knownIPs := map[string]bool{}
+	protect := func(mac, ip string) {
+		if ip = usableClientIPv4(nil, ip); ip != "" {
+			protectedIPs[ip] = true
+			knownIPs[mac] = true
+		}
+	}
+	for _, item := range asList(online["sta_online"]) {
+		row := asObject(item)
+		mac := normalMAC(stockText(row, "mac"))
+		if mac != "" {
+			stations[mac] = true
+		}
+		protect(mac, stockText(row, "ipv4", "ip"))
+	}
+	for mac, address := range neighborIPs(ctx, iface) {
+		if stations[mac] {
+			protect(mac, address)
+		}
+	}
+	if relay == nil {
+		for mac, lease := range hotspotLeases() {
+			if stations[mac] {
+				protect(mac, lease.ip)
+			}
+		}
+	} else {
+		for mac := range stations {
+			protect(mac, relay.lease(mac).address.String())
+		}
+	}
+	keepLease := func(mac, ip string) bool { return stations[mac] || protectedIPs[ip] }
+	previous := c.read()
+	next := maps.Clone(previous)
+	reservations := clearUnusedReservations(next, stations, knownIPs, protectedIPs)
+	if len(reservations) > 0 {
+		if err := c.write(next); err != nil {
+			return nil, fmt.Errorf("无法保存固定 IP 修改")
+		}
+		if relay == nil && !reloadClientLeases() {
+			if err := c.write(previous); err != nil {
+				return nil, fmt.Errorf("固定 IP 已修改，DHCP 重载和恢复原绑定均失败")
+			}
+			return nil, fmt.Errorf("DHCP 未重新加载，已恢复原绑定")
+		}
+	}
+	released, pending := []string{}, []string{}
+	if relay != nil {
+		relay.setReservations(next)
+		released = relay.releaseUnusedLeases(keepLease)
+	} else {
+		released, pending = releaseUnusedHotspotLeases(ctx, keepLease)
+	}
+	slices.Sort(reservations)
+	slices.Sort(released)
+	slices.Sort(pending)
+	return object{"online": len(stations), "reservations": reservations, "leases": released, "pending": pending}, nil
+}
+
+func clearUnusedReservations(prefs map[string]clientPreference, online, addressed, usedIPs map[string]bool) []string {
+	addresses := []string{}
+	for mac, pref := range prefs {
+		if pref.FixedIP == "" || usedIPs[pref.FixedIP] || online[mac] && !addressed[mac] {
+			continue
+		}
+		addresses = append(addresses, pref.FixedIP)
+		if pref.Name == "" {
+			delete(prefs, mac)
+		} else {
+			prefs[mac] = clientPreference{Name: pref.Name}
+		}
+	}
+	return addresses
 }
 
 func validClientIP(ip netip.Addr, subnet *net.IPNet) bool {

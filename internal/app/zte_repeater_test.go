@@ -164,7 +164,15 @@ func TestZTERepeaterDHCPReplyAndLeaseIsolation(t *testing.T) {
 	if response := exchange(conflict); response.MessageType() != dhcpv4.MessageTypeNak {
 		t.Fatalf("another client's reserved address was accepted: %v", response)
 	}
-
+	keep := discover1.ClientHWAddr.String()
+	released := info.releaseUnusedLeases(func(mac, _ string) bool { return mac == keep })
+	if len(released) != 1 || released[0] != previousIP.String() || info.lease(keep).address == nil {
+		t.Fatalf("unused lease was not released while preserving the online lease: %v", released)
+	}
+	conflict.UpdateOption(dhcpv4.OptRequestedIPAddress(previousIP))
+	if response := exchange(conflict); response.MessageType() != dhcpv4.MessageTypeAck || !response.YourIPAddr.Equal(previousIP) {
+		t.Fatalf("released address was not reusable: %v", response)
+	}
 }
 
 func TestZTERepeaterOnlineDevicesUseAuthorizedStations(t *testing.T) {

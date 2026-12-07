@@ -60,6 +60,7 @@ type zteRepeaterInfo struct {
 	reserved  atomic.Pointer[map[string]netip.Addr]
 	leasesMu  sync.RWMutex
 	leases    map[string]zteDHCPLease
+	leasePool map[string]zteDHCPLease
 }
 
 type zteRelayStations struct {
@@ -1000,7 +1001,6 @@ func zteRelayLeaseAddress(network zteRelayNetwork, leases map[string]zteDHCPLeas
 
 func serveZTERepeaterDHCP(socket net.PacketConn, network zteRelayNetwork, dns []net.IP, info *zteRepeaterInfo) {
 	gateway := net.IP(network.Gateway.Addr().AsSlice())
-	leases := make(map[string]zteDHCPLease)
 	buffer := make([]byte, 2048)
 	for {
 		n, peer, err := socket.ReadFrom(buffer)
@@ -1018,81 +1018,104 @@ func serveZTERepeaterDHCP(socket net.PacketConn, network zteRelayNetwork, dns []
 		if server := req.ServerIdentifier(); server != nil && !server.Equal(gateway) {
 			continue
 		}
-		key := req.ClientHWAddr.String()
-		if req.MessageType() == dhcpv4.MessageTypeRelease {
-			delete(leases, key)
-			info.leasesMu.Lock()
-			delete(info.leases, key)
-			info.leasesMu.Unlock()
-			continue
-		}
-		var kind dhcpv4.MessageType
-		switch req.MessageType() {
-		case dhcpv4.MessageTypeDiscover:
-			kind = dhcpv4.MessageTypeOffer
-		case dhcpv4.MessageTypeRequest:
-			kind = dhcpv4.MessageTypeAck
-		default:
-			continue
-		}
-		now := time.Now()
-		for k, lease := range leases {
-			if now.After(lease.expires) {
-				delete(leases, k)
-				info.leasesMu.Lock()
-				delete(info.leases, k)
-				info.leasesMu.Unlock()
-			}
-		}
-		lease := leases[key]
-		var reservations map[string]netip.Addr
-		if current := info.reserved.Load(); current != nil {
-			reservations = *current
-		}
-		requested := req.RequestedIPAddress()
-		if requested == nil && !req.ClientIPAddr.IsUnspecified() {
-			requested = req.ClientIPAddr
-		}
-		requestedIP, _ := netip.AddrFromSlice(requested)
-		lease.address = zteRelayLeaseAddress(network, leases, reservations, key, requestedIP)
-		if kind == dhcpv4.MessageTypeAck && requested != nil && !lease.address.Equal(requested) {
-			kind = dhcpv4.MessageTypeNak
-		}
-		if lease.address == nil && kind != dhcpv4.MessageTypeNak {
-			continue
-		}
-		reply, err := dhcpv4.NewReplyFromRequest(req, dhcpv4.WithMessageType(kind), dhcpv4.WithOption(dhcpv4.OptServerIdentifier(gateway)))
-		if err != nil {
-			continue
-		}
-		reply.ServerIPAddr = gateway
-		if kind != dhcpv4.MessageTypeNak {
-			reply.YourIPAddr = lease.address
-			reply.UpdateOption(dhcpv4.OptSubnetMask(net.CIDRMask(network.Gateway.Bits(), 32)))
-			reply.UpdateOption(dhcpv4.OptRouter(gateway))
-			reply.UpdateOption(dhcpv4.OptDNS(dns...))
-			reply.UpdateOption(dhcpv4.OptIPAddressLeaseTime(zteDHCPLeaseTime))
-			lease.expires = now.Add(zteDHCPLeaseTime)
-			leases[key] = lease
-		}
-		target := &net.UDPAddr{IP: net.IPv4bcast, Port: 68}
-		if kind == dhcpv4.MessageTypeAck && !req.ClientIPAddr.IsUnspecified() {
-			target.IP = req.ClientIPAddr
-		}
-		if _, err := socket.WriteTo(reply.ToBytes(), target); err == nil && kind == dhcpv4.MessageTypeAck {
-			name := strings.Map(func(r rune) rune {
-				if unicode.IsControl(r) {
-					return -1
-				}
-				return r
-			}, req.HostName())
-			lease.name = strings.TrimSpace(name)
-			info.leasesMu.Lock()
-			if lease.name == "" {
-				lease.name = info.leases[key].name
-			}
-			info.leases[key] = lease
-			info.leasesMu.Unlock()
+		info.replyDHCP(socket, network, dns, gateway, req)
+	}
+}
+
+func (info *zteRepeaterInfo) replyDHCP(socket net.PacketConn, network zteRelayNetwork, dns []net.IP, gateway net.IP, req *dhcpv4.DHCPv4) {
+	info.leasesMu.Lock()
+	defer info.leasesMu.Unlock()
+	if info.leasePool == nil {
+		info.leasePool = make(map[string]zteDHCPLease)
+	}
+	leases := info.leasePool
+	key := req.ClientHWAddr.String()
+	if req.MessageType() == dhcpv4.MessageTypeRelease {
+		delete(leases, key)
+		delete(info.leases, key)
+		return
+	}
+	var kind dhcpv4.MessageType
+	switch req.MessageType() {
+	case dhcpv4.MessageTypeDiscover:
+		kind = dhcpv4.MessageTypeOffer
+	case dhcpv4.MessageTypeRequest:
+		kind = dhcpv4.MessageTypeAck
+	default:
+		return
+	}
+	now := time.Now()
+	for k, lease := range leases {
+		if now.After(lease.expires) {
+			delete(leases, k)
+			delete(info.leases, k)
 		}
 	}
+	lease := leases[key]
+	var reservations map[string]netip.Addr
+	if current := info.reserved.Load(); current != nil {
+		reservations = *current
+	}
+	requested := req.RequestedIPAddress()
+	if requested == nil && !req.ClientIPAddr.IsUnspecified() {
+		requested = req.ClientIPAddr
+	}
+	requestedIP, _ := netip.AddrFromSlice(requested)
+	lease.address = zteRelayLeaseAddress(network, leases, reservations, key, requestedIP)
+	if kind == dhcpv4.MessageTypeAck && requested != nil && !lease.address.Equal(requested) {
+		kind = dhcpv4.MessageTypeNak
+	}
+	if lease.address == nil && kind != dhcpv4.MessageTypeNak {
+		return
+	}
+	reply, err := dhcpv4.NewReplyFromRequest(req, dhcpv4.WithMessageType(kind), dhcpv4.WithOption(dhcpv4.OptServerIdentifier(gateway)))
+	if err != nil {
+		return
+	}
+	reply.ServerIPAddr = gateway
+	if kind != dhcpv4.MessageTypeNak {
+		reply.YourIPAddr = lease.address
+		reply.UpdateOption(dhcpv4.OptSubnetMask(net.CIDRMask(network.Gateway.Bits(), 32)))
+		reply.UpdateOption(dhcpv4.OptRouter(gateway))
+		reply.UpdateOption(dhcpv4.OptDNS(dns...))
+		reply.UpdateOption(dhcpv4.OptIPAddressLeaseTime(zteDHCPLeaseTime))
+		lease.expires = now.Add(zteDHCPLeaseTime)
+		leases[key] = lease
+	}
+	target := &net.UDPAddr{IP: net.IPv4bcast, Port: 68}
+	if kind == dhcpv4.MessageTypeAck && !req.ClientIPAddr.IsUnspecified() {
+		target.IP = req.ClientIPAddr
+	}
+	if _, err := socket.WriteTo(reply.ToBytes(), target); err == nil && kind == dhcpv4.MessageTypeAck {
+		name := strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, req.HostName())
+		lease.name = strings.TrimSpace(name)
+		if lease.name == "" {
+			lease.name = info.leases[key].name
+		}
+		info.leases[key] = lease
+	}
+}
+
+func (info *zteRepeaterInfo) releaseUnusedLeases(keep func(string, string) bool) []string {
+	info.leasesMu.Lock()
+	defer info.leasesMu.Unlock()
+	released := []string{}
+	now := time.Now()
+	for mac, lease := range info.leasePool {
+		confirmed := info.leases[mac]
+		if keep(mac, lease.address.String()) || keep(mac, confirmed.address.String()) {
+			continue
+		}
+		if now.Before(confirmed.expires) {
+			released = append(released, confirmed.address.String())
+		}
+		delete(info.leasePool, mac)
+		delete(info.leases, mac)
+	}
+	return released
 }
