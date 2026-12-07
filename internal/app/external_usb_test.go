@@ -90,6 +90,130 @@ func TestExternalESIMWaitsForTargetIdentity(t *testing.T) {
 	}
 }
 
+func TestESIMProfileWritesUseCardReadback(t *testing.T) {
+	const eid = "89044045846727494812345678901234"
+	const iccid = "89860012345678901234"
+	const engine = `#!/bin/sh
+case "$2" in
+list)
+  if [ -e "$0.profile" ]; then
+    printf '%s\n' '{"type":"lpa","payload":{"code":0,"data":[{"iccid":"89860012345678901234","profileState":"disabled"}]}}'
+  else
+    printf '%s\n' '{"type":"lpa","payload":{"code":0,"data":[]}}'
+  fi
+  ;;
+delete)
+  printf 'delete\n' >> "$0.writes"
+  printf '%s\n' '{"type":"apdu","payload":{"func":"logic_channel_open","param":"A0000005591010FFFFFFFF8900000100"}}'
+  read -r reply
+  printf '%s\n' '{"type":"apdu","payload":{"func":"transmit","param":"82E29100"}}'
+  read -r reply
+  rm "$0.profile"
+  exit 1
+  ;;
+download)
+  printf 'download\n' >> "$0.writes"
+  printf '%s\n' '{"type":"progress","payload":{"message":"es8p_meatadata_parse","data":{"iccid":"89860012345678901234F"}}}'
+  printf '%s\n' '{"type":"progress","payload":{"message":"es10b_load_bound_profile_package"}}'
+  : > "$0.profile"
+  exit 1
+  ;;
+esac
+`
+	path := filepath.Join(t.TempDir(), "lpac-test")
+	if err := os.WriteFile(path, []byte(engine), 0700); err != nil {
+		t.Fatal(err)
+	}
+	u := &webUI{lpacPath: path}
+	card := esimAPDU{aid: zteISDR, external: func(_ context.Context, command string) (string, error) {
+		switch command {
+		case `AT+CCHO="` + zteISDR + `"`:
+			return "\n+CCHO: 2\n\nOK\n", nil
+		case `AT+CGLA=2,22,"82E2910006BF3E035C015A"`:
+			return "\n+CGLA: 46,\"BF3E125A10" + eid + "9000\"\n\nOK\n", nil
+		case `AT+CGLA=2,8,"82E29100"`:
+			return "\n+CGLA: 4,\"9000\"\n\nOK\n", nil
+		case "AT+CCHC=2":
+			return "\nOK\n", nil
+		default:
+			t.Fatalf("unexpected command %q", command)
+			return "", nil
+		}
+	}}
+	ctx := context.Background()
+	download := []string{"profile", "download", "-a", "LPA:1$example.com$fixture"}
+	remove := []string{"profile", "delete", iccid}
+	if result, err := u.runESIMAction(ctx, card, "89044045846727494812345678901235", "example.com", download); result != nil || err == nil {
+		t.Fatalf("wrong EID accepted: %v, %v", result, err)
+	}
+	if result, err := u.runESIMAction(ctx, card, eid, "example.com", download); err != nil || result["profileResult"] != "verified" || result["downloadICCID"] != iccid {
+		t.Fatalf("installed profile was not verified after the reply was lost: %v, %v", result, err)
+	}
+	for range 2 {
+		result, err := u.runESIMAction(ctx, card, eid, "", remove)
+		if err != nil || result["profileResult"] != "verified" || len(result["profiles"].([]object)) != 0 {
+			t.Fatalf("absent profile was not verified after the reply was lost: %v, %v", result, err)
+		}
+	}
+	if writes, err := os.ReadFile(path + ".writes"); err != nil || string(writes) != "download\ndelete\n" {
+		t.Fatalf("writes were repeated or sent to the wrong EID: %q, %v", writes, err)
+	}
+}
+
+func TestDownloadedESIMProfileRequiresNewMatchingICCID(t *testing.T) {
+	const existing, expected, unrelated = "89860012345678901234", "89860012345678901235", "89860012345678901236"
+	before := []object{{"iccid": existing}}
+	after := append(slices.Clone(before), object{"iccid": unrelated})
+	if downloadedESIMProfile(before, after, expected, true) != "" ||
+		downloadedESIMProfile(before, after, existing, true) != "" ||
+		downloadedESIMProfile(before, after, "", false) != "" {
+		t.Fatal("an unrelated or already installed profile was incorrectly confirmed")
+	}
+	after = append(after, object{"iccid": expected})
+	if downloadedESIMProfile(before, after, "", true) != "" ||
+		downloadedESIMProfile(before, after, expected, false) != expected {
+		t.Fatal("verification failed to attribute the readback to the expected ICCID")
+	}
+}
+
+func TestESIMWriteReceiptPreventsReplayAfterDisconnect(t *testing.T) {
+	req := object{"action": "download", "requestID": "0123456789abcdef0123456789abcdef", "activationCode": "fixture"}
+	receipts := &esimWriteReceipts{}
+	ctx, disconnect := context.WithCancel(context.Background())
+	started, finish := make(chan struct{}), make(chan struct{})
+	first := make(chan error, 1)
+	go func() {
+		_, err := receipts.apply(ctx, req, func(writeCtx context.Context, _ object) (object, error) {
+			close(started)
+			<-finish
+			return object{"profileResult": "verified"}, writeCtx.Err()
+		})
+		first <- err
+	}()
+	<-started
+	disconnect()
+	unexpected := func(context.Context, object) (object, error) {
+		t.Fatal("replayed write was executed again")
+		return nil, nil
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := receipts.apply(canceled, req, unexpected); err != context.Canceled {
+		t.Fatalf("canceled replay did not stop waiting: %v", err)
+	}
+	close(finish)
+	if err := <-first; err != nil {
+		t.Fatalf("disconnect canceled the original write: %v", err)
+	}
+	if result, err := receipts.apply(context.Background(), req, unexpected); err != nil || result["profileResult"] != "verified" {
+		t.Fatalf("replay did not return the original receipt: %v, %v", result, err)
+	}
+	changed := object{"action": req["action"], "requestID": req["requestID"], "activationCode": "different"}
+	if _, err := receipts.apply(context.Background(), changed, unexpected); err == nil {
+		t.Fatal("a different write used an existing receipt")
+	}
+}
+
 func TestExternalModemRenamePersistsAcrossAddressAndSIMChanges(t *testing.T) {
 	const imei = "123456789012341"
 	u := webUI{app: &app{dir: t.TempDir()}}

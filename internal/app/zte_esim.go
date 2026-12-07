@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/asn1"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -44,6 +46,8 @@ var zteExternalESIMAIDs = []string{
 var esimChannelReply = regexp.MustCompile(`\+CCHO:\s*([0-9]+)`)
 var esimAPDUReply = regexp.MustCompile(`\+CGLA:\s*([0-9]+)\s*,\s*"?([0-9a-fA-F]+)"?`)
 var esimHost = regexp.MustCompile(`(?i)^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$`)
+var esimMatchingID = regexp.MustCompile(`^[a-zA-Z0-9-]*$`)
+var esimRequestID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 var esimEID = regexp.MustCompile(`^89[0-9]{30}$`)
 var esimIMEI = regexp.MustCompile(`(?m)^(?:\+CGSN:[ \t]*)?"?([0-9]{15})"?[ \t\r]*$`)
 
@@ -52,6 +56,83 @@ type esimAPDU struct {
 	slot, channel int
 	aid           string
 	external      externalATSend
+}
+
+type esimWriteReceipt struct {
+	digest  [32]byte
+	done    chan struct{}
+	expires time.Time
+	result  object
+	err     error
+}
+
+type esimWriteReceipts struct {
+	mu      sync.Mutex
+	entries map[string]*esimWriteReceipt
+}
+
+func (r *esimWriteReceipts) apply(ctx context.Context, input object, run func(context.Context, object) (object, error)) (object, error) {
+	action, id := stockText(input, "action"), stockText(input, "requestID")
+	if (action != "download" && action != "delete") || id == "" {
+		return run(ctx, input)
+	}
+	if !esimRequestID.MatchString(id) {
+		return nil, fmt.Errorf("无效的 eSIM 操作编号")
+	}
+	payload, err := json.Marshal(input)
+	if err != nil {
+		return nil, fmt.Errorf("无法校验 eSIM 操作参数")
+	}
+	digest := sha256.Sum256(payload)
+	now := time.Now()
+	r.mu.Lock()
+	if r.entries == nil {
+		r.entries = make(map[string]*esimWriteReceipt)
+	}
+	for key, receipt := range r.entries {
+		if !receipt.expires.IsZero() && now.After(receipt.expires) {
+			delete(r.entries, key)
+		}
+	}
+	if receipt := r.entries[id]; receipt != nil {
+		r.mu.Unlock()
+		if receipt.digest != digest {
+			return nil, fmt.Errorf("eSIM 操作编号和参数不匹配")
+		}
+		select {
+		case <-receipt.done:
+			return receipt.result, receipt.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if len(r.entries) >= 32 {
+		var oldest string
+		for key, receipt := range r.entries {
+			if !receipt.expires.IsZero() && (oldest == "" || receipt.expires.Before(r.entries[oldest].expires)) {
+				oldest = key
+			}
+		}
+		if oldest == "" {
+			r.mu.Unlock()
+			return nil, fmt.Errorf("eSIM 管理正在处理操作，请稍后再试")
+		}
+		delete(r.entries, oldest)
+	}
+	receipt := &esimWriteReceipt{digest: digest, done: make(chan struct{})}
+	r.entries[id] = receipt
+	r.mu.Unlock()
+
+	// A browser can replay the same POST when a connection drops. Complete the
+	// original write and keep its receipt available without restarting it.
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 220*time.Second)
+	defer cancel()
+	receipt.result, receipt.err = run(opCtx, input)
+	r.mu.Lock()
+	receipt.expires = time.Now().Add(5 * time.Minute)
+	close(receipt.done)
+	r.mu.Unlock()
+	return receipt.result, receipt.err
 }
 
 // Quectel firmwares can expose an EID directly even when the APDU channel is unavailable.
@@ -196,12 +277,16 @@ func (u *webUI) esim(ctx context.Context, input object) (object, error) {
 		code := stockText(input, "activationCode")
 		fields := strings.Split(strings.TrimPrefix(code, "LPA:"), "$")
 		if len(code) > 1024 || len(fields) < 3 || fields[0] != "1" || !esimHost.MatchString(fields[1]) ||
-			net.ParseIP(fields[1]) != nil || strings.ContainsFunc(code, unicode.IsControl) {
+			net.ParseIP(fields[1]) != nil || !esimMatchingID.MatchString(fields[2]) || strings.ContainsFunc(code, unicode.IsControl) {
 			return nil, fmt.Errorf("请输入有效的运营商 eSIM 激活码")
 		}
 		host = fields[1]
 		args = []string{"profile", "download", "-a", "LPA:" + strings.Join(fields, "$")}
-		if confirmation := stockText(input, "confirmationCode"); confirmation != "" {
+		confirmation := stockText(input, "confirmationCode")
+		if len(fields) >= 5 && fields[4] == "1" && confirmation == "" {
+			return nil, fmt.Errorf("运营商要求输入 eSIM 确认码")
+		}
+		if confirmation != "" {
 			if len(confirmation) > 32 || strings.ContainsFunc(confirmation, unicode.IsControl) {
 				return nil, fmt.Errorf("确认码格式无效")
 			}
@@ -267,7 +352,126 @@ func (u *webUI) esim(ctx context.Context, input object) (object, error) {
 	if changing {
 		return u.changeActiveESIM(ctx, slot, aid, eid, current, args)
 	}
-	return u.runESIM(ctx, slot, aid, host, args)
+	return u.runESIMAction(ctx, esimAPDU{run: u.runner(), slot: slot, aid: aid}, eid, host, args)
+}
+
+// Deleting or downloading can finish on the card even when the modem or
+// engine loses the final reply. Never replay a write to check its outcome.
+func (u *webUI) runESIMAction(ctx context.Context, bridge esimAPDU, eid, host string, args []string) (object, error) {
+	action := args[1]
+	if action != "delete" && action != "download" {
+		return u.runESIMOnModem(ctx, bridge, host, args)
+	}
+	read := func(ctx context.Context) ([]object, error) {
+		if u.readESIMEIDOnModem(ctx, bridge) != eid {
+			return nil, fmt.Errorf("暂时无法核对所选 EID")
+		}
+		data, err := u.runESIMOnModem(ctx, bridge, "", []string{"profile", "list"})
+		if err != nil {
+			return nil, err
+		}
+		return data["profiles"].([]object), nil
+	}
+	before, err := read(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("操作前无法读取所选 EID 的 Profile 列表，请刷新后再试")
+	}
+	target := ""
+	if action == "delete" {
+		target = canonicalZTEESIMICCID(args[2])
+		profile := findESIMProfile(before, target)
+		if profile == nil {
+			return object{"profileResult": "verified", "profiles": before, "notice": "已确认目标 Profile 不在所选 EID 中"}, nil
+		}
+		if stockText(profile, "state") == "enabled" {
+			return nil, fmt.Errorf("请先停用目标 Profile")
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("写入尚未开始，请刷新后再试")
+	}
+	result, writeErr := u.runESIMOnModem(ctx, bridge, host, args)
+	if action == "download" {
+		if writeErr != nil && result["writeMayHaveApplied"] != true {
+			return nil, writeErr
+		}
+		target = stockText(result, "downloadICCID")
+	}
+
+	var verified []object
+	var installed string
+	absentOnce := false
+	zteWait(context.WithoutCancel(ctx), 20*time.Second, func(ctx context.Context) bool {
+		after, err := read(ctx)
+		if err != nil {
+			absentOnce = false
+			return false
+		}
+		if action == "delete" {
+			if findESIMProfile(after, target) != nil {
+				absentOnce = false
+				return false
+			}
+			if writeErr != nil && !absentOnce {
+				// A second complete read rules out a transient empty list.
+				absentOnce = true
+				return false
+			}
+		} else {
+			installed = downloadedESIMProfile(before, after, target, writeErr == nil)
+			if installed == "" {
+				return false
+			}
+		}
+		verified = after
+		return true
+	})
+	if verified != nil {
+		if action == "download" {
+			return object{"profileResult": "verified", "profiles": verified, "downloadICCID": installed, "notice": "已回读确认新 Profile 写入所选 EID"}, nil
+		}
+		return object{"profileResult": "verified", "profiles": verified, "notice": "已回读确认目标 Profile 已移除"}, nil
+	}
+	if writeErr != nil && result["writeMayHaveApplied"] != true {
+		return nil, writeErr
+	}
+	notice := "暂未确认目标 Profile 是否已移除，请刷新列表核对"
+	if action == "download" {
+		notice = "暂未确认 Profile 是否已写入，请先刷新列表核对，避免重复提交激活码"
+	}
+	return object{"profileResult": "unconfirmed", "notice": notice}, nil
+}
+
+func findESIMProfile(profiles []object, iccid string) object {
+	for _, profile := range profiles {
+		if sameZTEESIMICCID(stockText(profile, "iccid"), iccid) {
+			return profile
+		}
+	}
+	return nil
+}
+
+func downloadedESIMProfile(before, after []object, target string, engineConfirmed bool) string {
+	if target != "" {
+		if findESIMProfile(before, target) == nil && findESIMProfile(after, target) != nil {
+			return target
+		}
+		return ""
+	}
+	if !engineConfirmed {
+		return ""
+	}
+	var added string
+	for _, profile := range after {
+		iccid := stockText(profile, "iccid")
+		if findESIMProfile(before, iccid) == nil {
+			if added != "" {
+				return ""
+			}
+			added = iccid
+		}
+	}
+	return added
 }
 
 func (u *webUI) beginESIMChange(slot int) func() {
@@ -507,7 +711,7 @@ func (u *webUI) changeActiveESIM(ctx context.Context, slot int, aid, eid, previo
 				}
 				if !enable && current == "" {
 					if err := u.rememberZTEESIM(slot, false); err != nil {
-						result["notice"] = "Profile 已停用，但无法清除开机恢复记录"
+						result["notice"] = "Profile 未启用，但无法清除开机恢复记录"
 					}
 				}
 				return result, nil
@@ -702,8 +906,11 @@ func zteReloadESIMRadio(ctx context.Context, run commandFunc, slot int) error {
 }
 
 func (u *webUI) readESIMEID(ctx context.Context, slot int, aid string) string {
-	channel := esimAPDU{run: u.runner(), slot: slot, aid: aid}
-	channel.reply(ctx, object{"func": "logic_channel_open", "param": aid})
+	return u.readESIMEIDOnModem(ctx, esimAPDU{run: u.runner(), slot: slot, aid: aid})
+}
+
+func (u *webUI) readESIMEIDOnModem(ctx context.Context, channel esimAPDU) string {
+	channel.reply(ctx, object{"func": "logic_channel_open", "param": channel.aid})
 	if channel.channel == 0 {
 		return ""
 	}
@@ -715,7 +922,7 @@ func (u *webUI) readESIMEID(ctx context.Context, slot int, aid string) string {
 		return eid
 	}
 	// Retain the LPA path for cards that use a different response layout.
-	data, _ := u.runESIM(ctx, slot, aid, "", []string{"chip", "info"})
+	data, _ := u.runESIMOnModem(ctx, channel, "", []string{"chip", "info"})
 	return stockText(data, "eid")
 }
 
@@ -912,6 +1119,10 @@ func (u *webUI) externalESIM(ctx context.Context, input object, action, host str
 	limit := 100 * time.Second
 	if reading {
 		limit = 23 * time.Second
+	} else if action == "download" {
+		limit = 165 * time.Second
+	} else if action == "delete" {
+		limit = 65 * time.Second
 	}
 	return u.externalModem(ctx, stockText(input, "device"), limit, func(ctx context.Context, modem externalUSBModem, send externalATSend) (object, error) {
 		if !reading && u.externalLinkActive(modem.id) {
@@ -942,25 +1153,14 @@ func (u *webUI) externalESIM(ctx context.Context, input object, action, host str
 				break
 			}
 			bridge := esimAPDU{aid: aid, external: send}
-			bridge.reply(ctx, object{"func": "logic_channel_open", "param": aid})
-			if bridge.channel == 0 {
-				continue
-			}
-			eid := bridge.readEID(ctx)
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			bridge.close(cleanup)
-			cancel()
-			if eid == "" {
-				data, _ := u.runESIMOnModem(ctx, bridge, "", []string{"chip", "info"})
-				eid = stockText(data, "eid")
-			}
+			eid := u.readESIMEIDOnModem(ctx, bridge)
 			if eid == "" || seenEID[eid] {
 				continue
 			}
 			seenEID[eid] = true
 			if !reading {
 				if aid == wanted && eid == wantedEID {
-					result, err := u.runESIMOnModem(ctx, bridge, host, args)
+					result, err := u.runESIMAction(ctx, bridge, eid, host, args)
 					if err == nil && (action == "enable" || action == "disable" && sameZTEESIMICCID(activeICCID, args[2])) {
 						confirmExternalProfile(ctx, send, action, args[2], result)
 					}
@@ -1179,11 +1379,17 @@ func externalSIMDirectoryAIDs(record string) []string {
 
 func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, args []string) (object, error) {
 	limit := 8 * time.Second
-	if args[1] != "info" && args[1] != "list" {
+	action := args[1]
+	if action != "info" && action != "list" {
 		ctx = context.WithoutCancel(ctx)
 		limit = 85 * time.Second
-		if args[1] == "enable" || args[1] == "disable" {
+		switch action {
+		case "enable", "disable":
 			limit = 12 * time.Second
+		case "delete":
+			limit = 20 * time.Second
+		case "download":
+			limit = 120 * time.Second
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
@@ -1211,6 +1417,9 @@ func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, arg
 	reader.Buffer(make([]byte, 32<<10), 8<<20)
 	writer := json.NewEncoder(in)
 	var result object
+	write := object{}
+	var lastStep string
+	var httpStatus int
 	for reader.Scan() {
 		var message object
 		if err := json.Unmarshal(reader.Bytes(), &message); err != nil {
@@ -1221,9 +1430,28 @@ func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, arg
 		var reply object
 		switch name {
 		case "apdu":
+			if action == "delete" && a.channel != 0 && stockText(payload, "func") == "transmit" {
+				write["writeMayHaveApplied"] = true
+			}
 			reply = a.reply(ctx, payload)
 		case "http":
 			reply = esimHTTP(ctx, host, payload)
+			if lastStep != "es9p_cancel_session" {
+				httpStatus = stockInt(reply, "rcode")
+			}
+		case "progress":
+			if action == "download" {
+				lastStep = stockText(payload, "message")
+				switch lastStep {
+				case "es8p_meatadata_parse":
+					if iccid := stockText(asObject(payload["data"]), "iccid"); zteICCID.MatchString(iccid) {
+						write["downloadICCID"] = canonicalZTEESIMICCID(iccid)
+					}
+				case "es10b_load_bound_profile_package":
+					write["writeMayHaveApplied"] = true
+				}
+			}
+			continue
 		case "lpa":
 			if _, code := payload["code"]; code {
 				result = payload
@@ -1238,7 +1466,14 @@ func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, arg
 	}
 	_ = in.Close()
 	wait := cmd.Wait()
-	if result == nil || wait != nil || stockInt(result, "code") != 0 {
+	if result == nil || wait != nil || stockText(result, "code") != "0" {
+		if action == "delete" || action == "download" {
+			if action == "delete" && stockText(result, "message") == "es10c_delete_profile" &&
+				slices.Contains([]string{"profile not in disabled state", "disallowed by policy"}, stockText(result, "data")) {
+				write["writeMayHaveApplied"] = false
+			}
+			return write, esimWriteError(action, result, httpStatus, ctx.Err())
+		}
 		return nil, fmt.Errorf("eSIM 操作未完成，请确认对应卡槽的 eUICC 或激活码有效")
 	}
 	if args[1] == "info" {
@@ -1264,16 +1499,56 @@ func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, arg
 		return object{"eid": eid, "details": details}, nil
 	}
 	if args[1] == "list" {
+		entries, ok := result["data"].([]any)
+		if !ok {
+			return nil, fmt.Errorf("eUICC 未返回完整的 Profile 列表")
+		}
 		profiles := make([]object, 0)
-		for _, entry := range asList(result["data"]) {
+		for _, entry := range entries {
 			row := asObject(entry)
-			if id := stockText(row, "iccid"); zteICCID.MatchString(id) {
-				profiles = append(profiles, object{"iccid": canonicalZTEESIMICCID(id), "nickname": stockText(row, "profileNickname"),
-					"name": stockText(row, "profileName"), "provider": stockText(row, "serviceProviderName"),
-					"class": stockText(row, "profileClass"), "applicationAid": stockText(row, "isdpAid"), "state": stockText(row, "profileState")})
+			id := stockText(row, "iccid")
+			if !zteICCID.MatchString(id) {
+				return nil, fmt.Errorf("eUICC 的 Profile 列表含有无效 ICCID")
 			}
+			profiles = append(profiles, object{"iccid": canonicalZTEESIMICCID(id), "nickname": stockText(row, "profileNickname"),
+				"name": stockText(row, "profileName"), "provider": stockText(row, "serviceProviderName"),
+				"class": stockText(row, "profileClass"), "applicationAid": stockText(row, "isdpAid"), "state": stockText(row, "profileState")})
 		}
 		return object{"profiles": profiles}, nil
 	}
-	return object{"applied": true}, nil
+	write["applied"] = true
+	return write, nil
+}
+
+func esimWriteError(action string, result object, httpStatus int, timeout error) error {
+	step := stockText(result, "message")
+	if action == "delete" {
+		if step == "es10c_delete_profile" {
+			switch stockText(result, "data") {
+			case "profile not in disabled state":
+				return fmt.Errorf("目标 Profile 仍然启用，请先停用")
+			case "disallowed by policy":
+				return fmt.Errorf("eUICC 的 Profile 策略禁止删除")
+			}
+		}
+		return fmt.Errorf("未收到 eUICC 的删除确认")
+	}
+	if errors.Is(timeout, context.DeadlineExceeded) {
+		return fmt.Errorf("下载阶段超时，请检查设备到运营商服务器的网络连接")
+	}
+	switch step {
+	case "matching_id", "activation_code":
+		return fmt.Errorf("运营商 eSIM 激活码格式无效")
+	case "confirmation_code":
+		return fmt.Errorf("运营商要求输入 eSIM 确认码")
+	case "es10b_prepare_download":
+		return fmt.Errorf("eUICC 未完成下载准备，请核对确认码和卡片状态")
+	case "es9p_initiate_authentication", "es9p_authenticate_client", "es9p_get_bound_profile_package":
+		if httpStatus == 0 {
+			return fmt.Errorf("无法连接运营商 SM-DP+ 服务器，请检查设备 DNS 和外网连接")
+		}
+		return fmt.Errorf("运营商未完成 Profile 下载（%s，HTTP %d），请核对激活码和 EID", step, httpStatus)
+	default:
+		return fmt.Errorf("eSIM 下载未完成，请核对设备连接及激活码")
+	}
 }

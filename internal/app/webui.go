@@ -66,6 +66,7 @@ type webUI struct {
 	wiredADBPath     string
 	simDataPath      string
 	lpacPath         string
+	esimReceipts     esimWriteReceipts
 	wfcTunnelPath    string
 	wfcSMS           zteWFCSMS
 	simDataMu        sync.Mutex
@@ -762,7 +763,7 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			err = fmt.Errorf("当前固件未提供独立 eSIM 管理")
 		} else {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(440 * time.Second))
-			data, err = u.esim(r.Context(), input)
+			data, err = u.esimReceipts.apply(r.Context(), input, u.esim)
 		}
 	case "/v1/stock/query", "/v1/stock/set":
 		if u.stock.zte != nil {

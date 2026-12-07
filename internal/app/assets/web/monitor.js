@@ -1594,7 +1594,7 @@ function mount(page, mode) {
 }
 
 let pendingConfirm;
-function confirmAction(message) {
+function confirmAction(message, facts = []) {
   if (pendingConfirm) return Promise.resolve(false);
   const dialog=document.createElement('dialog');
   dialog.className='zte-confirm-dialog';
@@ -1612,7 +1612,20 @@ function confirmAction(message) {
   confirm.className='button primary';
   cancel.autofocus=true;
   buttons.append(cancel,confirm);
-  dialog.append(header,detail,buttons);
+  dialog.append(header,detail);
+  if (facts.length) {
+    const list=document.createElement('dl');
+    list.id='zte-confirm-facts';
+    for (const [label,value] of facts) {
+      const term=document.createElement('dt'), description=document.createElement('dd');
+      term.textContent=label;
+      description.textContent=value;
+      list.append(term,description);
+    }
+    dialog.append(list);
+    dialog.setAttribute('aria-describedby','zte-confirm-detail zte-confirm-facts');
+  }
+  dialog.append(buttons);
   document.body.append(dialog);
   const trigger=document.activeElement, route=location.href;
   return new Promise(resolve=>{
@@ -4936,13 +4949,14 @@ function zteSettingActions(content) {
     actions.append(button);
     button.addEventListener('click', async () => {
       button.disabled = true;
-      if (saves) showSaveResult(status, 'pending');
+      if (saves) showSaveResult(status, 'pending', '', typeof saves === 'string' ? saves : '保存');
       try {
         const message = await submit();
-        if (saves && message) showSaveResult(status, 'success', message);
+        if (message?.pending) showSaveResult(status, 'pending', message.pending, '核对');
+        else if (saves && message) showSaveResult(status, 'success', message, typeof saves === 'string' ? saves : '保存');
         else setText(status, message || '');
       } catch (error) {
-        if (saves) showSaveResult(status, 'error', error);
+        if (saves) showSaveResult(status, 'error', error, typeof saves === 'string' ? saves : '保存');
         else setText(status, error.message);
       }
       finally { button.disabled = button.dataset.unavailable === 'true'; }
@@ -5203,6 +5217,55 @@ function mountWFCTransport(content, slot, registrationActions, onVerification) {
   void run(async () => showProfiles(await request('list'), ''));
 }
 
+function shortESIMIdentifier(value) {
+  return value.length > 12 ? value.slice(0,6) + '…' + value.slice(-6) : value;
+}
+
+function esimProfileName(profile) {
+  return [profile.nickname, profile.name, profile.provider]
+    .find(value => value?.trim())?.trim() || '未命名 Profile';
+}
+
+function esimProfileState(profile, activeICCID) {
+  return profile.iccid === activeICCID ? '当前使用' :
+    ({enabled:'已启用',disabled:'未启用'})[profile.state] || '';
+}
+
+function esimProfileOptions(profiles, activeICCID) {
+  return profiles.map(profile => {
+    const suffix = [profile.iccid.slice(-6), esimProfileState(profile, activeICCID)].filter(Boolean).join(' · ');
+    const option = new Option(suffix, profile.iccid);
+    option.label = esimProfileName(profile);
+    return option;
+  });
+}
+
+function confirmProfileRemoval(profile, eid) {
+  return confirmAction('将永久删除以下 eSIM Profile。', [
+    ['Profile', esimProfileName(profile)], ['ICCID', profile.iccid], ['EID', shortESIMIdentifier(eid)],
+  ]);
+}
+
+async function writeESIMProfile(fields, timeout) {
+  const requestID = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+  try {
+    return await (await post('esim', {...fields, requestID}, timeout)).json();
+  } catch (error) {
+    if (!['AbortError', 'TimeoutError', 'TypeError', 'SyntaxError'].includes(error.name)) throw error;
+    return {profileResult:'unconfirmed', notice:fields.action==='download' ?
+      '操作应答中断。请先刷新 Profile 列表核对，避免重复提交激活码' :
+      '操作应答中断。请先刷新 Profile 列表核对删除结果'};
+  }
+}
+
+function updateESIMProfileReadback(card, result) {
+  if (!card || !Array.isArray(result.profiles)) return;
+  const previous = new Map((card.profiles || []).map(profile => [profile.iccid, profile]));
+  card.profiles = result.profiles.map(profile => ({
+    ...profile, phoneNumber:previous.get(profile.iccid)?.phoneNumber,
+  }));
+}
+
 function renderESIMDirectory(container, inventory, sim, selectedEID, selectedICCID) {
   const cards = inventory?.cards || [];
   const selected = cards.find(card => card.eid === selectedEID);
@@ -5251,7 +5314,7 @@ function renderESIMDirectory(container, inventory, sim, selectedEID, selectedICC
     },(profile,row)=>{
       const current=card.eid===inventory.activeEid && row.iccid===active;
       const live=current && sim?.iccid===active ? sim : null;
-      facts(profile.lastChild,[['ICCID',row.iccid,true],['应用 AID',row.applicationAid,true],['状态',current?'当前使用':({enabled:'已启用',disabled:'已停用'})[row.state] || row.state || '读取中'],
+      facts(profile.lastChild,[['ICCID',row.iccid,true],['应用 AID',row.applicationAid,true],['状态',esimProfileState(row, current ? active : undefined) || row.state || '读取中'],
         ['服务提供商',row.provider],['配置名称',row.name],['昵称',row.nickname],
         ['配置类型',({operational:'运营',provisioning:'开通',test:'测试'})[row.class] || row.class],
         ['手机号码',row.phoneNumber || live?.phone || live?.phoneNumber],
@@ -5311,13 +5374,13 @@ function externalSIMPanel(device) {
   const commands = document.createElement('div');
   commands.className = 'advanced-actions';
   const choose = (select, options, prior) => {
-    select.replaceChildren(...options.map(([id,label]) => new Option(label,id)));
-    if (options.some(([id]) => id === prior)) select.value = prior;
+    syncOptions(select, options);
+    if (options.some(option => option.value === prior)) select.value = prior;
     syncPickers.get(select)?.();
   };
-  const profileFields=[field('Profile', themedSelect(profiles, '选择 Profile')),
+  const profileFields=[field('Profile', themedSelect(profiles, '选择 Profile', true)),
     field('Profile 名称', name), field('运营商激活码', code), field('确认码（可选）', confirmation)];
-  settings.append(field('EID', themedSelect(eid, '选择 EID')), ...profileFields);
+  settings.append(field('EID', themedSelect(eid, '选择 EID', true)), ...profileFields);
   const wfc=actionButton('检测条件');
   const wfcActions=document.createElement('div');
   wfcActions.className='advanced-actions';
@@ -5338,9 +5401,7 @@ function externalSIMPanel(device) {
     for (const item of profileFields) item.hidden=!card || Boolean(card.readOnly);
     commands.hidden=!card || Boolean(card.readOnly);
     const preferred = card?.profiles?.some(profile => profile.iccid === profiles.value) ? profiles.value : inventory?.iccid;
-    choose(profiles, (card?.profiles || []).map(profile => [profile.iccid,
-      [profile.nickname || profile.name || profile.provider || profile.iccid,
-        profile.iccid === inventory?.iccid ? '当前使用' : ({enabled:'已启用',disabled:'已停用'})[profile.state]].filter(Boolean).join(' · ')]), preferred);
+    choose(profiles, esimProfileOptions(card?.profiles || [], inventory?.iccid), preferred);
     renderSelection();
   }
   eid.addEventListener('change', pickProfile);
@@ -5385,7 +5446,7 @@ function externalSIMPanel(device) {
     const previousEID=eid.value;
     cards = result.partial ? [...new Map([...cards,...result.cards].map(chip=>[chip.eid,chip])).values()] : result.cards || [];
     inventory = {...result, cards, iccid:result.iccid || state.iccid};
-    choose(eid, cards.map(item => [item.eid,item.eid+(item.eid===inventory.activeEid?' · 当前使用':'')]), previousEID || inventory.activeEid);
+    choose(eid, cards.map(item => new Option(shortESIMIdentifier(item.eid), item.eid)), previousEID || inventory.activeEid);
     pickProfile();
     settings.hidden = cards.length === 0;
     const incomplete = inventory.partial || cards.some(chip=>chip.error);
@@ -5453,20 +5514,44 @@ function externalSIMPanel(device) {
         return;
       }
       const target=profiles.value;
-      if (['delete','disable','enable'].includes(action) && !await confirmAction('确认' + label + '扩展设备上的 Profile？')) return;
+      if (action === 'delete') {
+        const entry=chip.profiles?.find(profile => profile.iccid === target);
+        if (!entry || !await confirmProfileRemoval(entry, chip.eid)) return;
+      } else if (['disable','enable'].includes(action) && !await confirmAction('确认' + label + '扩展设备上的 Profile？')) return;
       void run(async () => {
         if (eid.value!==chip.eid || profiles.value!==target) return {pending:'选择已变化，请重新操作'};
-        const result=await request('esim', {action,aid:chip.aid,eid:chip.eid,iccid:target,nickname:name.value,
-          activationCode:code.value,confirmationCode:confirmation.value,confirmed:action==='delete'}, 110000);
+        if (action === 'delete' && !cards.some(card => card.eid === chip.eid && card.aid === chip.aid &&
+          card.profiles?.some(profile => profile.iccid === target))) return {pending:'Profile 列表已变化，请重新操作'};
+        const values={action,aid:chip.aid,eid:chip.eid};
+        if (action === 'download') {
+          values.activationCode=code.value;
+          values.confirmationCode=confirmation.value;
+        } else {
+          values.iccid=target;
+          if (action === 'nickname') values.nickname=name.value;
+          if (action === 'delete') values.confirmed=true;
+        }
+        if (action === 'delete' || action === 'download') {
+          const result=await writeESIMProfile({source:'external',device:device.id,...values}, 190000);
+          if (result.profileResult === 'unconfirmed') return {pending:result.notice};
+          updateESIMProfileReadback(cards.find(card => card.eid === chip.eid), result);
+          if (eid.value === chip.eid) {
+            pickProfile();
+            if (result.downloadICCID && Array.from(profiles.options).some(option => option.value === result.downloadICCID)) {
+              profiles.value = result.downloadICCID;
+              syncPickers.get(profiles)?.();
+              renderSelection();
+            }
+          }
+          if (action === 'download') code.value = confirmation.value = '';
+          return result.notice;
+        }
+        const result=await request('esim', values, 110000);
         if (result.switchState==='recovering') {
           return {pending:'Profile 已写入 · 模组正在重新识别 SIM，恢复后读取当前 ICCID'};
         }
         if (result.switchState==='unconfirmed') {
           return {pending:'Profile 已写入 · 基带尚未确认新的 SIM 状态，请重新读取核对'};
-        }
-        if (action === 'download') {
-          code.value = '';
-          confirmation.value = '';
         }
         try {return await load()} catch {
           return result.switchState==='verified'?'基带已确认 · Profile 列表稍后重新读取':{pending:'模组已接受操作 · 暂未读到更新后的列表'};
@@ -5742,8 +5827,8 @@ function mountZTEMobileSettings(page) {
     slot.append(new Option('卡槽 1','0'),new Option('卡槽 2','1'));
     const eid = document.createElement('select');
     const list = document.createElement('select');
-    const eidField = field('eSIM 芯片', themedSelect(eid, '选择 EID'));
-    const profileField = field('Profile', themedSelect(list, '选择 Profile'));
+    const eidField = field('eSIM 芯片', themedSelect(eid, '选择 EID', true));
+    const profileField = field('Profile', themedSelect(list, '选择 Profile', true));
     const name = document.createElement('input');
     name.maxLength = 64;
     const activation = document.createElement('input');
@@ -5815,9 +5900,7 @@ function mountZTEMobileSettings(page) {
     let preferredProfile='';
     const selectRows = () => {
       const rows = currentCard()?.profiles || [];
-      syncOptions(list, rows.map(entry => new Option(
-        (entry.nickname || entry.name || 'Profile ' + entry.iccid.slice(-4)) +
-        (entry.iccid === inventory?.iccid ? ' · 当前使用' : entry.state === 'enabled' ? ' · 已启用' : ' · 已停用'), entry.iccid)));
+      syncOptions(list, esimProfileOptions(rows, inventory?.iccid));
       const selected = rows.find(row=>row.iccid===preferredProfile) || rows.find(row => row.iccid === inventory?.iccid) || rows.find(row => row.state === 'enabled') || rows[0];
       if (selected) list.value = selected.iccid;
       syncPickers.get(list)?.();
@@ -5835,8 +5918,7 @@ function mountZTEMobileSettings(page) {
         !cards.length ? (simMissing(data) ? '基带暂未识别 SIM' : '已完成卡槽扫描，未识别 eSIM') :
         cards.some(card => card.error) ? '部分读取未完成' : '';
       setText(inventoryNotice, message);
-      syncOptions(eid, cards.map(card => new Option(
-        card.eid + (card.eid === data.activeEid ? ' · 当前使用' : ''), card.eid)));
+      syncOptions(eid, cards.map(card => new Option(shortESIMIdentifier(card.eid), card.eid)));
       let remembered;
       try { remembered = localStorage.getItem(aidKey()); } catch {}
       const selected = cards.find(card => card.aid === remembered)?.eid || data?.activeEid || cards[0]?.eid;
@@ -5917,8 +5999,19 @@ function mountZTEMobileSettings(page) {
       updateActions();
       try {
         if (operation === 'enable' || operation === 'disable') setText(status, '正在切换 Profile，等待 SIM 和管理通道就绪');
-        const result = await esim(operation, Number(slot.value), {eid:card.eid, aid:card.aid, ...values});
-        if (operation === 'download') activation.value = confirmation.value = '';
+        const targetSlot=Number(slot.value), fields={eid:card.eid,aid:card.aid,...values};
+        if (operation === 'download' || operation === 'delete') {
+          const result=await writeESIMProfile({action:operation,slot:targetSlot,...fields}, 225000);
+          if (result.profileResult === 'unconfirmed') return {pending:result.notice};
+          updateESIMProfileReadback(card, result);
+          if (operation === 'download') {
+            activation.value = confirmation.value = '';
+            if (result.downloadICCID && eid.value === card.eid) preferredProfile = result.downloadICCID;
+          }
+          selectRows();
+          return result.notice || message;
+        }
+        const result = await esim(operation, targetSlot, fields);
         if (operation === 'enable' || operation === 'disable') {
           preferredProfile='';
           inventory = {...inventory, iccid:result.iccid, imsi:undefined, registration:undefined, registrationError:undefined, wwanRegistered:undefined, activeEid:result.active ? card.eid : '',
@@ -5938,16 +6031,21 @@ function mountZTEMobileSettings(page) {
     };
     const add = action('下载配置', () => edit('download', {
       activationCode:activation.value, confirmationCode:confirmation.value,
-    }, '已下载 Profile'));
+    }, '已下载 Profile'), '下载');
     const update = (operation, label) => action(label, async () => {
-      const target=list.value, targetEID=eid.value;
-      if (operation === 'delete' && !await confirmAction('永久移除选中的 eSIM Profile？')) return '';
-      if (list.value!==target || eid.value!==targetEID) return '选择已变化，请重新操作';
+      const target=list.value, targetEID=eid.value, targetSlot=slot.value, targetAID=currentCard()?.aid;
+      if (operation === 'delete') {
+        const entry=currentProfile();
+        if (!entry || !await confirmProfileRemoval(entry, targetEID)) return '';
+      }
+      if (list.value!==target || eid.value!==targetEID || slot.value!==targetSlot || currentCard()?.aid!==targetAID) {
+        return '选择已变化，请重新操作';
+      }
       const message = await edit(operation, {iccid:target, nickname:name.value, confirmed:operation === 'delete'},
         operation === 'nickname' ? '名称已更新' : label + '成功');
       if (message && (operation === 'enable' || operation === 'disable')) void refreshWfc();
       return message;
-    }, operation === 'nickname');
+    }, operation === 'nickname' || (operation === 'delete' && '删除'));
     const enable = update('enable','切换配置');
     const disable = update('disable','停用配置');
     const rename = update('nickname','保存名称');
@@ -8830,9 +8928,24 @@ function mountTailscale(page) {
 const syncPickers = new WeakMap();
 let openedPicker;
 
-function themedSelect(select, placeholder) {
+function compactPickerLabel(target) {
+  const name = document.createElement('span'), meta = document.createElement('span');
+  name.className = 'zte-picker-label';
+  meta.className = 'zte-picker-meta';
+  target.append(name, meta);
+  return (option, placeholder = '') => {
+    const title = option?.label || placeholder;
+    const hint = option?.hasAttribute('label') ? option.text : '';
+    setText(name, title);
+    if (name.title !== title) name.title = title;
+    setText(meta, hint);
+    meta.hidden = !hint;
+  };
+}
+
+function themedSelect(select, placeholder, compact = false) {
   const picker = document.createElement('div');
-  picker.className = 'zte-picker';
+  picker.className = compact ? 'zte-picker zte-picker-compact' : 'zte-picker';
   const button = actionButton('');
   button.className = 'select-trigger';
   button.setAttribute('aria-expanded','false');
@@ -8844,9 +8957,11 @@ function themedSelect(select, placeholder) {
   button.append(label,arrow);
   picker.append(button,select);
   select.style.display = 'none';
+  const renderCompact = compact ? compactPickerLabel(label) : null;
   const update = () => {
-    const value = select.selectedOptions[0]?.textContent || placeholder;
-    if (label.textContent !== value) label.textContent = value;
+    const option = select.selectedOptions[0];
+    if (renderCompact) renderCompact(option, placeholder);
+    else setText(label, option?.textContent || placeholder);
     if (button.disabled !== select.disabled) button.disabled = select.disabled;
   };
   syncPickers.set(select,update);
@@ -8855,7 +8970,7 @@ function themedSelect(select, placeholder) {
     if (openedPicker?.button === button) { openedPicker.close(); return; }
     openedPicker?.close();
     const list = document.createElement('div');
-    list.className = 'zte-picker-list';
+    list.className = compact ? 'zte-picker-list zte-picker-compact-list' : 'zte-picker-list';
     list.setAttribute('role','listbox');
     list.style.position = 'fixed';
     list.style.zIndex = '10000';
@@ -8885,8 +9000,9 @@ function themedSelect(select, placeholder) {
           list.append(section);
           addOptions(option);
         } else if (!option.disabled) {
-          const item = actionButton(option.textContent);
+          const item = actionButton(compact ? '' : option.textContent);
           item.className = 'choice-option';
+          if (compact) compactPickerLabel(item)(option);
           item.setAttribute('role','option');
           item.setAttribute('aria-selected',String(option.value === select.value));
           item.addEventListener('click', () => {

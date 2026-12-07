@@ -20,13 +20,19 @@ export function syncValue(control, value, force = false) {
 }
 
 export function syncOptions(select, values) {
-  const before = Array.from(select.options, option => [option.value, option.text, option.disabled]);
-  const after = values.map(option => [option.value, option.text, option.disabled]);
+  const snapshot = option => [option.value, option.text, option.disabled, option.getAttribute('label')];
+  const before = Array.from(select.options, snapshot);
+  const after = values.map(snapshot);
   if (JSON.stringify(before) === JSON.stringify(after)) return;
   const current = select.value;
   syncList(select, values, option => option.value, option => option, (live, option) => {
     setText(live, option.text);
     live.disabled = option.disabled;
+    const label = option.getAttribute('label');
+    if (live.getAttribute('label') !== label) {
+      if (label === null) live.removeAttribute('label');
+      else live.label = label;
+    }
   });
   if (values.some(option => option.value === current)) select.value = current;
   else if (baselines.get(select) === current) baselines.set(select, select.value);

@@ -568,6 +568,43 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
 }
 .zte-confirm-dialog::backdrop, .zte-phone-dialog::backdrop { background: rgba(15, 23, 42, .32); }
 .zte-confirm-dialog header h2::before { content: none; }
+.zte-confirm-dialog #zte-confirm-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-low);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.zte-confirm-dialog #zte-confirm-facts dt { color: var(--muted); }
+.zte-confirm-dialog #zte-confirm-facts dd { margin: 0; overflow-wrap: anywhere; }
+
+.zte-picker-compact, .zte-picker-compact .select-trigger { min-width: 0; }
+#app .zte-picker-compact .select-trigger { gap: 6px; }
+.zte-picker-compact .select-value,
+.zte-picker-list.zte-picker-compact-list .choice-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.zte-picker-compact .select-value { flex: 1; contain: inline-size; }
+.zte-picker-compact .zte-picker-label,
+.zte-picker-compact-list .zte-picker-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.zte-picker-meta {
+  flex: none;
+  color: var(--muted);
+  font-size: .72em;
+  font-variant-numeric: tabular-nums;
+}
 
 @media (max-width: 1024px) {
   #app .zte-overview-quick,
