@@ -117,6 +117,7 @@ func Run() {
 	ui := &webUI{app: a, assets: *web, stock: stockAPI{base: *stock, client: stockClient, zte: &zteAPI{base: stockURL, client: stockClient,
 		dailyQuotaPath: filepath.Join(*dir, "daily-quota.json"),
 		aclLabelsPath:  filepath.Join(*dir, "wifi-acl-labels.json")}}}
+	a.client.Transport = externalHTTPRouter{ui: ui, defaultTransport: a.client.Transport}
 	if zteB14 && stockURL == "http://127.0.0.1:8080" {
 		ui.stock.zte.settingsDB = "/data/user/0/com.zte.web/databases/web_settings.db"
 		ui.stock.zte.localGateway = hotspotGateway

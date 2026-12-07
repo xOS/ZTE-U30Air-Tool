@@ -14,6 +14,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/insomniacslk/dhcp/dhcpv4"
 	"github.com/insomniacslk/dhcp/dhcpv4/nclient4"
 	"golang.org/x/sys/unix"
 )
@@ -76,7 +77,7 @@ func acquireExternalIPv4(ctx context.Context, iface string) (netip.Prefix, netip
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(ctx, 16*time.Second)
 	defer cancel()
-	lease, err := client.Request(ctx)
+	lease, err := client.Request(ctx, dhcpv4.WithBroadcast(true))
 	if err != nil {
 		return netip.Prefix{}, netip.Addr{}, nil, 0, fmt.Errorf("模块未分配 DHCP 地址，请确认模块已注册网络后重试")
 	}

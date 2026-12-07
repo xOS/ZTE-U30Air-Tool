@@ -232,9 +232,9 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
   max-width: min(440px, calc(100% - 28px - env(safe-area-inset-left) - env(safe-area-inset-right)));
   min-height: 42px;
   margin: 0 auto;
-  padding: 10px 14px;
+  padding: 10px clamp(18px, 4vw, 22px);
   border: 0;
-  border-radius: 12px;
+  border-radius: 999px;
   background: var(--surface);
   color: var(--admin-ink);
   box-shadow: 0 4px 14px rgba(15, 23, 42, .10), 0 12px 30px rgba(15, 23, 42, .07);
@@ -524,7 +524,16 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
   box-shadow: 0 2px 8px rgba(15, 23, 42, .04);
 }
 #app .zte-overview-quick .zte-card-arrow { display: none; }
-#app .zte-overview-quick .zte-uptime { font-size: clamp(16px, 2.2vw, 26px); }
+.zte-tail-addresses {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0 0 12px;
+  font-size: 13px;
+}
+.zte-tail-addresses > dt { color: var(--admin-muted); }
+.zte-tail-addresses > dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.zte-tail-connection > .zte-save-feedback:not(:empty) { margin-block-start: 10px; }
 #app .zte-overview-details { gap: 10px; padding: 14px; }
 #app .zte-overview-details > h2 { margin: 0 0 2px; font-size: 17px; }
 #app .zte-overview-details .zte-live-card {
@@ -538,8 +547,16 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
 }
 #app .zte-overview-primary > [data-live-card="cpu"] { grid-column: auto; }
 
-#app .login-wrap { min-height: 100svh; }
-#app .login-card { max-width: 420px; padding: 22px; border-radius: 12px; }
+#app:has(.login-wrap) { display: block; padding: 0; }
+#app:has(.login-wrap) > .topbar { display: none; }
+#app .login-wrap {
+  min-height: 100vh;
+  min-height: 100svh;
+  grid-template-columns: minmax(0, 1fr);
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+#app .login-card { width: 100%; min-width: 0; max-width: 420px; padding: clamp(18px, 5vw, 26px); border-radius: 12px; }
 #app .login-card h1 { font-size: 20px; letter-spacing: normal; }
 #app .login-card .button { width: 100%; }
 .zte-confirm-dialog, .zte-phone-dialog {
@@ -624,7 +641,7 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  column-gap: clamp(11px, 1.2vw, 18px);
+  column-gap: clamp(8px, 1.2vw, 18px);
 }
 #app .zte-process-heading .zte-live-title { padding: 0; }
 #app .zte-process-heading .zte-live-icon {
@@ -696,25 +713,6 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
   #app .zte-live-dashboard [data-live-card="clients"] .zte-metric > strong {
     font-size: min(clamp(26px, 24cqi, 44px), clamp(26px, 100cqb * .60, 44px));
   }
-  #app .zte-live-dashboard .zte-uptime-main {
-    container-type: size;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    align-content: center;
-    flex: 1 0 auto;
-    min-block-size: clamp(28px, 17cqi, 48px);
-  }
-  #app .zte-live-dashboard .zte-uptime-main:has(.zte-uptime-days:not(:empty)) {
-    min-block-size: calc(clamp(28px, 17cqi, 48px) + clamp(12px, 6cqi, 20px) * 1.2);
-  }
-  #app .zte-live-dashboard .zte-overview-power {
-    --uptime-action-size: min(clamp(28px, 17cqi, 48px), clamp(28px, 100cqb * .72, 48px));
-    --uptime-readout-size: min(
-      clamp(14px, calc(.24 * (100cqi - 2 * (var(--uptime-action-size) + var(--uptime-action-gap)))), 48px),
-      clamp(14px, 100cqb * .68, 48px)
-    );
-    margin-inline: 0;
-  }
   #app .zte-live-dashboard :is(.zte-resource-usage, .zte-base-station-readings, .zte-overview-interfaces) {
     flex: 1 0 auto;
     align-content: center;
@@ -728,16 +726,6 @@ html:has(#app > .topbar) { scroll-padding-top: 76px; }
   }
   #app .zte-live-dashboard :is(.zte-overview-connectivity, .zte-overview-primary, .zte-overview-secondary) {
     grid-template-columns: minmax(0, 1fr);
-  }
-  #app .zte-overview-quick .zte-uptime-main {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-  }
-  #app .zte-overview-quick .zte-overview-power {
-    --uptime-action-size: clamp(22px, 17cqi, 28px);
-    --uptime-action-gap: 4px;
-    --uptime-readout-size: clamp(14px, calc((100cqi - 2 * (var(--uptime-action-size) + var(--uptime-action-gap))) * .24), 24px);
-    margin-inline: 0;
   }
   #app .zte-overview-quick [data-live-card="clients"] .zte-metric {
     margin-block: auto;

@@ -20,12 +20,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"local/zte-u30air-tool/internal/httpclient"
 	"local/zte-u30air-tool/internal/jsonvalue"
-	"local/zte-u30air-tool/internal/moduleinfo"
 	"local/zte-u30air-tool/internal/statefile"
 )
 
@@ -120,34 +118,6 @@ func (t *Tailscale) saveSettings(input map[string]any) (map[string]any, error) {
 		return nil, err
 	}
 	return map[string]any{"settings": cfg}, nil
-}
-
-func (t *Tailscale) stopOwned(ctx context.Context) {
-	var pid int
-	if statefile.ReadJSON(filepath.Join(t.dir, "daemon.pid"), &pid) != nil || pid <= 1 {
-		return
-	}
-	path, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-	path = strings.TrimSuffix(path, " (deleted)")
-	if !moduleinfo.BundledCorePath(path, t.binDir, "tailscaled") &&
-		!(filepath.Base(path) == "tailscaled" && filepath.Dir(filepath.Dir(path)) == filepath.Join(t.dir, "cores")) {
-		return
-	}
-	if syscall.Kill(pid, syscall.SIGTERM) != nil {
-		return
-	}
-	timer := time.NewTicker(100 * time.Millisecond)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-			if !tailSocket(t.localSocket()) {
-				return
-			}
-		}
-	}
 }
 
 func (t *Tailscale) updateStatus() map[string]any {

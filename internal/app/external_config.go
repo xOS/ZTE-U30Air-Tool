@@ -131,7 +131,7 @@ func externalPersistentAction(action string) (module, sim bool) {
 	switch action {
 	case "radio", "network", "usb-mode", "bands", "cell-lock", "band-baseline", "name":
 		return true, false
-	case "apn", "data-allow", "roaming", "operator", "auto-link", "auto-share",
+	case "apn", "data-allow", "roaming", "operator", "auto-link", "auto-share", "auto-local",
 		"call-answer", "call-reject", "call-notify":
 		return false, true
 	}
@@ -172,7 +172,7 @@ func (u *webUI) saveExternalChoice(identity object, action, value string) error 
 			values = map[string]string{}
 		}
 		values[action] = value
-		if action == "auto-share" && value == "1" {
+		if (action == "auto-share" || action == "auto-local") && value == "1" {
 			values["auto-link"] = "1"
 		}
 		if action == "call-answer" && value == "1" {
@@ -386,7 +386,7 @@ func (u *webUI) applyExternalChoice(ctx context.Context, modemID string, send ex
 	}
 	var result object
 	var err error
-	if action == "auto-link" || action == "auto-share" || action == "data-allow" {
+	if action == "auto-link" || action == "auto-share" || action == "auto-local" || action == "data-allow" {
 		if value != "0" && value != "1" {
 			return nil, fmt.Errorf("无效的自动恢复设置")
 		}
@@ -412,11 +412,15 @@ func (u *webUI) applyExternalChoice(ctx context.Context, modemID string, send ex
 	if err := u.saveExternalChoice(identity, action, value); err != nil {
 		return nil, err
 	}
-	if action == "data-allow" && value == "0" {
+	if (action == "data-allow" || action == "auto-local") && value == "0" {
 		u.externalUSBMu.Lock()
 		if link := u.externalUSBLink; link != nil && link.device == modemID {
-			link.remove(ctx, u.runner())
-			u.externalUSBLink = nil
+			if action == "data-allow" {
+				link.remove(ctx, u.runner())
+				u.externalUSBLink = nil
+			} else {
+				_, _ = u.manageExternalLink(ctx, []externalUSBModem{{id: modemID}}, "data-unlocal", modemID)
+			}
 		}
 		u.externalUSBMu.Unlock()
 	}
@@ -485,22 +489,35 @@ func (u *webUI) restoreExternalConfig(ctx context.Context, modem externalUSBMode
 			}
 		}
 	}
-	if choices["data-allow"] != "1" || choices["auto-link"] != "1" {
-		return
-	}
 	if !u.externalUSBMu.TryLock() {
 		return
 	}
 	defer u.externalUSBMu.Unlock()
+	sim := externalKey(stockText(identity, "iccid"))
+	if link := u.externalUSBLink; sim != "" && link != nil && link.device == modem.id &&
+		(choices["data-allow"] != "1" || link.sim != "" && link.sim != sim) {
+		link.remove(ctx, u.runner())
+		u.externalUSBLink = nil
+	}
+	if sim == "" || choices["data-allow"] != "1" || choices["auto-link"] != "1" {
+		return
+	}
 	action := "data-connect"
 	if u.externalUSBLink != nil {
-		if u.externalUSBLink.device != modem.id || choices["auto-share"] != "1" || u.externalUSBLink.share != nil {
+		if u.externalUSBLink.device != modem.id {
 			return
 		}
-		action = "data-share"
+		switch {
+		case choices["auto-local"] == "1" && u.externalUSBLink.local == nil:
+			action = "data-local"
+		case choices["auto-share"] == "1" && u.externalUSBLink.share == nil:
+			action = "data-share"
+		default:
+			return
+		}
 	}
 	if _, err := u.manageExternalLink(ctx, []externalUSBModem{modem}, action, modem.id); err == nil && u.externalUSBLink != nil {
-		u.externalUSBLink.sim = externalKey(stockText(identity, "iccid"))
+		u.externalUSBLink.sim = sim
 	}
 }
 

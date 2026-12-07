@@ -3,11 +3,88 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"local/zte-u30air-tool/internal/statefile"
 )
+
+func TestTailscaleResetLoginKeepsRoutingSettings(t *testing.T) {
+	manager := Tailscale{dir: t.TempDir()}
+	if err := statefile.SaveJSON(manager.statePath(), map[string]string{"profile": "example"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := statefile.SaveJSON(manager.marker(), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := statefile.SaveJSON(filepath.Join(manager.dir, "config.json"), tailSettings{Hostname: "my-router", SOCKSPort: 1055}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Route(t.Context(), "reset-login", nil); err == nil {
+		t.Fatal("reset was accepted without confirmation")
+	}
+	if state, err := manager.Route(t.Context(), "reset-login", map[string]any{"confirmed": true}); err != nil ||
+		state["canResetLogin"] != false || state["autoStart"] != false {
+		t.Fatalf("reset status = %v, %v", state, err)
+	}
+	if _, err := os.Stat(manager.statePath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the previous login state was retained")
+	}
+	if manager.settings().Hostname != "my-router" {
+		t.Fatal("reset discarded the saved device settings")
+	}
+}
+
+func TestOpenListLogoutAndResetKeepNativeConfiguration(t *testing.T) {
+	dir := t.TempDir()
+	manager := NewOpenList(dir, dir)
+	data := filepath.Join(dir, "data")
+	if err := os.Mkdir(data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(data, "config.json")
+	if err := statefile.SaveJSON(configPath, map[string]any{
+		"jwt_secret": "previous-session-secret", "scheme": map[string]int{"http_port": 5248},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := statefile.SaveJSON(manager.initialPath(), openListInitialLogin{Username: "library", Password: "previous-password", Ready: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "openlist"), []byte(`#!/bin/sh
+test "$1" = admin && test "$2" = set && test "$4" = --data || exit 1
+printf 'admin user has been updated:\nusername: library\npassword: %s\n' "$3"
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Route(t.Context(), map[string]any{"action": "reset-login"}); err == nil {
+		t.Fatal("reset was accepted without confirmation")
+	}
+	previousSecret := "previous-session-secret"
+	for _, action := range []string{"logout", "reset-login"} {
+		state, err := manager.Route(t.Context(), map[string]any{"action": action, "confirmed": true})
+		if err != nil || state["processActive"] != false {
+			t.Fatalf("%s should preserve stopped state: %v, %v", action, state, err)
+		}
+		var config struct {
+			Secret string         `json:"jwt_secret"`
+			Scheme map[string]int `json:"scheme"`
+		}
+		if err := statefile.ReadJSON(configPath, &config); err != nil || config.Secret == previousSecret || len(config.Secret) < 32 || config.Scheme["http_port"] != 5248 {
+			t.Fatalf("%s did not rotate the session signing key while retaining configuration", action)
+		}
+		previousSecret = config.Secret
+		login, err := manager.Route(t.Context(), map[string]any{"action": "credentials"})
+		pwd, _ := login["initialPassword"].(string)
+		if err != nil || login["username"] != "library" ||
+			action == "logout" && pwd != "previous-password" || action == "reset-login" && len(pwd) < 32 {
+			t.Fatalf("%s returned unexpected credentials", action)
+		}
+	}
+}
 
 func TestTailscaleSettings(t *testing.T) {
 	manager := Tailscale{dir: t.TempDir()}

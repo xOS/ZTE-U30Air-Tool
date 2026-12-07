@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +22,41 @@ import (
 	"local/zte-u30air-tool/internal/sms"
 	"local/zte-u30air-tool/internal/statefile"
 )
+
+func TestOverviewExternalWiFiCallingUsesCurrentProfile(t *testing.T) {
+	const device = "1-1/1/5"
+	now := time.Now()
+	status := object{"id": device, "operatorName": "中国电信", "sampledAt": now.UnixMilli()}
+	ui := &webUI{}
+	ui.externalCellular.Store(device, externalCellularSample{status: status, profileKey: "current"})
+	calling := func() object {
+		return asObject(ui.overviewExternalCellular(now)[0]["wifiCalling"])
+	}
+	runtime := &externalWFCRuntime{}
+	ui.externalWFC.Store(device, runtime)
+	if got := calling(); got != nil {
+		t.Fatalf("Wi-Fi Calling shown for a disabled line: %v", got)
+	}
+	profile := wfcSMSProfile{slot: -1, subscription: 0, key: "current"}
+	runtime.sms.profile = profile
+	runtime.sms.state = "waiting-network"
+	if got := calling(); got["enabled"] != true || got["underlayAvailable"] != false {
+		t.Fatalf("enabled line without a connection was not shown: %v", got)
+	}
+	runtime.sms.underlay = "cellular"
+	process := &wfcSMSProcess{profile: profile}
+	runtime.sms.process = process
+	runtime.sms.applyLiveEvent(process, wfcSMSEvent{Kind: "state", Attempt: 1, State: "ready", Tunnel: true}, now)
+	runtime.sms.applyLiveEvent(process, wfcSMSEvent{Kind: "received", Attempt: 1}, now)
+	live := calling()
+	if sms := asObject(live["wifiSMS"]); live["underlayAvailable"] != true || sms["registered"] != true || sms["receivedAt"] != now.UnixMilli() {
+		t.Fatalf("live registration and delivery evidence missing: %v", live)
+	}
+	runtime.sms.profile.key = "different"
+	if got := calling(); got != nil || status["wifiCalling"] != nil {
+		t.Fatalf("state from another profile appeared in the overview: %v", got)
+	}
+}
 
 func TestExternalESIMEIDWithUSBResponseFraming(t *testing.T) {
 	const eid = "89044045846727494812345678901234"
@@ -291,6 +328,25 @@ NetworkAgentInfo{network{104} InterfaceName: wlan0 DnsAddresses: [ /192.0.2.4 ] 
 	}
 	if wifi := chooseExternalWFCUnderlay(links, "wifi"); wifi.iface != "" {
 		t.Fatal("explicit Wi-Fi must not fall through to cellular data")
+	}
+}
+
+func TestExternalLocalRoutePreservesOtherTraffic(t *testing.T) {
+	link := externalUSBLink{iface: "usb1", address: netip.MustParsePrefix("192.168.225.22/24"), gateway: netip.MustParseAddr("192.168.225.1")}
+	commands := externalLocalCommands(link)
+	last := commands[len(commands)-1]
+	if got := strings.Join(last.start, " "); got != "-4 rule add pref 28950 iif lo fwmark 0x0/0x1ffff lookup 32499" {
+		t.Fatalf("unexpected local-only rule: %s", got)
+	}
+	for _, command := range commands {
+		if strings.Join(command.start[3:], " ") != strings.Join(command.stop[3:], " ") || command.stop[2] != "del" {
+			t.Fatalf("route cannot be removed exactly: %+v", command)
+		}
+	}
+	if !slices.ContainsFunc(commands, func(cmd relayCommand) bool {
+		return strings.Join(cmd.start, " ") == "-4 route add throw 192.168.0.0/16 table 32499"
+	}) {
+		t.Fatal("local management addresses could use the expansion default route")
 	}
 }
 

@@ -56,6 +56,7 @@ func (u *webUI) zteLiveStatus(ctx context.Context, password string) object {
 	if u.zteB14Station {
 		u.repeater.applyStatus(view)
 	}
+	view["externalCellular"] = u.overviewExternalCellular(now)
 	if u.esimChanging.Load() {
 		applyZTESIMView(view, object{"state": "switching"})
 		return view
@@ -76,17 +77,41 @@ func (u *webUI) zteLiveStatus(ctx context.Context, password string) object {
 		view["radio"] = radio
 	}
 	view["rates"] = u.networkRates.sample(ctx, u.runner())
+	return view
+}
+
+type externalCellularSample struct {
+	status     object
+	profileKey string
+}
+
+func (u *webUI) overviewExternalCellular(now time.Time) []object {
 	expansions := []object{}
-	u.externalCellular.Range(func(_, raw any) bool {
-		line := raw.(object)
+	u.externalCellular.Range(func(device, raw any) bool {
+		sample := raw.(externalCellularSample)
+		line := sample.status
 		if at, ok := line["sampledAt"].(int64); ok && now.UnixMilli()-at < 45000 {
+			if runtime, ok := u.externalWFC.Load(device); ok {
+				sms := &runtime.(*externalWFCRuntime).sms
+				if live := sms.liveForKey(-1, "0", sample.profileKey); live != nil {
+					line = maps.Clone(line)
+					line["wifiCalling"] = object{
+						"enabled":           true,
+						"underlayAvailable": stockText(live, "underlay") != "",
+						"wifiSMS": object{
+							"tunnel": live["tunnel"], "registered": live["registered"],
+							"downlinkInterrupted": live["downlinkInterrupted"],
+							"receivedAt":          live["receivedAt"], "sendState": live["sendState"],
+						},
+					}
+				}
+			}
 			expansions = append(expansions, line)
 		}
 		return true
 	})
 	slices.SortFunc(expansions, func(a, b object) int { return strings.Compare(stockText(a, "id"), stockText(b, "id")) })
-	view["externalCellular"] = expansions
-	return view
+	return expansions
 }
 
 // The local metrics and the native dashboard skeleton never wait for Goform or netstats.

@@ -644,7 +644,7 @@ func (u *webUI) sampleExternalCellular(ctx context.Context, modem externalUSBMod
 		u.rememberExternalReadings(modem.id, identity)
 		u.staleExternalReadings(modem.id)
 	}
-	u.externalCellular.Store(modem.id, status)
+	u.externalCellular.Store(modem.id, externalCellularSample{status: status, profileKey: externalWFCProfileKey(identity)})
 }
 
 func (u *webUI) externalNoticeConfig(device string) settings {

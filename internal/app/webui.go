@@ -73,6 +73,7 @@ type webUI struct {
 	externalUSBMu    sync.Mutex
 	externalATLocks  sync.Map
 	externalUSBLink  *externalUSBLink
+	externalHTTP     atomic.Pointer[http.Transport]
 	externalComms    externalCommunications
 	externalSettings externalSettings
 	externalWFC      sync.Map
@@ -368,6 +369,9 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 	case "/v1/ssh":
 		data, err = u.ssh.Route(input)
 	case "/v1/openlist":
+		if action := stockText(input, "action"); action == "logout" || action == "reset-login" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(45 * time.Second))
+		}
 		data, err = u.openList.Route(r.Context(), input)
 	case "/v1/network/tuning":
 		data, err = u.networkTuning.Route(r.Context(), input)
@@ -946,6 +950,11 @@ func (u *webUI) stockCommand(r *http.Request, password string, input object) (ob
 			return u.setZTEMobileData(r.Context(), payload)
 		case method == "set" && cmd == 128 && u.zteB14:
 			return u.setZTERoamingPolicy(r.Context(), payload)
+		case method == "set" && cmd == 600 && u.zteB14:
+			if stockText(payload, "usb_network_protocal", "usb_mode") != "2" {
+				return nil, fmt.Errorf("当前固件仅支持 CDC-ECM USB 上网")
+			}
+			return u.usbSettings(r.Context(), password, object{"action": "apply", "mode": "network", "protocol": "ecm"})
 		case method == "set" && cmd == 153:
 			value := stockText(payload, "enabled", "upnp_setting_option")
 			if value != "0" && value != "1" && value != "true" && value != "false" {

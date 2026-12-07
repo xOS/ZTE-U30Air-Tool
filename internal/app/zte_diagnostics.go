@@ -307,6 +307,7 @@ func (u *webUI) internetSpeed(ctx context.Context, node string) (object, error) 
 	ctx, cancel := context.WithTimeout(ctx, 44*time.Second)
 	defer cancel()
 	client := httpclient.New()
+	client.Transport = externalHTTPRouter{ui: u, defaultTransport: client.Transport}
 	defer client.CloseIdleConnections()
 	var domesticErr error
 	if node != "cloudflare" {

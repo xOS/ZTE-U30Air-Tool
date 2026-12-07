@@ -152,7 +152,7 @@ func (u *webUI) nativeWFCExternalNetwork() wfcEngineNetwork {
 	u.externalUSBMu.Lock()
 	defer u.externalUSBMu.Unlock()
 	link := u.externalUSBLink
-	if link == nil || !link.alive() || time.Now().After(link.expires) {
+	if link == nil || !link.valid() {
 		return wfcEngineNetwork{}
 	}
 	dns := link.dns

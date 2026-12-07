@@ -42,7 +42,7 @@ func TestSampleProcessesRanksRSSAndUsesOnlyProcessNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	const page = 16 << 10
-	want := []processUsage{{21, "first", 250 * page}, {22, "com.example.android:secondary", 250 * page},
+	want := []processUsage{{21, "first", 250 * page}, {22, "android", 250 * page},
 		{101, "fallback", 40 * page}, {200, "fourth", 30 * page}, {201, "fifth", 25 * page}}
 	got := sampleProcesses(root, page)
 	if got == nil || got.Count != 9 || !slices.Equal(got.Top, want) {

@@ -138,6 +138,8 @@ func TestZTEB14USBGadgetKeepsAuthenticatedTCPDebugging(t *testing.T) {
 			return nil, nil
 		case name == "/system/bin/cat" && slices.Equal(args, []string{zteUSBDataPath}):
 			return []byte(dataGate), nil
+		case name == "/system/bin/cat" && slices.Equal(args, []string{zteUSBRolePath}):
+			return []byte("host [device]"), nil
 		case name == "/system/bin/sh" && len(args) == 2 && args[0] == "-c":
 			for _, value := range []string{"0", "1"} {
 				if args[1] == "printf %s "+value+" > "+zteUSBDataPath {
@@ -184,8 +186,8 @@ func TestZTEB14USBGadgetKeepsAuthenticatedTCPDebugging(t *testing.T) {
 		t.Fatalf("wired ADB off not persisted, or ECM changed: %v, %v, %v", wired, properties, err)
 	}
 	for _, test := range []struct{ mode, protocol, expected string }{
-		{"adb", "", "ecm,mtp,adb"}, {"charge", "", "ecm,mtp,adb"}, {"files", "", "mtp,adb"},
-		{"network", "rndis", "rndis,mtp,adb"}, {"network", "ecm", "ecm,mtp,adb"},
+		{"adb", "", "ecm,mtp,adb"}, {"charge", "", "ecm,mtp,adb"},
+		{"files", "", "ecm,mtp,adb"}, {"network", "ecm", "ecm,mtp,adb"},
 	} {
 		result, err := ui.usbSettings(t.Context(), "", object{"action": "apply", "mode": test.mode, "protocol": test.protocol})
 		if err != nil || properties["sys.usb.state"] != test.expected {
@@ -197,6 +199,14 @@ func TestZTEB14USBGadgetKeepsAuthenticatedTCPDebugging(t *testing.T) {
 		if (dataGate == "0") != (test.mode == "charge") {
 			t.Fatalf("wrong port data state %s for %s", dataGate, test.mode)
 		}
+		read, err := ui.usbSettings(t.Context(), "", object{})
+		if err != nil || (test.mode == "charge" && read["mode"] != "charge") ||
+			(test.mode != "charge" && (read["mode"] != "network" || read["selectedMode"] != test.mode)) {
+			t.Fatalf("wrong USB refresh result for %s: %v, %v", test.mode, read, err)
+		}
+	}
+	if _, err := ui.usbSettings(t.Context(), "", object{"action": "apply", "mode": "network", "protocol": "rndis"}); err == nil || properties["sys.usb.state"] != "ecm,mtp,adb" {
+		t.Fatalf("unsafe RNDIS profile disturbed active USB: %v", err)
 	}
 }
 

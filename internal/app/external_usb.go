@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -74,6 +75,7 @@ type externalUSBLink struct {
 	raised        bool
 	acceptRA      string
 	share         *externalHotspot
+	local         *externalLocalRoute
 }
 
 const externalRouteTable = "32498"
@@ -98,7 +100,7 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 	if err != nil {
 		return nil, fmt.Errorf("无法读取系统 USB 设备列表")
 	}
-	if slices.Contains([]string{"data-connect", "data-disconnect", "data-test", "data-share", "data-unshare"}, action) {
+	if slices.Contains([]string{"data-connect", "data-disconnect", "data-test", "data-share", "data-unshare", "data-local", "data-unlocal"}, action) {
 		device := stockText(input, "device")
 		modem, err := u.pickExternalModem(modems, device)
 		if err != nil {
@@ -115,13 +117,14 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 		}
 		defer u.externalUSBMu.Unlock()
 		var sim string
-		if action == "data-connect" || action == "data-share" {
+		var identity object
+		if action == "data-connect" || action == "data-share" || action == "data-local" {
 			for _, modem := range modems {
 				if modem.id != device {
 					continue
 				}
 				allowed, err := withExternalAT(ctx, modem, openExternalAT, func(ctx context.Context, send externalATSend, _ uint8) (object, error) {
-					identity := readExternalIdentity(ctx, send)
+					identity = readExternalIdentity(ctx, send)
 					sim = externalKey(stockText(identity, "iccid"))
 					return object{"allowed": sim != "" && u.externalSavedValues(identity)["data-allow"] == "1"}, nil
 				})
@@ -142,7 +145,13 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 		if err == nil && u.externalUSBLink != nil && u.externalUSBLink.device == device && sim != "" {
 			u.externalUSBLink.sim = sim
 		}
-		if err == nil && (action == "data-disconnect" || action == "data-unshare") {
+		if err == nil && action == "data-local" {
+			if saveErr := u.saveExternalChoice(identity, "auto-local", "1"); saveErr != nil {
+				_, _ = u.manageExternalLink(ctx, modems, "data-unlocal", device)
+				return nil, saveErr
+			}
+		}
+		if err == nil && (action == "data-disconnect" || action == "data-unshare" || action == "data-unlocal") {
 			for _, modem := range modems {
 				if modem.id != device {
 					continue
@@ -150,9 +159,14 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 				_, saveErr := withExternalATLimit(ctx, modem, openExternalAT, 4*time.Second, func(ctx context.Context, send externalATSend, _ uint8) (object, error) {
 					identity := readExternalIdentity(ctx, send)
 					values := u.externalSavedValues(identity)
-					which := []string{"auto-share"}
-					if action == "data-disconnect" {
-						which = append(which, "auto-link")
+					var which []string
+					switch action {
+					case "data-disconnect":
+						which = []string{"auto-link", "auto-share", "auto-local"}
+					case "data-unshare":
+						which = []string{"auto-share"}
+					case "data-unlocal":
+						which = []string{"auto-local"}
 					}
 					for _, key := range which {
 						if values[key] == "1" {
@@ -274,7 +288,7 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 		}
 		return nil, fmt.Errorf("扩展设备已断开，请重新扫描")
 	}
-	var linkedDevice, sharedDevice string
+	var linkedDevice, sharedDevice, localDevice string
 	linkChecked := u.externalUSBMu.TryLock()
 	if linkChecked {
 		u.expireExternalLink(ctx, modems)
@@ -282,6 +296,9 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 			linkedDevice = link.device
 			if link.share != nil {
 				sharedDevice = link.device
+			}
+			if link.local != nil {
+				localDevice = link.device
 			}
 		}
 		u.externalUSBMu.Unlock()
@@ -311,10 +328,11 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 		if linkChecked {
 			row["dataConnected"] = modem.id == linkedDevice
 			row["hotspotShared"] = modem.id == sharedDevice
+			row["localShared"] = modem.id == localDevice
 		}
 		devices = append(devices, row)
 	}
-	role := externalUSBRole(statefile.ReadText("/sys/class/typec/port0/data_role"))
+	role := externalUSBRole(statefile.ReadText(zteUSBRolePath))
 	return object{"usbRole": role, "devices": devices}, nil
 }
 
@@ -330,7 +348,7 @@ func (u *webUI) expireExternalLink(ctx context.Context, modems []externalUSBMode
 	if link == nil {
 		return
 	}
-	if !time.Now().Before(link.expires) || !link.alive() ||
+	if !link.valid() ||
 		!slices.ContainsFunc(modems, func(modem externalUSBModem) bool { return modem.id == link.device }) {
 		link.remove(ctx, u.runner())
 		u.externalUSBLink = nil
@@ -342,6 +360,10 @@ func (l externalUSBLink) alive() bool {
 	return err == nil && iface.Index == l.index
 }
 
+func (l externalUSBLink) valid() bool {
+	return l.alive() && (l.expires.IsZero() || time.Now().Before(l.expires))
+}
+
 func externalIP(ctx context.Context, run commandFunc, args ...string) ([]byte, error) {
 	return run(ctx, "/system/bin/ip", args...)
 }
@@ -349,6 +371,9 @@ func externalIP(ctx context.Context, run commandFunc, args ...string) ([]byte, e
 func (l externalUSBLink) remove(ctx context.Context, run commandFunc) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	defer cancel()
+	if l.local != nil {
+		l.local.stop(ctx, run)
+	}
 	if l.share != nil {
 		l.share.stop(ctx, run)
 	}
@@ -376,11 +401,32 @@ func externalRAToggle(iface string) string {
 func (u *webUI) manageExternalLink(ctx context.Context, modems []externalUSBModem, action, device string) (object, error) {
 	run := u.runner()
 	link := u.externalUSBLink
-	if link != nil && (!link.alive() || !time.Now().Before(link.expires)) {
+	if link != nil && !link.valid() {
 		link.remove(ctx, run)
 		link, u.externalUSBLink = nil, nil
 	}
 	switch action {
+	case "data-local", "data-unlocal":
+		if link == nil || link.device != device {
+			return nil, fmt.Errorf("请先连接扩展数据网卡")
+		}
+		if action == "data-unlocal" {
+			if link.local != nil {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				link.local.stop(cleanup, run)
+				cancel()
+				link.local = nil
+			}
+			return object{"localShared": false, "message": "已恢复本机原有出口"}, nil
+		}
+		if link.local == nil {
+			local, err := u.startExternalLocalRoute(ctx, *link)
+			if err != nil {
+				return nil, err
+			}
+			link.local = local
+		}
+		return object{"localShared": true, "message": "本机 IPv4 已使用扩展网卡"}, nil
 	case "data-share", "data-unshare":
 		if link == nil || link.device != device {
 			return nil, fmt.Errorf("请先连接扩展数据网卡")
@@ -437,14 +483,162 @@ func (u *webUI) manageExternalLink(ctx context.Context, modems []externalUSBMode
 			if network["driver"] != "cdc_ether" {
 				continue
 			}
-			return u.connectExternalLink(ctx, device, stockText(network, "name"))
+			return u.connectExternalLink(ctx, modem, stockText(network, "name"))
 		}
 		return nil, fmt.Errorf("请先切换为 ECM 并重启扩展设备，等待 USB 网卡出现")
 	}
 	return nil, fmt.Errorf("扩展设备已断开，请重新扫描")
 }
 
-func (u *webUI) connectExternalLink(ctx context.Context, device, name string) (object, error) {
+const externalLocalTable = "32499"
+const externalLocalPriority = "28950"
+
+type externalLocalRoute struct {
+	ui        *webUI
+	commands  []relayCommand
+	transport *http.Transport
+}
+
+func (route *externalLocalRoute) stop(ctx context.Context, run commandFunc) {
+	route.ui.externalHTTP.CompareAndSwap(route.transport, nil)
+	if route.transport != nil {
+		route.transport.CloseIdleConnections()
+	}
+	for i := len(route.commands) - 1; i >= 0; i-- {
+		args := route.commands[i].stop
+		_, _ = externalIP(ctx, run, args...)
+	}
+}
+
+func externalLocalCommands(link externalUSBLink) []relayCommand {
+	var rules []relayCommand
+	add := func(kind string, args ...string) {
+		rules = append(rules, relayCommand{
+			start: append([]string{"-4", kind, "add"}, args...),
+			stop:  append([]string{"-4", kind, "del"}, args...),
+		})
+	}
+	add("route", link.address.Masked().String(), "dev", link.iface, "scope", "link", "src", link.address.Addr().String(), "table", externalLocalTable)
+	for _, local := range []string{"10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"} {
+		if link.address.Masked().String() != local {
+			add("route", "throw", local, "table", externalLocalTable)
+		}
+	}
+	add("route", "default", "via", link.gateway.String(), "dev", link.iface, "table", externalLocalTable)
+	// Limit the fallback to local sockets without an Android network or VPN mark.
+	add("rule", "pref", externalLocalPriority, "iif", "lo", "fwmark", "0x0/0x1ffff", "lookup", externalLocalTable)
+	return rules
+}
+
+func (u *webUI) startExternalLocalRoute(ctx context.Context, link externalUSBLink) (*externalLocalRoute, error) {
+	if dialExternalNetwork == nil || probeExternalLink == nil {
+		return nil, fmt.Errorf("当前平台不支持本机使用扩展网卡")
+	}
+	probe, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if err := probeExternalLink(probe, link.iface, link.address.Addr()); err != nil {
+		return nil, err
+	}
+	run := u.runner()
+	routes, _ := externalIP(ctx, run, "-4", "route", "show", "table", externalLocalTable)
+	rules, err := externalIP(ctx, run, "-4", "rule", "show")
+	if err != nil || strings.TrimSpace(string(routes)) != "" ||
+		strings.Contains("\n"+string(rules), "\n"+externalLocalPriority+":") ||
+		strings.Contains(string(rules), "lookup "+externalLocalTable) {
+		return nil, fmt.Errorf("本机扩展出口的路由表已被占用")
+	}
+	local := &externalLocalRoute{ui: u}
+	success := false
+	defer func() {
+		if !success {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			local.stop(cleanup, run)
+		}
+	}()
+	for _, command := range externalLocalCommands(link) {
+		if _, err := externalIP(ctx, run, command.start...); err != nil {
+			return nil, fmt.Errorf("无法应用本机扩展出口路由：%w", err)
+		}
+		local.commands = append(local.commands, command)
+	}
+	selected, err := externalIP(ctx, run, "-4", "route", "get", "223.5.5.5")
+	if err != nil || !strings.Contains(" "+strings.Join(strings.Fields(string(selected)), " ")+" ", " dev "+link.iface+" ") {
+		return nil, fmt.Errorf("Android 当前路由优先级阻止本机使用扩展网卡")
+	}
+	local.transport = externalHTTPTransportFor(link)
+	u.externalHTTP.Store(local.transport)
+	success = true
+	return local, nil
+}
+
+func externalHTTPTransportFor(link externalUSBLink) *http.Transport {
+	servers := append(slices.Clone(link.dns), link.gateway.String())
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, _, endpoint string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(endpoint)
+		if err != nil {
+			return nil, err
+		}
+		var ips []netip.Addr
+		if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+			if addr.Is4() {
+				ips = []netip.Addr{addr}
+			}
+		} else {
+			for _, server := range servers {
+				resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return dialExternalNetwork(ctx, link.iface, network+"4", link.address.Addr(), net.JoinHostPort(server, "53"))
+				}}
+				query, cancel := context.WithTimeout(ctx, 2*time.Second)
+				ips, _ = resolver.LookupNetIP(query, "ip4", host)
+				cancel()
+				if len(ips) != 0 {
+					break
+				}
+			}
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("扩展网卡无法解析目标的 IPv4 地址")
+		}
+		for _, ip := range ips {
+			conn, dialErr := dialExternalNetwork(ctx, link.iface, "tcp4", link.address.Addr(), net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			err = dialErr
+		}
+		return nil, err
+	}
+	return transport
+}
+
+type externalHTTPRouter struct {
+	ui               *webUI
+	defaultTransport http.RoundTripper
+}
+
+func (r externalHTTPRouter) RoundTrip(request *http.Request) (*http.Response, error) {
+	host := request.URL.Hostname()
+	if address, err := netip.ParseAddr(host); strings.EqualFold(host, "localhost") ||
+		strings.HasSuffix(strings.ToLower(host), ".local") ||
+		err == nil && (address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast()) {
+		return r.defaultTransport.RoundTrip(request)
+	}
+	if transport := r.ui.externalHTTP.Load(); transport != nil {
+		return transport.RoundTrip(request)
+	}
+	return r.defaultTransport.RoundTrip(request)
+}
+
+func (r externalHTTPRouter) CloseIdleConnections() {
+	if transport, ok := r.defaultTransport.(*http.Transport); ok {
+		transport.CloseIdleConnections()
+	}
+}
+
+func (u *webUI) connectExternalLink(ctx context.Context, modem externalUSBModem, name string) (object, error) {
 	iface, err := net.InterfaceByName(name)
 	if err != nil {
 		return nil, fmt.Errorf("外接网卡已断开")
@@ -466,7 +660,7 @@ func (u *webUI) connectExternalLink(ctx context.Context, device, name string) (o
 		strings.Contains(string(rules), "lookup "+externalRouteTable) {
 		return nil, fmt.Errorf("外接网卡专用路由表不可用")
 	}
-	link := externalUSBLink{device: device, iface: name, index: iface.Index, raised: iface.Flags&net.FlagUp == 0}
+	link := externalUSBLink{device: modem.id, iface: name, index: iface.Index, raised: iface.Flags&net.FlagUp == 0}
 	committed := false
 	defer func() {
 		if !committed {
@@ -483,8 +677,21 @@ func (u *webUI) connectExternalLink(ctx context.Context, device, name string) (o
 		return nil, fmt.Errorf("无法启用外接 USB 网卡")
 	}
 	address, gateway, dns, lifetime, err := acquireExternalLease(ctx, name)
+	fallback := err != nil
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil || !strings.Contains(strings.ToUpper(modem.product), "QDC507") || probeExternalLink == nil {
+			return nil, err
+		}
+		// This model retains its ECM gateway even when its DHCP server stops replying.
+		address = netip.MustParsePrefix("192.168.225.22/24")
+		gateway = netip.MustParseAddr("192.168.225.1")
+		arp, stop := context.WithTimeout(ctx, 3*time.Second)
+		_, probeErr := run(arp, "/data/adb/magisk/busybox", "arping", "-D", "-q", "-I", name, "-c", "2", "-w", "2", address.Addr().String())
+		stop()
+		if probeErr != nil {
+			return nil, fmt.Errorf("扩展网卡 DHCP 未回应，备用地址未通过冲突检测")
+		}
+		dns = []string{"223.5.5.5", "1.1.1.1", gateway.String()}
 	}
 	if !link.alive() {
 		return nil, fmt.Errorf("申请地址期间外接网卡已变化")
@@ -492,7 +699,10 @@ func (u *webUI) connectExternalLink(ctx context.Context, device, name string) (o
 	if err := validateZTERelaySubnet(address, name); err != nil {
 		return nil, fmt.Errorf("扩展设备分配的网段与本机现有网络冲突")
 	}
-	link.address, link.gateway, link.dns, link.expires = address, gateway, dns, time.Now().Add(lifetime)
+	link.address, link.gateway, link.dns = address, gateway, dns
+	if !fallback {
+		link.expires = time.Now().Add(lifetime)
+	}
 	for _, args := range [][]string{
 		{"-4", "addr", "add", address.String(), "dev", name, "noprefixroute"},
 		{"-4", "route", "add", address.Masked().String(), "dev", name, "scope", "link", "src", address.Addr().String(), "table", externalRouteTable},
@@ -503,8 +713,19 @@ func (u *webUI) connectExternalLink(ctx context.Context, device, name string) (o
 			return nil, fmt.Errorf("无法建立外接网卡专用路由")
 		}
 	}
+	if fallback {
+		probe, stop := context.WithTimeout(ctx, 8*time.Second)
+		defer stop()
+		if err := probeExternalLink(probe, name, address.Addr()); err != nil {
+			return nil, fmt.Errorf("扩展网卡 DHCP 未回应，备用地址也无法通过扩展网卡访问公网")
+		}
+	}
 	committed = true
 	u.externalUSBLink = &link
+	u.wfcSMS.refresh()
+	if fallback {
+		return object{"dataConnected": true, "message": "备用地址已连接 " + address.String()}, nil
+	}
 	return object{"dataConnected": true, "message": "已获取 " + address.String()}, nil
 }
 

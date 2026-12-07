@@ -141,11 +141,28 @@ func processDisplayName(dir string) string {
 		var name [256]byte
 		n, _ := file.Read(name[:])
 		_ = file.Close()
-		if arg, _, _ := strings.Cut(string(name[:n]), "\x00"); strings.TrimSpace(arg) != "" {
-			return filepath.Base(strings.TrimSpace(arg))
+		if arg, _, complete := strings.Cut(string(name[:n]), "\x00"); (complete || n < len(name)) && strings.TrimSpace(arg) != "" {
+			return shortProcessName(arg)
 		}
 	}
-	return statefile.ReadText(filepath.Join(dir, "comm"))
+	return shortProcessName(statefile.ReadText(filepath.Join(dir, "comm")))
+}
+
+var androidProcessPackage = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*){2,}$`)
+
+func shortProcessName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	base := filepath.Base(name)
+	if base == name {
+		pkg, _, _ := strings.Cut(base, ":")
+		if androidProcessPackage.MatchString(pkg) {
+			return pkg[strings.LastIndexByte(pkg, '.')+1:]
+		}
+	}
+	return base
 }
 
 func cellularStatus(raw object) object {

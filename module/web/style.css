@@ -1362,27 +1362,34 @@ html, body { background: var(--canvas); }
   line-height: 1.25;
 }
 .zte-uptime-main {
-  margin-block: auto;
+  container-type: size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  flex: 1 0 auto;
+  min-block-size: clamp(44px, 25cqi, 84px);
   text-align: center;
 }
 .zte-uptime-days {
   display: block;
+  margin-block-end: clamp(2px, 5cqb, 6px);
   color: var(--muted);
-  font-size: clamp(12px, 6cqi, 20px);
+  font-size: clamp(11px, min(8cqi, 26cqb), 25px);
   font-weight: 630;
   line-height: 1.2;
 }
 .zte-uptime-days:empty { display: none; }
 .zte-overview-power {
-  --uptime-action-size: clamp(28px, 17cqi, 48px);
-  --uptime-action-gap: clamp(4px, calc(9cqi - 6.5px), 13px);
-  --uptime-readout-size: clamp(14px, calc(.24 * (100cqi + 18px - 2 * (var(--uptime-action-size) + var(--uptime-action-gap)))), 48px);
+  --uptime-action-gap: clamp(3px, 3cqi, 12px);
+  /* Leave room for the eight clock characters, both square buttons and their gaps. */
+  --uptime-readout-size: clamp(13px,
+    min(calc((100cqi - 2 * var(--uptime-action-gap) - 8px) * .16), 53cqb), 46px);
+  --uptime-action-size: max(22px, calc(var(--uptime-readout-size) + 4px));
   display: grid;
   grid-template-columns: auto minmax(0, max-content) auto;
   justify-content: center;
   align-items: center;
   gap: var(--uptime-action-gap);
-  margin-inline: -9px;
 }
 .zte-overview-power > button {
   display: grid;
@@ -1468,7 +1475,7 @@ html, body { background: var(--canvas); }
   border-block-start: 1px solid var(--outline-variant);
 }
 .zte-cpu-readings { display: grid; gap: 9px; }
-.zte-process-heading, .zte-process-ranking {
+.zte-process-heading {
   display: grid;
   gap: 5px;
   min-width: 0;
@@ -1478,19 +1485,55 @@ html, body { background: var(--canvas); }
   line-height: 1.2;
   white-space: nowrap;
 }
+.zte-process-ranking {
+  min-width: 0;
+  padding: 3px 6px;
+  border-radius: 8px;
+  background: var(--surface-low);
+}
 .zte-process-list {
-  display: grid;
-  gap: 1px;
   margin: 0;
   padding: 0;
-  padding-inline-start: 1.45em;
   list-style: decimal;
   font-size: clamp(12px, 1.05vw, 14px);
-  line-height: 1.2;
+  line-height: 1.15;
 }
-.zte-process-list > li { min-width: 0; }
-.zte-process-list > li::marker { color: var(--muted); font-variant-numeric: tabular-nums; }
-.zte-process-list > li > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.zte-process-list > li {
+  position: relative;
+  padding: 1px 0 1px 21px;
+}
+.zte-process-list > li + li { border-block-start: 1px solid var(--outline-variant); }
+.zte-process-list > li::marker { color: transparent; }
+.zte-process-list > li::before {
+  content: counter(list-item) / "";
+  position: absolute;
+  inset-inline-start: 0;
+  inset-block-start: 50%;
+  display: grid;
+  place-items: center;
+  inline-size: 14px;
+  block-size: 14px;
+  border-radius: 50%;
+  background: rgba(15, 23, 42, .06);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  transform: translateY(-50%);
+}
+.zte-process-list > li:first-child::before {
+  background: var(--glyph-blue-bg);
+  color: #08658e;
+}
+.zte-process-list > li > span {
+  display: block;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.zte-process-list > li:first-child > span { font-weight: 650; }
 .zte-rate { display: grid; gap: 2px; min-width: 0; font-size: 12px; font-weight: 600; }
 .zte-rate-label { display: flex; justify-content: center; align-items: center; gap: 3px; white-space: nowrap; }
 .zte-rate-label .icon { inline-size: 1em; block-size: 1em; flex: none; }

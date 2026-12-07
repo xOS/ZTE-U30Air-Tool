@@ -2061,7 +2061,7 @@ function renderWfcOperator(node, name, wfc, suffix = '') {
 
 function wfcSignals(wfc) {
   const external=wfc?.underlay==='external';
-  const wifi = external ? wfc?.underlayAvailable : wfc?.wifiConnected;
+  const wifi = wfc?.underlayAvailable ?? (external ? undefined : wfc?.wifiConnected);
   const connected = wifi === true;
   const sms = wfc?.wifiSMS || {};
   const tunnel = connected && (sms.tunnel === true || wfc.tunnelAttached === true);
@@ -2196,11 +2196,18 @@ function renderLive() {
   operatorLine.title = operator || '';
   renderWfcOperator(operatorLine, operator, telemetry.wifiCalling);
   const extensionOperators=(telemetry.externalCellular || [])
-    .filter(row=>['1','5','6','7','9','10','3'].includes(row.registration))
-    .map(row=>row.registration==='3' ? (row.name || '扩展设备')+' · '+simRegistration(row) : row.operatorName || '读取中');
+    .filter(row=>row.wifiCalling?.enabled || ['1','5','6','7','9','10','3'].includes(row.registration));
   const extensionLine=panel.querySelector('[data-external-cellular]');
   extensionLine.hidden=!extensionOperators.length;
-  setText(extensionLine,extensionOperators.length?'｜'+extensionOperators.join('｜'):'');
+  syncList(extensionLine, extensionOperators, row => row.id, () => {
+    const entry = document.createElement('span');
+    entry.append('｜', document.createElement('span'));
+    return entry;
+  }, (entry, row) => {
+    const name = row.registration === '3' ? (row.name || '扩展设备') + ' · ' + simRegistration(row)
+      : row.operatorName || (row.wifiCalling?.enabled ? row.name || '扩展设备' : '读取中');
+    renderWfcOperator(entry.lastElementChild, name, row.wifiCalling);
+  });
   const cellularLabel = {connected:'已连接', disconnected:'数据未连接', airplane:'飞行模式', wifi:'Wi‑Fi 上行',
     'no-service':'无蜂窝服务', 'no-sim':'SIM 未识别', switching:'正在切换 Profile'}[cellular.state];
   const network = cellular.state === 'connected' && radio.mode ? radio.mode : cellular.network;
@@ -3806,7 +3813,7 @@ function externalUSBPanel() {
     workspaceHeader(entry,name,state,controls,feedback);
     operation.className='zte-device-operation';
     details.hidden = true;
-    let device, busy = false, readings, lastDevice, linked = false, shared = false;
+    let device, busy = false, readings, lastDevice, linked = false, shared = false, localShared = false;
     const fieldSync = [];
     async function execute(label, action, values, receive, resultOutput=operation) {
       if (busy || device.offline) return;
@@ -3819,7 +3826,7 @@ function externalUSBPanel() {
         receive?.(result);
         if (result.saved && readings && values.value !== undefined) {
           readings.saved = {...readings.saved,[action]:values.value};
-          if (action==='auto-share' && values.value==='1') readings.saved['auto-link']='1';
+          if ((action==='auto-share' || action==='auto-local') && values.value==='1') readings.saved['auto-link']='1';
         }
         showSaveResult(resultOutput, 'success', action === 'registration-diagnosis' ?
           [simRegistration(result), result.lastError && '基带最近错误 '+result.lastError].filter(Boolean).join(' · ') : result.message, label);
@@ -3889,6 +3896,7 @@ function externalUSBPanel() {
     toggleSetting('外接移动数据', 'data-allow');
     toggleSetting('自动恢复网卡', 'auto-link');
     toggleSetting('自动恢复共享', 'auto-share');
+    toggleSetting('自动恢复本机出口', 'auto-local');
     selectSetting('射频', 'radio', [['1','开启'],['4','飞行模式'],['0','最低功能']], info => info.radio, '更改扩展设备射频会中断该模块的网络。继续？');
     selectSetting('制式', 'network', [['0','自动选网'],['3','仅 LTE']], info => info.scanMode);
     selectSetting('漫游', 'roaming', [['1','禁止漫游'],['2','允许漫游'],['255','SIM 默认']], info => info.roaming);
@@ -4015,10 +4023,12 @@ function externalUSBPanel() {
     const test = command('检测公网', 'data-test');
     const share = command('热点共享', 'data-share', undefined, '让热点客户端使用扩展设备的 IPv4 流量？');
     const unshare = command('停止共享', 'data-unshare');
-    dataControls.append(connect, disconnect, test, share, unshare);
+    const useLocal = command('本机出口', 'data-local', undefined, '让 U30 Air 使用扩展设备的 IPv4 流量？');
+    const stopLocal = command('恢复出口', 'data-unlocal');
+    dataControls.append(connect, disconnect, test, share, unshare, useLocal, stopLocal);
     const shareNote=document.createElement('p');
     shareNote.className='hint zte-external-share-note';
-    shareNote.textContent='热点最多共享一台扩展设备的 IPv4 出口。';
+    shareNote.textContent='本机出口供 U30 Air 使用扩展 IPv4 网络。热点共享供接入热点的设备使用。';
     const diagnostics = [
       ['设备信息','ATI'], ['IMEI','AT+CGSN'], ['ICCID','AT+QCCID'],
       ['SIM 状态','AT+CPIN?'], ['网络制式','AT+QNWINFO'], ['信号','AT+CSQ'], ['驻网状态','AT+CEREG?'], ['最近错误','AT+CEER'],
@@ -4136,13 +4146,14 @@ function externalUSBPanel() {
       device = next;
       linked = next.dataConnected ?? linked;
       shared = next.hotspotShared ?? shared;
+      localShared = next.localShared ?? localShared;
       const available = !next.offline && next.at === 'candidate';
       const verified = available && readings?.device===next.id;
       setText(name,next.name || next.product);
       setText(state,next.offline?'离线':verified?'可管理':'已接入');
       state.dataset.tone=verified?'online':next.offline?'offline':'pending';
       setText(connection,next.offline?'模块暂未连接':
-        [readings?.operatorName,readings?.access,shared?'热点出口':linked?'网卡已连接':'网卡未连接'].filter(Boolean).join(' · '));
+        [readings?.operatorName,readings?.access,linked?'网卡已连接':'网卡未连接',shared&&'热点出口',localShared&&'本机出口'].filter(Boolean).join(' · '));
       setText(signal,next.offline?'':number(readings?.signalDbm,' dBm'));
       const ecm = (next.networks || []).some(n => n.driver === 'cdc_ether');
       read.disabled = busy || !available;
@@ -4160,6 +4171,8 @@ function externalUSBPanel() {
       disconnect.disabled = test.disabled = busy || !available || !linked;
       share.disabled = busy || !verified || !allowed || !linked || shared;
       unshare.disabled = busy || !available || !shared;
+      useLocal.disabled = busy || !verified || !allowed || !linked || localShared;
+      stopLocal.disabled = busy || !available || !localShared;
       settings.hidden = !readings;
       linkSettings.hidden = !readings;
       if (!verified) {
@@ -6016,7 +6029,7 @@ function mountZTEMobileSettings(page) {
       const source=data.underlay==='external'?'扩展设备网卡':'上联 Wi-Fi';
       const wait = ['idle', '等待接入网络'];
       const voice = nativeIMS && data.wifiVoiceAvailable === true;
-      const label = wifi === false ? source+'暂不可用' : !connected ? '正在确认接入网络' :
+      const label = wifi === false ? (data.underlay==='external' ? '等待扩展网卡连通。请核对外接移动数据和自动恢复网卡。' : source+'暂不可用') : !connected ? '正在确认接入网络' :
         sms.downlinkInterrupted ? 'IMS 接收连接中断，正在恢复' : registered ? 'IMS 已注册 · ' + (received ? '本次已收到 IMS 短信' : '等待实际收件') :
         nativeIMS ? '系统 IMS 已注册 · 等待服务验证' :
         sms.state === 'unavailable' ? '独立短信服务暂不可用' : sms.state === 'connecting' ?
@@ -6401,6 +6414,7 @@ function mountZTEDeviceSettings(page) {
       mode.append(...Object.entries(modes).map(([value, label]) => new Option(label, value)));
       const protocol = document.createElement('select');
       protocol.append(new Option('CDC-ECM','ecm'), new Option('RNDIS','rndis'));
+      const rndis = protocol.options[1];
       const protocolField = field('USB 网络协议', themedSelect(protocol, '选择协议'));
       const current = document.createElement('p');
       current.className = 'field-note';
@@ -6415,12 +6429,15 @@ function mountZTEDeviceSettings(page) {
       mode.addEventListener('change', updateProtocol);
       const {action,status,available} = zteSettingActions(controls);
       const show = (data, saved = false) => {
-        setText(current, modes[data.mode] ? '当前 ' + modes[data.mode] +
-          (data.protocol ? ' · ' + data.protocol.toUpperCase() : '') +
-          (data.link === true ? ' · 网卡已连通' : data.link === false ? ' · 等待有线链路' : '') +
-          (data.adb && data.mode !== 'adb' ? ' · 有线 ADB 已启用' : '') : 'USB 模式读取中');
-        if (modes[data.mode]) syncValue(mode, data.mode, saved);
-        if (['ecm','rndis'].includes(data.protocol)) syncValue(protocol, data.protocol, saved);
+        rndis.disabled = data.rndisAvailable === false;
+        if (rndis.disabled && protocol.value === 'rndis') syncValue(protocol, 'ecm', true);
+        const functions = [data.protocol?.toUpperCase(), data.functions?.includes('mtp') && 'MTP', data.adb && 'ADB'].filter(Boolean);
+        setText(current, data.role === 'host' ? 'USB 正在连接扩展设备' : modes[data.mode] ?
+          (functions.length ? '已启用 ' + functions.join(' · ') : '当前 ' + modes[data.mode]) +
+          (data.link === true ? ' · 网卡已连通' : data.link === false ? ' · 等待有线链路' : '') : 'USB 模式读取中');
+        const selectedMode = data.selectedMode || data.mode;
+        if (modes[selectedMode]) syncValue(mode, selectedMode, saved);
+        if (data.protocol === 'ecm' || (data.protocol === 'rndis' && !rndis.disabled)) syncValue(protocol, data.protocol, saved);
         syncPickers.get(mode)?.();
         syncPickers.get(protocol)?.();
         updateProtocol();
@@ -6432,9 +6449,9 @@ function mountZTEDeviceSettings(page) {
       }, true);
       readCard(usb, 'usb', data => {
         show(data);
-        available(save, Boolean(data.mode));
+        available(save, data.role !== 'host' && Boolean(data.mode));
       }, status);
-      tip(usb, '仅充电、文件传输及 RNDIS 会中断当前 CDC-ECM 管理连接。选择有线 ADB 时保留 CDC-ECM。');
+      tip(usb, '文件传输、有线上网和 ADB 可共存。仅充电会断开 USB 数据。当前固件使用 CDC-ECM 上网。');
       page.querySelector('#zte-device-settings-device')?.prepend(usb.closest('.panel'));
     }
     if (!page.querySelector('#zte-ota-protection')) system.after(otaProtectionPanel());
@@ -6787,10 +6804,15 @@ function openListPanels() {
   open.target = '_blank';
   open.rel = 'noopener noreferrer';
   open.hidden = true;
-  const credentials = actionButton('首次登录');
+  const credentials = actionButton('登录凭据');
   const links = document.createElement('div');
   links.className = 'zte-openlist-actions';
   links.append(open, credentials);
+  const logout = actionButton('退出登录');
+  const resetLogin = actionButton('重置登录');
+  const loginActions = document.createElement('div');
+  loginActions.className = 'zte-openlist-actions';
+  loginActions.append(logout, resetLogin);
   const account = document.createElement('p');
   account.className = 'field-note';
   account.setAttribute('aria-live', 'polite');
@@ -6798,7 +6820,7 @@ function openListPanels() {
   const summary = workspaceSummary('运行状态', status, account, startup);
   const controls = document.createElement('div');
   controls.className = 'zte-openlist-controls';
-  controls.append(actions, links);
+  controls.append(actions, links, loginActions);
   const content = service.querySelector('.advanced-content');
   content.append(summary, controls, feedback);
 
@@ -6835,6 +6857,7 @@ function openListPanels() {
     start.disabled = busy || !data || !!data.processActive || data.powerSaving === true;
     stop.disabled = busy || !data?.processActive;
     port.disabled = save.disabled = credentials.disabled = busy || !data;
+    logout.disabled = resetLogin.disabled = busy || !data?.canManageLogin;
     autoStart.disabled = busy || !data;
     updateButton.disabled = busy || !data || !!data.update?.running;
   };
@@ -6851,17 +6874,18 @@ function openListPanels() {
   async function update(action = '', values = {}) {
     if (busy) return;
     const id = ++requestID;
+    const operation = {settings:'保存',logout:'退出登录','reset-login':'重置登录'}[action];
     if (action) {
       busy = true;
-      if (action === 'settings') showSaveResult(feedback, 'pending');
+      if (operation) showSaveResult(feedback, 'pending', '', operation);
       else setText(feedback, '');
       sync();
     }
     try {
-      const next = await (await post('openlist', {action,...values})).json();
+      const next = await (await post('openlist', {action,...values}, values.confirmed ? 42000 : 18000)).json();
       if (id !== requestID) return;
       if (action === 'credentials') {
-        account.textContent = '首次账号 ' + next.username + ' · 初始密码 ' + next.initialPassword;
+        account.textContent = '账号 ' + next.username + ' · 控制台发放密码 ' + next.initialPassword;
         account.hidden = false;
         return;
       }
@@ -6884,12 +6908,13 @@ function openListPanels() {
       setText(progress, data.update?.message || '更新来源 OpenList 官方稳定版');
       if (action === 'settings') showSaveResult(feedback, 'success', data.message ||
         (data.processActive && data.port !== data.runningPort ? '重新启动 OpenList 后应用新端口' : '端口已更新'));
+      else if (operation) showSaveResult(feedback, 'success', data.message, operation);
       else if (data.message && (action || !feedback.querySelector('.zte-save-result'))) setText(feedback, data.message);
     } catch (error) {
       if (id !== requestID) return;
       if (action === 'autostart') autoStart.checked = !!data?.autoStart;
       if (!data) status.textContent = 'OpenList 状态读取中';
-      if (action === 'settings') showSaveResult(feedback, 'error', error);
+      if (operation) showSaveResult(feedback, 'error', error, operation);
       else if (action || !feedback.querySelector('.zte-save-result')) setText(feedback, error.message);
     } finally {
       if (id === requestID) {
@@ -6909,6 +6934,17 @@ function openListPanels() {
       account.hidden = true;
     } else void update('credentials');
   });
+  for (const [button, action, message] of [
+    [logout, 'logout', '退出 OpenList 的全部网页会话？运行中的 OpenList 会短暂重启。'],
+    [resetLogin, 'reset-login', '重置 OpenList 管理员密码并退出全部网页会话？新密码可在「登录凭据」查看。运行中的 OpenList 会短暂重启。'],
+  ]) {
+    button.addEventListener('click', async () => {
+      if (busy || !await confirmAction(message)) return;
+      setText(account, '');
+      account.hidden = true;
+      void update(action, {confirmed:true});
+    });
+  }
   form.addEventListener('submit', event => {
     event.preventDefault();
     event.stopPropagation();
@@ -8531,6 +8567,16 @@ function mountTailscale(page) {
   title.textContent = 'Tailscale 网络';
   const status = document.createElement('p');
   status.setAttribute('aria-live', 'polite');
+  const selfAddresses = document.createElement('dl');
+  selfAddresses.className = 'zte-tail-addresses';
+  const [selfIP, selfDNS] = ['Tailscale IP', '本机域名'].map(label => {
+    const term = document.createElement('dt');
+    term.textContent = label;
+    const value = document.createElement('dd');
+    value.textContent = '读取中';
+    selfAddresses.append(term, value);
+    return value;
+  });
   const auth = document.createElement('a');
   auth.target = '_blank';
   auth.rel = 'noopener noreferrer';
@@ -8560,11 +8606,15 @@ function mountTailscale(page) {
   connect.dataset.tailConnect = '';
   const disconnect = actionButton('断开');
   const refresh = actionButton('刷新状态');
-  const buttons = [connect, disconnect, refresh];
+  const logout = actionButton('退出登录');
+  const resetLogin = actionButton('重置登录');
+  const loginFeedback = document.createElement('output');
+  loginFeedback.className = 'zte-save-feedback';
+  const buttons = [connect, disconnect, refresh, logout, resetLogin];
   const refreshGroup = document.createElement('div');
   refreshGroup.className = 'zte-tail-refresh';
   refreshGroup.append(refresh, startupRow);
-  actions.append(connect, disconnect, refreshGroup);
+  actions.append(connect, disconnect, refreshGroup, logout, resetLogin);
   const form = document.createElement('form');
   form.className = 'advanced-fields zte-tail-config';
   const edited = new Set();
@@ -8676,6 +8726,7 @@ function mountTailscale(page) {
     Starting: '正在连接', Running: '运行中', Unavailable: '状态读取中',
   };
   let canToggle = false;
+  let canLogout = false, canResetLogin = false;
   let savedAutoStart = false;
   let backend = '';
   let statusTimer;
@@ -8687,25 +8738,32 @@ function mountTailscale(page) {
     if (loading || !card.isConnected) return;
     loading = true;
     const revision = configRevision;
+    const loginAction = action === 'logout' ? '退出登录' : action === 'reset-login' ? '重置登录' : '';
     clearTimeout(statusTimer);
-    if (action === 'connect' || action === 'disconnect') statusAttempts = 0;
+    if (action) statusAttempts = 0;
     for (const button of buttons) button.disabled = true;
     autoStart.disabled = true;
     if (action === 'connect') connect.textContent = '连接中…';
+    if (loginAction) showSaveResult(loginFeedback, 'pending', '', loginAction);
     try {
-      const data = await (await post('tailscale', action === 'autostart' ? {action, enabled} : {action})).json();
+      const data = await (await post('tailscale', {action, enabled, ...(loginAction ? {confirmed:true} : {})}, loginAction ? 30000 : 18000)).json();
       backend = data.backend;
       if (data.settings && !configSaving && revision === configRevision) applySettings(data.settings);
       if (data.update) showUpdate(data.update);
       const owned = data.source === 'ZTE-U30Air-Tool';
+      canLogout = data.canLogout === true;
+      canResetLogin = data.canResetLogin === true;
       savedAutoStart = !!data.autoStart;
       autoStart.checked = savedAutoStart;
       canToggle = owned && (savedAutoStart || data.backend === 'Running');
       setText(startupText, !owned ? '当前由独立 Magisk 模块管理。'
         : canToggle ? '关闭后，下次开机将手动连接。' : '连接后可开启。');
-      const self = [data.self?.HostName, ...(data.self?.TailscaleIPs || [])].filter(Boolean).join(' · ');
+      const self = data.self?.HostName;
       const mode = owned ? '内置用户态' : '独立 Magisk 模块';
       setText(status, [label[data.backend] || data.backend, mode, self, data.version].filter(Boolean).join(' · '));
+      setText(selfIP, data.self?.TailscaleIPs?.join(' · ') || '未分配');
+      setText(selfDNS, data.self?.DNSName?.replace(/\.$/, '') || '未分配');
+      if (loginAction) showSaveResult(loginFeedback, 'success', data.message, loginAction);
       auth.style.display = data.authURL ? '' : 'none';
       if (data.authURL) auth.href = data.authURL;
       else auth.removeAttribute('href');
@@ -8716,6 +8774,8 @@ function mountTailscale(page) {
       if (action === 'autostart') {
         autoStart.checked = savedAutoStart;
         startupText.textContent = error.message;
+      } else if (loginAction) {
+        showSaveResult(loginFeedback, 'error', error, loginAction);
       } else {
         status.textContent = error.message;
       }
@@ -8727,7 +8787,9 @@ function mountTailscale(page) {
       connect.disabled = backend === 'Running' || backend === 'Starting';
       connect.classList.toggle('zte-connected', backend === 'Running');
       disconnect.disabled = backend === 'Stopped' || backend === 'NoState';
-      if (waiting.includes(backend) && statusAttempts < 18) {
+      logout.disabled = !canLogout;
+      resetLogin.disabled = !canResetLogin;
+      if (waiting.includes(backend) && (backend !== 'NeedsLogin' || auth.hasAttribute('href')) && statusAttempts < 18) {
         statusAttempts++;
         statusTimer = setTimeout(() => {
           if (card.isConnected && !document.hidden) void read();
@@ -8739,6 +8801,15 @@ function mountTailscale(page) {
   connect.addEventListener('click', () => { void update('connect'); });
   disconnect.addEventListener('click', () => { void update('disconnect'); });
   refresh.addEventListener('click', () => { statusAttempts = 0; void read(); });
+  for (const [button, action, message] of [
+    [logout, 'logout', '退出 Tailscale 登录？当前 Tailscale 连接会断开，本机下次连接时需要重新授权。'],
+    [resetLogin, 'reset-login', '清除内置 Tailscale 的本机登录资料？当前连接和开机自启将关闭，路由配置会保留。'],
+  ]) {
+    button.addEventListener('click', async () => {
+      if (loading || !await confirmAction(message)) return;
+      void update(action);
+    });
+  }
   const config = block('路由配置', 'tail-config');
   const configContent = config.querySelector('.advanced-content');
   configContent.append(form);
@@ -8749,7 +8820,7 @@ function mountTailscale(page) {
   updateOutput.textContent = '更新来源 pkgs.tailscale.com';
   upgradeActions.append(updateButton, updateOutput);
   upgrades.querySelector('.advanced-content').append(upgradeActions);
-  connection.append(title, status, actions, startupText, auth);
+  connection.append(title, status, selfAddresses, actions, startupText, auth, loginFeedback);
   card.append(connection, config, nodesCard, upgrades);
   page.dataset.refreshContent = 'custom';
   page.replaceChildren(card);

@@ -38,8 +38,10 @@ type openListSettings struct {
 }
 
 type openListInitialLogin struct {
-	Password string `json:"password"`
-	Ready    bool   `json:"ready"`
+	Username     string `json:"username,omitempty"`
+	Password     string `json:"password"`
+	Ready        bool   `json:"ready"`
+	ResetPending bool   `json:"resetPending,omitempty"`
 }
 
 type openListProcess struct {
@@ -238,15 +240,17 @@ func (o *OpenList) prepareAdmin(ctx context.Context, core, data string, fresh bo
 	if err := statefile.ReadJSON(o.initialPath(), &login); err != nil {
 		return fmt.Errorf("无法读取 OpenList 初始登录设置")
 	}
+	if login.ResetPending {
+		return o.applyAdminReset(ctx, core, data, login)
+	}
 	if login.Ready || (!fresh && login.Password == "") {
 		return nil
 	}
 	if login.Password == "" {
-		var secret [24]byte
-		if _, err := rand.Read(secret[:]); err != nil {
+		var err error
+		if login.Password, err = openListSecret(); err != nil {
 			return err
 		}
-		login.Password = base64.RawURLEncoding.EncodeToString(secret[:])
 		if err := statefile.SaveJSON(o.initialPath(), login); err != nil {
 			return fmt.Errorf("无法保存 OpenList 初始密码")
 		}
@@ -266,6 +270,87 @@ func (o *OpenList) prepareAdmin(ctx context.Context, core, data string, fresh bo
 		return fmt.Errorf("无法保存 OpenList 初始密码")
 	}
 	return nil
+}
+
+func openListSecret() (string, error) {
+	var secret [32]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(secret[:]), nil
+}
+
+func (o *OpenList) applyAdminReset(ctx context.Context, core, data string, login openListInitialLogin) error {
+	limit, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(limit, core, "admin", "set", login.Password, "--data", data)
+	cmd.Dir = o.dir
+	output, err := cmd.Output()
+	_, result, changed := strings.Cut(string(output), "admin user has been updated:\nusername: ")
+	username, passwordLine, _ := strings.Cut(result, "\n")
+	if err != nil || !changed || username == "" || !strings.HasPrefix(passwordLine, "password: "+login.Password+"\n") {
+		return fmt.Errorf("OpenList 核心未确认修改管理员密码")
+	}
+	login.Username, login.Ready, login.ResetPending = username, true, false
+	if err := statefile.SaveJSON(o.initialPath(), login); err != nil {
+		return fmt.Errorf("管理员密码已重置，无法确认凭据存档，请重试重置")
+	}
+	return nil
+}
+
+func (o *OpenList) changeLogin(ctx context.Context, settings openListSettings, reset bool) (err error) {
+	data := filepath.Join(o.dir, "data")
+	path := filepath.Join(data, "config.json")
+	var config map[string]json.RawMessage
+	if err := statefile.ReadJSON(path, &config); err != nil || len(config) == 0 {
+		return fmt.Errorf("请先启动 OpenList 完成初始化")
+	}
+	secret, err := openListSecret()
+	if err != nil {
+		return err
+	}
+	var login openListInitialLogin
+	if reset {
+		if err := statefile.ReadJSON(o.initialPath(), &login); err != nil {
+			return fmt.Errorf("无法读取 OpenList 登录凭据")
+		}
+		if !login.ResetPending {
+			password, err := openListSecret()
+			if err != nil {
+				return err
+			}
+			login = openListInitialLogin{Password: password, ResetPending: true}
+		}
+	}
+	if p := o.process(); p.PID != 0 {
+		if err := o.stop(p); err != nil {
+			return err
+		}
+		settings.Port = p.Port
+		defer func() {
+			if restartErr := o.start(ctx, settings); restartErr != nil {
+				if err == nil {
+					err = fmt.Errorf("登录操作已生效，OpenList 未能恢复运行：%w", restartErr)
+				} else {
+					err = errors.Join(err, restartErr)
+				}
+			}
+		}()
+	}
+	config["jwt_secret"], _ = json.Marshal(secret)
+	if err := statefile.SaveJSON(path, config); err != nil {
+		return fmt.Errorf("无法更新 OpenList 会话密钥")
+	}
+	if !reset {
+		return nil
+	}
+	// Keep a recoverable credential before the CLI changes the database. If the
+	// final write is interrupted, the next start or reset can finish this step.
+	if err := statefile.SaveJSON(o.initialPath(), login); err != nil {
+		return fmt.Errorf("无法暂存 OpenList 新密码")
+	}
+	core, _ := o.core()
+	return o.applyAdminReset(ctx, core, data, login)
 }
 
 func (o *OpenList) start(ctx context.Context, cfg openListSettings) error {
@@ -461,7 +546,9 @@ func (o *OpenList) Route(ctx context.Context, input map[string]any) (map[string]
 	if err != nil {
 		return nil, err
 	}
-	switch action := jsonvalue.Text(input["action"]); action {
+	action := jsonvalue.Text(input["action"])
+	message := ""
+	switch action {
 	case "":
 	case "start":
 		if o.powerSaving && o.process().PID == 0 {
@@ -493,12 +580,26 @@ func (o *OpenList) Route(ctx context.Context, input map[string]any) (map[string]
 		}
 	case "update":
 		o.queueUpdate()
+	case "logout", "reset-login":
+		if input["confirmed"] != true {
+			return nil, fmt.Errorf("请先确认 OpenList 登录操作")
+		}
+		loginCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+		defer cancel()
+		err = o.changeLogin(loginCtx, cfg, action == "reset-login")
+		message = "网页会话已失效"
+		if action == "reset-login" {
+			message += "，请查看登录凭据"
+		}
 	case "credentials":
 		var login openListInitialLogin
 		if statefile.ReadJSON(o.initialPath(), &login) == nil && login.Ready && login.Password != "" {
-			return map[string]any{"username": "admin", "initialPassword": login.Password}, nil
+			if login.Username == "" {
+				login.Username = "admin"
+			}
+			return map[string]any{"username": login.Username, "initialPassword": login.Password}, nil
 		}
-		return nil, fmt.Errorf("启动 OpenList 完成初始化后可查看首次登录凭据")
+		return nil, fmt.Errorf("当前没有可查看的凭据，初始化或重置后即可查看")
 	default:
 		return nil, fmt.Errorf("未知的 OpenList 操作")
 	}
@@ -506,12 +607,14 @@ func (o *OpenList) Route(ctx context.Context, input map[string]any) (map[string]
 		o.message = err.Error()
 		return nil, err
 	}
-	if input["action"] != nil && input["action"] != "" {
-		o.message = ""
+	if action != "" {
+		o.message = message
 	}
 	p := o.process()
 	_, version := o.core()
+	config, configErr := os.Stat(filepath.Join(o.dir, "data", "config.json"))
 	return map[string]any{"running": p.PID != 0 && openListReady(ctx, p.Port), "processActive": p.PID != 0,
 		"port": cfg.Port, "runningPort": p.Port, "version": version, "runningVersion": p.Version,
-		"autoStart": cfg.AutoStart, "powerSaving": o.powerSaving && p.PID == 0, "update": o.updateStatus(), "message": o.message}, nil
+		"canManageLogin": configErr == nil && config.Mode().IsRegular(),
+		"autoStart":      cfg.AutoStart, "powerSaving": o.powerSaving && p.PID == 0, "update": o.updateStatus(), "message": o.message}, nil
 }

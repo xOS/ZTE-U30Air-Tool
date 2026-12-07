@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -18,6 +19,7 @@ const settingsPath = "/system/bin/settings"
 const getpropPath = "/system/bin/getprop"
 const setpropPath = "/system/bin/setprop"
 const zteUSBDataPath = "/sys/class/usb_notify/usb_control/usb_data_enabled"
+const zteUSBRolePath = "/sys/class/typec/port0/data_role"
 
 func (u *webUI) runner() commandFunc {
 	if u.command != nil {
@@ -245,7 +247,7 @@ func (u *webUI) wiredADB() (bool, error) {
 
 func (u *webUI) setWiredADB(ctx context.Context, enabled bool) error {
 	run := u.runner()
-	if zteUSBData(ctx, run) == "0" {
+	if zteUSBData(ctx, run) == "0" || readZTEUSBRole(ctx, run) == "host" {
 		return nil
 	}
 	before := readUSBState(ctx, run)
@@ -324,6 +326,11 @@ func zteUSBData(ctx context.Context, run commandFunc) string {
 	return strings.TrimSpace(string(raw))
 }
 
+func readZTEUSBRole(ctx context.Context, run commandFunc) string {
+	raw, _ := run(ctx, "/system/bin/cat", zteUSBRolePath)
+	return externalUSBRole(strings.TrimSpace(string(raw)))
+}
+
 func setZTEUSBData(ctx context.Context, run commandFunc, enabled bool) error {
 	value := toggleValue(enabled)
 	if _, err := run(ctx, "/system/bin/sh", "-c", "printf %s "+value+" > "+zteUSBDataPath); err != nil {
@@ -350,9 +357,7 @@ func readUSBState(ctx context.Context, run commandFunc) usbState {
 		switch function {
 		case "ecm", "rndis", "ncm":
 			state.protocol = function
-			if function != "ecm" || state.mode == "" {
-				state.mode = "network"
-			}
+			state.mode = "network"
 			return state
 		}
 	}
@@ -383,7 +388,7 @@ func (state usbState) view() object {
 }
 
 // B14 has vendor USB profiles that the Android USB service cannot select.
-func setZTEB14USBGadget(ctx context.Context, run commandFunc, current, target string) error {
+func setZTEB14USBGadget(ctx context.Context, run commandFunc, current, target string) (err error) {
 	if current == target {
 		return nil
 	}
@@ -393,6 +398,9 @@ func setZTEB14USBGadget(ctx context.Context, run commandFunc, current, target st
 	}
 	legacyPort, _ := strconv.Atoi(get("service.adb.tcp.port"))
 	keepTCP := legacyPort > 0 && get("ro.adb.secure") == "1"
+	if keepTCP {
+		defer func() { err = errors.Join(err, restoreUSBWirelessADB(ctx, run, legacyPort)) }()
+	}
 	switchTo := func(profile string) error {
 		if _, err := run(ctx, setpropPath, "sys.usb.config", profile); err != nil {
 			return fmt.Errorf("系统拒绝切换 USB 功能：%w", err)
@@ -427,26 +435,60 @@ func setZTEB14USBGadget(ctx context.Context, run commandFunc, current, target st
 			}
 		}
 	}
-	if keepTCP {
-		port := strconv.Itoa(legacyPort)
-		portChanged := get("service.adb.tcp.port") != port
-		if portChanged {
-			if _, err := run(ctx, setpropPath, "service.adb.tcp.port", port); err != nil {
-				return fmt.Errorf("无法恢复现有 TCP 调试端口：%w", err)
-			}
-		}
-		action := "ctl.start"
-		if get("init.svc.adbd") == "running" {
-			if !portChanged {
-				return nil
-			}
-			action = "ctl.restart"
-		}
-		if _, err := run(ctx, setpropPath, action, "adbd"); err != nil {
-			return fmt.Errorf("无法恢复现有 TCP 调试：%w", err)
+	return nil
+}
+
+func restoreUSBWirelessADB(ctx context.Context, run commandFunc, legacyPort int) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	port := strconv.Itoa(legacyPort)
+	raw, _ := run(ctx, getpropPath, "service.adb.tcp.port")
+	portChanged := strings.TrimSpace(string(raw)) != port
+	if portChanged {
+		if _, err := run(ctx, setpropPath, "service.adb.tcp.port", port); err != nil {
+			return fmt.Errorf("无法恢复现有 TCP 调试端口：%w", err)
 		}
 	}
+	action := "ctl.start"
+	raw, _ = run(ctx, getpropPath, "init.svc.adbd")
+	if strings.TrimSpace(string(raw)) == "running" {
+		if !portChanged {
+			return nil
+		}
+		action = "ctl.restart"
+	}
+	if _, err := run(ctx, setpropPath, action, "adbd"); err != nil {
+		return fmt.Errorf("无法恢复现有 TCP 调试：%w", err)
+	}
 	return nil
+}
+
+func (u *webUI) b14USBStatus(state usbState, gate, role string) object {
+	if gate == "0" {
+		state = usbState{mode: "charge"}
+	} else if role == "host" {
+		state = usbState{}
+	}
+	result := state.view()
+	result["role"] = role
+	result["rndisAvailable"] = false
+	var saved string
+	if statefile.ReadJSON(u.wiredADBPath+".usb-mode", &saved) == nil && b14USBModeAvailable(state, saved) {
+		result["selectedMode"] = saved
+	}
+	return result
+}
+
+func b14USBModeAvailable(state usbState, mode string) bool {
+	switch mode {
+	case "files":
+		return slices.Contains(state.functions, "mtp")
+	case "adb":
+		return slices.Contains(state.functions, "adb")
+	case "network":
+		return state.protocol == "ecm"
+	}
+	return false
 }
 
 func (u *webUI) setUSBFunctions(ctx context.Context, password, mode, protocol string, adb bool) error {
@@ -485,12 +527,14 @@ func (u *webUI) usbSettings(ctx context.Context, password string, input object) 
 	run := u.runner()
 	before := readUSBState(ctx, run)
 	gate := ""
+	role := "unknown"
 	if u.zteB14 {
 		gate = zteUSBData(ctx, run)
+		role = readZTEUSBRole(ctx, run)
 	}
 	if stockText(input, "action") == "" {
-		if gate == "0" {
-			return usbState{mode: "charge"}.view(), nil
+		if u.zteB14 {
+			return u.b14USBStatus(before, gate, role), nil
 		}
 		return before.view(), nil
 	}
@@ -506,6 +550,12 @@ func (u *webUI) usbSettings(ctx context.Context, password string, input object) 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 18*time.Second)
 	defer cancel()
 	if u.zteB14 {
+		if role == "host" {
+			return nil, fmt.Errorf("USB 正在连接扩展设备，请先断开扩展设备")
+		}
+		if mode == "network" && protocol == "rndis" {
+			return nil, fmt.Errorf("当前固件的 RNDIS 驱动会导致系统重启，请使用 CDC-ECM")
+		}
 		if mode == "charge" {
 			if gate != "0" && gate != "1" {
 				return nil, fmt.Errorf("当前固件未提供 USB 数据门控")
@@ -515,13 +565,15 @@ func (u *webUI) usbSettings(ctx context.Context, password string, input object) 
 					return nil, err
 				}
 			}
-			return usbState{mode: "charge"}.view(), nil
+			return u.b14USBStatus(before, "0", role), nil
 		}
 		wired, err := u.wiredADB()
 		if err != nil {
 			return nil, err
 		}
-		profile := map[string]string{"files": "mtp", "adb": "ecm,mtp", "network": protocol + ",mtp"}[mode]
+		// The vendor USB manager restores ECM with MTP on cable events.
+		// Keep that stable composite and select the requested available function.
+		profile := "ecm,mtp"
 		if wired || mode == "adb" {
 			profile += ",adb"
 		}
@@ -533,6 +585,16 @@ func (u *webUI) usbSettings(ctx context.Context, password string, input object) 
 		}
 		current := strings.Join(before.functions, ",")
 		err = setZTEB14USBGadget(ctx, run, current, profile)
+		var after usbState
+		if err == nil && !zteWait(ctx, 5*time.Second, func(ctx context.Context) bool {
+			after = readUSBState(ctx, run)
+			return b14USBModeAvailable(after, mode) && zteUSBData(ctx, run) == "1"
+		}) {
+			err = fmt.Errorf("固件未确认所选 USB 功能已启用")
+		}
+		if err == nil {
+			err = statefile.SaveJSON(u.wiredADBPath+".usb-mode", mode)
+		}
 		if err == nil && !wired && mode == "adb" {
 			err = statefile.SaveJSON(u.wiredADBPath, true)
 		}
@@ -551,7 +613,7 @@ func (u *webUI) usbSettings(ctx context.Context, password string, input object) 
 			}
 			return nil, err
 		}
-		return readUSBState(ctx, run).view(), nil
+		return u.b14USBStatus(after, "1", role), nil
 	}
 	wantADB := mode == "adb"
 	var after usbState

@@ -43,6 +43,7 @@ var tailAuthURL = regexp.MustCompile(`https://[^\s<>"']+`)
 
 func (t *Tailscale) localSocket() string { return filepath.Join(t.dir, "tailscaled.sock") }
 func (t *Tailscale) marker() string      { return filepath.Join(t.dir, "enabled.json") }
+func (t *Tailscale) statePath() string   { return filepath.Join(t.dir, "tailscaled.state") }
 
 func (t *Tailscale) autoStart() bool {
 	var enabled bool
@@ -90,7 +91,7 @@ func (t *Tailscale) activeSocket(ctx context.Context) (string, string) {
 	} {
 		if tailSocket(item.path) {
 			probe, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
-			_, err := t.command(probe, item.path, "status", "--json")
+			_, err := t.command(probe, item.path, "status", "--json", "--peers=false")
 			cancel()
 			if err == nil {
 				return item.path, item.source
@@ -123,7 +124,7 @@ func (t *Tailscale) launch(ctx context.Context) error {
 	settings := t.settings()
 	cmd := exec.Command(filepath.Join(t.coreDir(), "tailscaled"),
 		"--tun=userspace-networking", "--statedir="+t.dir,
-		"--state="+filepath.Join(t.dir, "tailscaled.state"), "--socket="+t.localSocket(),
+		"--state="+t.statePath(), "--socket="+t.localSocket(),
 		"--port=0", fmt.Sprintf("--socks5-server=127.0.0.1:%d", settings.SOCKSPort))
 	cmd.Dir = t.dir
 	cmd.Env = append(os.Environ(), "TS_LOGS_DIR="+t.dir, "TS_NO_LOGS_NO_SUPPORT=true", "SSL_CERT_DIR=/system/etc/security/cacerts")
@@ -197,34 +198,47 @@ func safeTailLink(input string) string {
 
 func (t *Tailscale) status(ctx context.Context) map[string]any {
 	socket, source := t.activeSocket(ctx)
-	state := t.socketStatus(ctx, socket, source)
-	state["autoStart"] = t.autoStart()
-	return state
+	return t.socketStatus(ctx, socket, source)
 }
 
 func (t *Tailscale) socketStatus(ctx context.Context, socket, source string) map[string]any {
+	info, statErr := os.Lstat(t.statePath())
+	savedLogin := statErr == nil && info.Mode().IsRegular() && info.Size() > 0
+	view := map[string]any{"backend": "Stopped", "source": moduleinfo.ID, "autoStart": t.autoStart(),
+		"canLogout": savedLogin, "canResetLogin": savedLogin}
 	if socket == "" {
-		return map[string]any{"backend": "Stopped", "source": moduleinfo.ID}
+		return view
 	}
+	view["source"], view["backend"] = source, "Unavailable"
+	view["canLogout"], view["canResetLogin"] = false, source == moduleinfo.ID && savedLogin
 	output, err := t.command(ctx, socket, "status", "--json")
 	var state struct {
 		Backend string              `json:"BackendState"`
 		Version string              `json:"Version"`
 		AuthURL string              `json:"AuthURL"`
+		IPs     []string            `json:"TailscaleIPs"`
 		Self    *tailNode           `json:"Self"`
 		Peer    map[string]tailNode `json:"Peer"`
 		Health  []string            `json:"Health"`
 	}
 	if err != nil || json.Unmarshal(output, &state) != nil {
-		return map[string]any{"backend": "Unavailable", "source": source}
+		return view
+	}
+	if state.Self != nil && len(state.Self.IPs) == 0 {
+		state.Self.IPs = state.IPs
+	}
+	if state.Backend == "NeedsLogin" || state.Backend == "NoState" {
+		state.Self = nil
 	}
 	peers := make([]tailNode, 0, len(state.Peer))
 	for _, peer := range state.Peer {
 		peers = append(peers, peer)
 	}
 	slices.SortFunc(peers, func(a, b tailNode) int { return strings.Compare(a.HostName, b.HostName) })
-	return map[string]any{"backend": state.Backend, "source": source, "version": state.Version,
-		"authURL": safeTailLink(state.AuthURL), "self": state.Self, "peers": peers, "health": state.Health}
+	view["backend"], view["version"] = state.Backend, state.Version
+	view["authURL"], view["self"], view["peers"], view["health"] = safeTailLink(state.AuthURL), state.Self, peers, state.Health
+	view["canLogout"] = slices.Contains([]string{"Stopped", "Starting", "Running", "NeedsMachineAuth"}, state.Backend)
+	return view
 }
 
 func (t *Tailscale) connect(ctx context.Context) (map[string]any, error) {
@@ -253,7 +267,6 @@ func (t *Tailscale) up(ctx context.Context, socket, source string) (map[string]a
 	}
 	result, err := t.command(ctx, socket, args...)
 	status := t.socketStatus(ctx, socket, source)
-	status["autoStart"] = t.autoStart()
 	if jsonvalue.Text(status["authURL"]) == "" {
 		status["authURL"] = safeTailLink(string(tailAuthURL.Find(result)))
 	}
@@ -261,6 +274,83 @@ func (t *Tailscale) up(ctx context.Context, socket, source string) (map[string]a
 		return status, fmt.Errorf("Tailscale 未能连接，请检查 U30 Air 的网络和 Tailscale 授权状态")
 	}
 	return status, nil
+}
+
+func (t *Tailscale) changeLogin(ctx context.Context, reset bool) (map[string]any, error) {
+	socket, source := t.activeSocket(ctx)
+	if reset {
+		if source != "" && source != moduleinfo.ID {
+			return nil, fmt.Errorf("请在独立 Magisk 模块中重置其登录资料")
+		}
+		if err := t.stopOwned(ctx); err != nil {
+			return nil, err
+		}
+		if err := os.Remove(t.statePath()); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("无法清除内置 Tailscale 登录资料")
+		}
+	} else {
+		if socket == "" {
+			if _, err := os.Stat(t.statePath()); err != nil {
+				return nil, fmt.Errorf("当前没有可退出的 Tailscale 登录")
+			}
+			start, cancel := context.WithTimeout(ctx, 4*time.Second)
+			err := t.launch(start)
+			cancel()
+			if err != nil {
+				return nil, err
+			}
+			socket, source = t.localSocket(), moduleinfo.ID
+		}
+		if _, err := t.command(ctx, socket, "logout"); err != nil {
+			return nil, fmt.Errorf("Tailscale 未确认退出，请检查协调服务器连接")
+		}
+	}
+	if (source == "" || source == moduleinfo.ID) && t.autoStart() {
+		if err := statefile.SaveJSON(t.marker(), false); err != nil {
+			return nil, fmt.Errorf("登录资料已处理，无法保存关闭自启设置")
+		}
+	}
+	state := t.status(ctx)
+	state["message"] = "下次连接时需要重新授权"
+	return state, nil
+}
+
+func (t *Tailscale) stopOwned(ctx context.Context) error {
+	var pid int
+	_ = statefile.ReadJSON(filepath.Join(t.dir, "daemon.pid"), &pid)
+	if birth := procBirth(pid); birth != "" {
+		path, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+		path = strings.TrimSuffix(path, " (deleted)")
+		args := strings.Split(statefile.ReadText(fmt.Sprintf("/proc/%d/cmdline", pid)), "\x00")
+		if (moduleinfo.BundledCorePath(path, t.binDir, "tailscaled") ||
+			filepath.Base(path) == "tailscaled" && filepath.Dir(filepath.Dir(path)) == filepath.Join(t.dir, "cores")) &&
+			slices.Contains(args, "--state="+t.statePath()) && slices.Contains(args, "--socket="+t.localSocket()) &&
+			procBirth(pid) == birth {
+			if err := syscall.Kill(pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+				return fmt.Errorf("无法停止内置 Tailscale")
+			}
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for procBirth(pid) == birth {
+				select {
+				case <-ctx.Done():
+					return fmt.Errorf("等待内置 Tailscale 退出超时")
+				case <-ticker.C:
+				}
+			}
+		}
+	}
+	if tailSocket(t.localSocket()) {
+		conn, err := (&net.Dialer{Timeout: 350 * time.Millisecond}).DialContext(ctx, "unix", t.localSocket())
+		if err == nil {
+			_ = conn.Close()
+			return fmt.Errorf("内置 Tailscale 仍在运行")
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("无法确认内置 Tailscale 已停止")
+		}
+	}
+	return nil
 }
 
 func (t *Tailscale) setAutoStart(ctx context.Context, input map[string]any) (map[string]any, error) {
@@ -297,6 +387,9 @@ func (t *Tailscale) Route(ctx context.Context, action string, input map[string]a
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if action == "logout" || action == "reset-login" {
+		ctx = context.WithoutCancel(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	switch action {
@@ -311,6 +404,11 @@ func (t *Tailscale) Route(ctx context.Context, action string, input map[string]a
 		return t.connect(ctx)
 	case "autostart":
 		return t.setAutoStart(ctx, input)
+	case "logout", "reset-login":
+		if input["confirmed"] != true {
+			return nil, fmt.Errorf("请先确认 Tailscale 登录操作")
+		}
+		return t.changeLogin(ctx, action == "reset-login")
 	case "disconnect":
 		socket, source := t.activeSocket(ctx)
 		if socket != "" {
@@ -319,7 +417,9 @@ func (t *Tailscale) Route(ctx context.Context, action string, input map[string]a
 			}
 		}
 		if socket == "" || source == moduleinfo.ID {
-			t.stopOwned(ctx)
+			if err := t.stopOwned(ctx); err != nil {
+				return nil, err
+			}
 		}
 		return t.status(ctx), nil
 	default:

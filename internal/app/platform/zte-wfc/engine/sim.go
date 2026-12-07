@@ -180,19 +180,34 @@ func (w wifiUnderlay) LookupNetIP(ctx context.Context, network, host string) ([]
 		return []netip.Addr{w.relay.peer}, nil
 	}
 	if w.network.Interface != "" {
-		resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, protocol, _ string) (net.Conn, error) {
-			for _, value := range w.network.DNS {
-				ip, _ := netip.ParseAddr(value)
-				if ip.Is6() && ip.IsLinkLocalUnicast() && ip.Zone() == "" {
-					ip = ip.WithZone(w.network.Interface)
-				}
-				if conn, err := w.DialContext(ctx, protocol, net.JoinHostPort(ip.String(), "53")); err == nil {
-					return conn, nil
-				}
+		if network == "ip" && w.LocalIP().Is4() {
+			network = "ip4"
+		}
+		var lastErr error
+		for _, value := range w.network.DNS {
+			ip, _ := netip.ParseAddr(value)
+			if ip.Is6() && ip.IsLinkLocalUnicast() && ip.Zone() == "" {
+				ip = ip.WithZone(w.network.Interface)
 			}
-			return nil, errors.New("selected network DNS unavailable")
-		}}
-		return resolver.LookupNetIP(ctx, network, host)
+			endpoint := net.JoinHostPort(ip.String(), "53")
+			resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, protocol, _ string) (net.Conn, error) {
+				return w.DialContext(ctx, protocol, endpoint)
+			}}
+			query, cancel := context.WithTimeout(ctx, 2*time.Second)
+			addresses, err := resolver.LookupNetIP(query, network, host)
+			cancel()
+			if err == nil && len(addresses) > 0 {
+				return addresses, nil
+			}
+			lastErr = err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errors.New("selected network DNS unavailable")
 	}
 	values, err := w.card.transact(ctx, "dns", host, "dns")
 	if err != nil {
