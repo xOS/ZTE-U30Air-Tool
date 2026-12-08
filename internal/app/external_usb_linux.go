@@ -176,6 +176,8 @@ func openExternalUSBAT(modem externalUSBModem, port externalUSBPort) (func(), fu
 			limit = 26 * time.Second
 		case strings.HasPrefix(header, "AT+CFUN="):
 			limit = 9 * time.Second
+		case strings.HasPrefix(header, "AT+CGACT="):
+			limit = 8 * time.Second
 		case strings.HasPrefix(header, "AT+CMGL="):
 			limit, responseLimit = 8*time.Second, 64<<10
 		case header == `AT+QESIM="eid"`:

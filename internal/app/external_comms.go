@@ -330,10 +330,13 @@ func (u *webUI) externalCallControl(ctx context.Context, action string, input ob
 		if action == "dial" {
 			number, _ := dialNumber(input)
 			identity := readExternalIdentity(ctx, send)
+			key := externalKey(stockText(identity, "imei"))
+			devices, _, _ := u.externalConfigs()
 			err = u.externalState(func(s *externalCommunicationsState) bool {
-				task := externalCall{ID: s.nextID(), ModemID: modem.id, DeviceKey: externalKey(stockText(identity, "imei")), SIM: externalKey(stockText(identity, "iccid")),
+				task := externalCall{ID: s.nextID(), ModemID: modem.id, DeviceKey: key, SIM: externalKey(stockText(identity, "iccid")),
 					callTask: callTask{At: time.Now().UnixMilli(), Number: number, Source: "external", State: "dialing", Device: modem.id, DeviceName: modem.label()}}
 				s.ActiveByDevice[modem.id] = task
+				task.DeviceName = externalLineName(devices, key, task.DeviceName)
 				result["number"], result["task"] = number, task.callTask
 				return true
 			})
@@ -354,17 +357,20 @@ func (u *webUI) externalCallControl(ctx context.Context, action string, input ob
 
 func (u *webUI) externalCallSnapshot(device string) ([]callTask, int64) {
 	tasks := []callTask{}
+	var keys []string
 	var revision int64
 	_ = u.externalState(func(s *externalCommunicationsState) bool {
 		for id, call := range s.ActiveByDevice {
 			if device == "" || device == id || device == call.DeviceKey {
 				tasks = append(tasks, call.callTask)
+				keys = append(keys, call.DeviceKey)
 			}
 		}
 		for _, call := range s.ActiveIMS {
 			if device == "" || device == call.Modem || device == call.Entry.Device {
 				tasks = append(tasks, callTask{Source: call.Entry.Source, Transport: "ims", Device: call.Modem,
 					DeviceName: call.Entry.DeviceName, Number: call.Entry.Number, At: call.Entry.At, State: "incoming", Seen: true})
+				keys = append(keys, call.Entry.Device)
 			}
 		}
 		if n := len(s.Calls); n > 0 {
@@ -372,6 +378,14 @@ func (u *webUI) externalCallSnapshot(device string) ([]callTask, int64) {
 		}
 		return false
 	})
+	if slices.ContainsFunc(tasks, func(task callTask) bool { return task.Source == "external" }) {
+		devices, _, _ := u.externalConfigs()
+		for index, task := range tasks {
+			if task.Source == "external" {
+				tasks[index].DeviceName = externalLineName(devices, keys[index], task.DeviceName)
+			}
+		}
+	}
 	slices.SortFunc(tasks, func(a, b callTask) int { return externalNewest(a.At, 0, b.At, 0) })
 	return tasks, revision
 }
@@ -428,6 +442,14 @@ func (u *webUI) externalCallHistory(ctx context.Context, input object) (object, 
 		rows = rows[:min(len(rows), callHistoryPageSize)]
 		last := rows[len(rows)-1]
 		builtIn["next"] = fmt.Sprintf("%d:%d", last.At, last.ID)
+	}
+	if slices.ContainsFunc(rows, func(row callHistoryEntry) bool { return row.Source == "external" }) {
+		devices, _, _ := u.externalConfigs()
+		for index, row := range rows {
+			if row.Source == "external" {
+				rows[index].DeviceName = externalLineName(devices, row.Device, row.DeviceName)
+			}
+		}
 	}
 	builtIn["calls"] = rows
 	return builtIn, nil
@@ -601,8 +623,9 @@ func (u *webUI) pollExternalModem(ctx context.Context, modem externalUSBModem) {
 							}
 							u.externalUSBMu.Unlock()
 						}
-						u.restoreExternalConfig(ctx, modem, send, identity, restored != simKey)
-						restored = simKey
+						if u.restoreExternalConfig(ctx, modem, send, identity, restored != simKey, restored != "" && restored != simKey) {
+							restored = simKey
+						}
 					}
 				}
 				if time.Now().After(nextSMS) {

@@ -126,7 +126,14 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 				allowed, err := withExternalAT(ctx, modem, openExternalAT, func(ctx context.Context, send externalATSend, _ uint8) (object, error) {
 					identity = readExternalIdentity(ctx, send)
 					sim = externalKey(stockText(identity, "iccid"))
-					return object{"allowed": sim != "" && u.externalSavedValues(identity)["data-allow"] == "1"}, nil
+					if sim == "" || u.externalSavedValues(identity)["data-allow"] != "1" {
+						return object{"allowed": false}, nil
+					}
+					state, err := readExternalAT(ctx, send, "AT+CGACT?")
+					if err != nil || state["pdpActive"] != true {
+						return nil, fmt.Errorf("请先开启移动数据并等待连接")
+					}
+					return object{"allowed": true}, nil
 				})
 				if err != nil {
 					return nil, err
@@ -217,7 +224,7 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 					}
 					return nil, err
 				}
-				info["saved"] = u.externalSavedValues(info)
+				info["saved"], info["savedAPNs"] = u.externalSavedConfig(info)
 				if iccid := stockText(info, "iccid"); iccid != "" {
 					prev, _ := u.cachedExternalReadings(modem.id)
 					if stockText(prev, "iccid") != iccid || prev["eids"] == nil || input["fresh"] == true {
@@ -277,10 +284,12 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 				limit = 151 * time.Second
 			} else if action == "operator" {
 				limit = 54 * time.Second
+			} else if action == "data-allow" {
+				limit = 30 * time.Second
 			}
 			return withExternalATLimit(ctx, modem, openExternalAT, limit, func(ctx context.Context, send externalATSend, _ uint8) (object, error) {
 				result, err := u.applyExternalChoice(ctx, modem.id, send, input)
-				if err == nil {
+				if err == nil || action == "data-allow" {
 					u.staleExternalReadings(modem.id)
 				}
 				return result, err
@@ -1056,14 +1065,7 @@ func manageExternalModem(ctx context.Context, send externalATSend, input object)
 		if value != "0" && value != "1" {
 			return nil, fmt.Errorf("无效的数据会话状态")
 		}
-		if _, err := send(ctx, "AT+CGACT="+value+",1"); err != nil {
-			return nil, externalWriteError(err)
-		}
-		got, err := readExternalAT(ctx, send, "AT+CGACT?")
-		if err != nil || got["pdpActive"] != (value == "1") {
-			return nil, fmt.Errorf("数据会话状态未确认，请重新读取")
-		}
-		return object{}, nil
+		return setExternalDataSession(ctx, send, value == "1")
 	case "pin":
 		if len(value) < 4 || len(value) > 8 || strings.Trim(value, "0123456789") != "" {
 			return nil, fmt.Errorf("SIM PIN 应为 4 至 8 位数字")
@@ -1277,9 +1279,33 @@ func readExternalAT(ctx context.Context, send externalATSend, command string) (o
 	return data, err
 }
 
+func setExternalDataSession(ctx context.Context, send externalATSend, enabled bool) (object, error) {
+	current, err := readExternalAT(ctx, send, "AT+CGACT?")
+	if err != nil || current["pdpActive"] == nil {
+		return nil, fmt.Errorf("无法读取移动数据状态")
+	}
+	if current["pdpActive"] == enabled {
+		return current, nil
+	}
+	value, verb := "0", "关闭"
+	if enabled {
+		value, verb = "1", "开启"
+	}
+	_, _ = send(ctx, "AT+CGACT="+value+",1")
+	var observed object
+	if zteWait(ctx, 3*time.Second, func(ctx context.Context) bool {
+		observed, _ = readExternalAT(ctx, send, "AT+CGACT?")
+		return observed["pdpActive"] == enabled
+	}) {
+		return observed, nil
+	}
+	return nil, fmt.Errorf("模组未确认%s移动数据", verb)
+}
+
 func setExternalAPN(ctx context.Context, send externalATSend, input object) (result object, writeErr error) {
-	apn := strings.TrimSpace(stockText(input, "value"))
-	if !externalAPNName.MatchString(apn) {
+	value, ok := input["value"].(string)
+	apn := strings.TrimSpace(value)
+	if !ok || apn != "" && !externalAPNName.MatchString(apn) {
 		return nil, fmt.Errorf("请输入有效 APN")
 	}
 	current, err := readExternalAT(ctx, send, "AT+CGDCONT?")
@@ -1299,13 +1325,13 @@ func setExternalAPN(ctx context.Context, send externalATSend, input object) (res
 	}
 	if session["pdpActive"] != false {
 		if input["pauseRadio"] != true {
-			return nil, fmt.Errorf("请先关闭扩展数据开关再保存 APN")
+			return nil, fmt.Errorf("请先关闭移动数据再保存 APN")
 		}
 		radio, err := readExternalAT(ctx, send, "AT+CFUN?")
 		reply, callErr := send(ctx, "AT+CLCC")
 		voice, known := parseZTEVoiceCall(reply)
 		if err != nil || callErr != nil || !known || voice.state != "idle" || radio["radio"] != "1" {
-			return nil, fmt.Errorf("无法确认外接线路空闲，APN 未修改")
+			return nil, fmt.Errorf("无法确认线路空闲，APN 未修改")
 		}
 		if _, err = send(ctx, "AT+CFUN=4"); err != nil {
 			return nil, externalWriteError(err)
@@ -1314,7 +1340,7 @@ func setExternalAPN(ctx context.Context, send externalATSend, input object) (res
 			restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
 			if _, err := send(restore, "AT+CFUN=1"); err != nil && writeErr == nil {
-				result, writeErr = nil, fmt.Errorf("APN 已回读，外接射频恢复未确认")
+				result, writeErr = nil, fmt.Errorf("APN 已回读，射频恢复未确认")
 			}
 		}()
 	}
@@ -1326,6 +1352,21 @@ func setExternalAPN(ctx context.Context, send externalATSend, input object) (res
 		return nil, fmt.Errorf("模块已受理，APN 回读未确认")
 	}
 	return object{}, nil
+}
+
+func prepareExternalAPN(ctx context.Context, send externalATSend, apn string, pauseRadio bool) error {
+	current, err := readExternalAT(ctx, send, "AT+CGDCONT?")
+	if err != nil || current["primaryAPN"] == nil {
+		return fmt.Errorf("无法读取当前 APN")
+	}
+	if current["primaryAPN"] == apn {
+		return nil
+	}
+	if _, err := setExternalDataSession(ctx, send, false); err != nil && !pauseRadio {
+		return fmt.Errorf("无法停用旧 APN：%w", err)
+	}
+	_, err = setExternalAPN(ctx, send, object{"value": apn, "pauseRadio": pauseRadio})
+	return err
 }
 
 // Resolve the serving network, even when the SIM is roaming. IMSI is never
@@ -1549,6 +1590,7 @@ func addExternalATReading(data object, command, reply string) {
 		return
 	}
 	var apns []string
+	var apnContexts []object
 	var identity []string
 	for raw := range strings.SplitSeq(reply, "\n") {
 		line := strings.TrimSpace(raw)
@@ -1615,7 +1657,7 @@ func addExternalATReading(data object, command, reply string) {
 				}
 			}
 		case "AT+CGACT?":
-			if len(fields) > 1 && fields[0] == "1" {
+			if len(fields) > 1 && fields[0] == "1" && (fields[1] == "0" || fields[1] == "1") {
 				data["pdpActive"] = fields[1] == "1"
 			}
 		case "AT+CPMS?":
@@ -1667,11 +1709,18 @@ func addExternalATReading(data object, command, reply string) {
 				}
 			}
 		case "AT+CGDCONT?":
-			if len(fields) > 2 && fields[0] == "1" {
-				data["apnType"], data["primaryAPN"] = fields[1], fields[2]
-			}
-			if len(fields) > 2 && fields[2] != "" && !slices.Contains(apns, fields[2]) {
-				apns = append(apns, fields[2])
+			if len(fields) > 2 {
+				cid, err := strconv.Atoi(fields[0])
+				if err != nil || cid < 0 || cid > 255 {
+					continue
+				}
+				apnContexts = append(apnContexts, object{"cid": cid, "protocol": fields[1], "apn": fields[2]})
+				if cid == 1 {
+					data["apnType"], data["primaryAPN"] = fields[1], fields[2]
+				}
+				if fields[2] != "" && !slices.Contains(apns, fields[2]) {
+					apns = append(apns, fields[2])
+				}
 			}
 		}
 	}
@@ -1680,5 +1729,8 @@ func addExternalATReading(data object, command, reply string) {
 	}
 	if len(apns) > 0 {
 		data["apns"] = apns
+	}
+	if len(apnContexts) > 0 {
+		data["apnContexts"] = apnContexts
 	}
 }

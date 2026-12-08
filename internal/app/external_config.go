@@ -19,7 +19,18 @@ import (
 type externalModuleConfig struct {
 	Module map[string]string            `json:"module,omitempty"`
 	SIMs   map[string]map[string]string `json:"sims,omitempty"`
+	APNs   map[string][]string          `json:"apns,omitempty"`
 	WFC    map[string]externalWFCConfig `json:"wfc,omitempty"`
+}
+
+const maxExternalAPNs = 32
+
+func (cfg externalModuleConfig) apnChoices(simKey string) []string {
+	choices := slices.Clone(cfg.APNs[simKey])
+	if active := cfg.SIMs[simKey]["apn"]; active != "" && !slices.Contains(choices, active) {
+		choices = append(choices, active)
+	}
+	return choices
 }
 
 type externalWFCConfig struct {
@@ -77,7 +88,8 @@ func (u *webUI) rememberExternalReadings(device string, read object) object {
 	if read["device"] != nil {
 		// A fresh AT snapshot must not inherit subscriber or serving-network data
 		// from an earlier snapshot after card removal or loss of service.
-		for _, key := range []string{"imsi", "iccid", "phone", "registration", "registrationError", "operator", "operatorName", "plmn"} {
+		for _, key := range []string{"imsi", "iccid", "phone", "registration", "registrationError", "operator", "operatorName", "plmn",
+			"primaryAPN", "apnType", "apns", "apnContexts", "savedAPNs", "pdpActive"} {
 			delete(view, key)
 		}
 		if read["iccid"] == nil {
@@ -131,7 +143,7 @@ func externalPersistentAction(action string) (module, sim bool) {
 	switch action {
 	case "radio", "network", "usb-mode", "bands", "cell-lock", "band-baseline", "name":
 		return true, false
-	case "apn", "data-allow", "roaming", "operator", "auto-link", "auto-share", "auto-local",
+	case "apn", "apn-add", "apn-remove", "data-allow", "roaming", "operator", "auto-link", "auto-share", "auto-local",
 		"call-answer", "call-reject", "call-notify":
 		return false, true
 	}
@@ -171,7 +183,31 @@ func (u *webUI) saveExternalChoice(identity object, action, value string) error 
 		if values == nil {
 			values = map[string]string{}
 		}
-		values[action] = value
+		if action == "apn" || action == "apn-add" || action == "apn-remove" {
+			choices := cfg.apnChoices(simKey)
+			if action == "apn-remove" {
+				if value == values["apn"] {
+					return fmt.Errorf("请先切换到其它 APN")
+				}
+				choices = slices.DeleteFunc(choices, func(apn string) bool { return apn == value })
+			} else if value != "" && !slices.Contains(choices, value) {
+				if len(choices) >= maxExternalAPNs {
+					return fmt.Errorf("最多保存 %d 条 APN", maxExternalAPNs)
+				}
+				choices = append(choices, value)
+			}
+			if cfg.APNs == nil {
+				cfg.APNs = map[string][]string{}
+			}
+			if len(choices) == 0 {
+				delete(cfg.APNs, simKey)
+			} else {
+				cfg.APNs[simKey] = choices
+			}
+		}
+		if action != "apn-add" && action != "apn-remove" {
+			values[action] = value
+		}
 		if (action == "auto-share" || action == "auto-local") && value == "1" {
 			values["auto-link"] = "1"
 		}
@@ -347,15 +383,21 @@ func (u *webUI) externalWFCSettings(identity, input object) (externalWFCConfig, 
 }
 
 func (u *webUI) externalSavedValues(identity object) map[string]string {
+	values, _ := u.externalSavedConfig(identity)
+	return values
+}
+
+func (u *webUI) externalSavedConfig(identity object) (map[string]string, []string) {
 	items, _, err := u.externalConfigs()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	cfg := items[externalKey(stockText(identity, "imei"))]
+	simKey := externalKey(stockText(identity, "iccid"))
 	values := map[string]string{}
 	maps.Copy(values, cfg.Module)
-	maps.Copy(values, cfg.SIMs[externalKey(stockText(identity, "iccid"))])
-	return values
+	maps.Copy(values, cfg.SIMs[simKey])
+	return values, cfg.apnChoices(simKey)
 }
 
 func (u *webUI) applyExternalChoice(ctx context.Context, modemID string, send externalATSend, input object) (object, error) {
@@ -384,16 +426,70 @@ func (u *webUI) applyExternalChoice(ctx context.Context, modemID string, send ex
 	if identity["imei"] == nil || sim && identity["iccid"] == nil {
 		return nil, fmt.Errorf("无法确认当前模块或 SIM，配置未写入")
 	}
+	if expected := stockText(input, "iccid"); (action == "data-allow" || strings.HasPrefix(action, "apn")) && expected != "" &&
+		!sameZTEESIMICCID(stockText(identity, "iccid"), expected) {
+		return nil, fmt.Errorf("当前 SIM 已切换，请刷新后再试")
+	}
+	if action == "apn-add" || action == "apn-remove" {
+		value = strings.TrimSpace(value)
+		if !externalAPNName.MatchString(value) {
+			return nil, fmt.Errorf("请输入有效 APN")
+		}
+		if err := u.saveExternalChoice(identity, action, value); err != nil {
+			return nil, err
+		}
+		_, choices := u.externalSavedConfig(identity)
+		return object{"savedAPNs": choices}, nil
+	}
 	var result object
 	var err error
-	if action == "auto-link" || action == "auto-share" || action == "auto-local" || action == "data-allow" {
+	if action == "data-allow" {
+		if value != "0" && value != "1" {
+			return nil, fmt.Errorf("无效的移动数据设置")
+		}
+		if value == "1" {
+			if err := prepareExternalAPN(ctx, send, u.externalSavedValues(identity)["apn"], false); err != nil {
+				return nil, err
+			}
+		} else {
+			// Block the host path even if the modem retains a default LTE bearer.
+			if err := u.saveExternalChoice(identity, action, value); err != nil {
+				return nil, err
+			}
+			u.disconnectExternalData(ctx, modemID)
+		}
+		state, err := setExternalDataSession(ctx, send, value == "1")
+		if err != nil {
+			if value == "0" {
+				return nil, fmt.Errorf("本机已停止使用该网卡，%w", err)
+			}
+			return nil, err
+		}
+		if value == "1" {
+			if err := u.saveExternalChoice(identity, action, value); err != nil {
+				// Without a saved policy the host must not use a newly opened session.
+				if u.externalSavedValues(identity)["data-allow"] != "1" {
+					_, _ = setExternalDataSession(ctx, send, false)
+				}
+				return nil, err
+			}
+		}
+		state["saved"] = true
+		return state, nil
+	}
+	if action == "auto-link" || action == "auto-share" || action == "auto-local" {
 		if value != "0" && value != "1" {
 			return nil, fmt.Errorf("无效的自动恢复设置")
 		}
 		result = object{}
 	} else {
-		if action == "apn" && u.externalSavedValues(identity)["data-allow"] != "1" {
-			input["pauseRadio"] = true
+		if action == "apn" {
+			value = strings.TrimSpace(value)
+			saved, choices := u.externalSavedConfig(identity)
+			if value != "" && len(choices) >= maxExternalAPNs && !slices.Contains(choices, value) {
+				return nil, fmt.Errorf("最多保存 %d 条 APN", maxExternalAPNs)
+			}
+			input["pauseRadio"] = saved["data-allow"] != "1"
 		}
 		if action == "bands" && u.externalSavedValues(identity)["band-baseline"] == "" {
 			prior, err := readExternalAT(ctx, send, `AT+QCFG="band"`)
@@ -412,15 +508,10 @@ func (u *webUI) applyExternalChoice(ctx context.Context, modemID string, send ex
 	if err := u.saveExternalChoice(identity, action, value); err != nil {
 		return nil, err
 	}
-	if (action == "data-allow" || action == "auto-local") && value == "0" {
+	if action == "auto-local" && value == "0" {
 		u.externalUSBMu.Lock()
 		if link := u.externalUSBLink; link != nil && link.device == modemID {
-			if action == "data-allow" {
-				link.remove(ctx, u.runner())
-				u.externalUSBLink = nil
-			} else {
-				_, _ = u.manageExternalLink(ctx, []externalUSBModem{{id: modemID}}, "data-unlocal", modemID)
-			}
+			_, _ = u.manageExternalLink(ctx, []externalUSBModem{{id: modemID}}, "data-unlocal", modemID)
 		}
 		u.externalUSBMu.Unlock()
 	}
@@ -429,6 +520,15 @@ func (u *webUI) applyExternalChoice(ctx context.Context, modemID string, send ex
 		result["message"] = "已保存到此外接线路"
 	}
 	return result, nil
+}
+
+func (u *webUI) disconnectExternalData(ctx context.Context, device string) {
+	u.externalUSBMu.Lock()
+	defer u.externalUSBMu.Unlock()
+	if link := u.externalUSBLink; link != nil && link.device == device {
+		link.remove(ctx, u.runner())
+		u.externalUSBLink = nil
+	}
 }
 
 func (u *webUI) externalATConsole(ctx context.Context, input object) (object, error) {
@@ -452,8 +552,12 @@ func (u *webUI) externalATConsole(ctx context.Context, input object) (object, er
 }
 
 // Reload persisted preferences only on a confirmed device and SIM.
-func (u *webUI) restoreExternalConfig(ctx context.Context, modem externalUSBModem, send externalATSend, identity object, reattached bool) {
+func (u *webUI) restoreExternalConfig(ctx context.Context, modem externalUSBModem, send externalATSend, identity object, reattached, simChanged bool) bool {
 	choices := u.externalSavedValues(identity)
+	sim := externalKey(stockText(identity, "iccid"))
+	if sim == "" {
+		return false
+	}
 	if reattached {
 		for _, entry := range []struct{ action, query, field string }{
 			{"radio", "AT+CFUN?", "radio"},
@@ -463,10 +567,9 @@ func (u *webUI) restoreExternalConfig(ctx context.Context, modem externalUSBMode
 			{"bands", `AT+QCFG="band"`, "lteMask"},
 			{"cell-lock", `AT+QNWLOCK="common/4g"`, "cellLock"},
 			{"operator", "AT+COPS?", "operatorMode"},
-			{"apn", "AT+CGDCONT?", "primaryAPN"},
 		} {
 			if ctx.Err() != nil {
-				return
+				return false
 			}
 			value, exists := choices[entry.action]
 			if !exists {
@@ -488,24 +591,29 @@ func (u *webUI) restoreExternalConfig(ctx context.Context, modem externalUSBMode
 				_, _ = manageExternalModem(ctx, send, object{"action": entry.action, "value": value})
 			}
 		}
+		if err := u.restoreExternalMobileData(ctx, modem.id, send, choices, simChanged, false); err != nil {
+			return false
+		}
 	}
 	if !u.externalUSBMu.TryLock() {
-		return
+		return true
 	}
 	defer u.externalUSBMu.Unlock()
-	sim := externalKey(stockText(identity, "iccid"))
 	if link := u.externalUSBLink; sim != "" && link != nil && link.device == modem.id &&
 		(choices["data-allow"] != "1" || link.sim != "" && link.sim != sim) {
 		link.remove(ctx, u.runner())
 		u.externalUSBLink = nil
 	}
-	if sim == "" || choices["data-allow"] != "1" || choices["auto-link"] != "1" {
-		return
+	if choices["data-allow"] != "1" || choices["auto-link"] != "1" {
+		return true
+	}
+	if state, err := readExternalAT(ctx, send, "AT+CGACT?"); err != nil || state["pdpActive"] != true {
+		return true
 	}
 	action := "data-connect"
 	if u.externalUSBLink != nil {
 		if u.externalUSBLink.device != modem.id {
-			return
+			return true
 		}
 		switch {
 		case choices["auto-local"] == "1" && u.externalUSBLink.local == nil:
@@ -513,12 +621,28 @@ func (u *webUI) restoreExternalConfig(ctx context.Context, modem externalUSBMode
 		case choices["auto-share"] == "1" && u.externalUSBLink.share == nil:
 			action = "data-share"
 		default:
-			return
+			return true
 		}
 	}
 	if _, err := u.manageExternalLink(ctx, []externalUSBModem{modem}, action, modem.id); err == nil && u.externalUSBLink != nil {
 		u.externalUSBLink.sim = sim
 	}
+	return true
+}
+
+func (u *webUI) restoreExternalMobileData(ctx context.Context, device string, send externalATSend, choices map[string]string, simChanged, pauseRadio bool) error {
+	enabled := choices["data-allow"] == "1"
+	if !enabled || simChanged {
+		u.disconnectExternalData(ctx, device)
+	}
+	apn, manual := choices["apn"]
+	if manual || simChanged {
+		if err := prepareExternalAPN(ctx, send, apn, pauseRadio); err != nil {
+			return fmt.Errorf("APN 未恢复：%w", err)
+		}
+	}
+	_, err := setExternalDataSession(ctx, send, enabled)
+	return err
 }
 
 func (u *webUI) externalUSSD(ctx context.Context, input object) (object, error) {

@@ -321,6 +321,9 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		if stockText(input, "action") == "sms-send" {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(67 * time.Second))
 		}
+		if stockText(input, "action") == "data-allow" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(35 * time.Second))
+		}
 		if action := stockText(input, "action"); slices.Contains([]string{"scan-operators", "operator", "registration-diagnosis"}, action) {
 			limit := 58 * time.Second
 			if action == "scan-operators" {

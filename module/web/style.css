@@ -1594,15 +1594,6 @@ html, body { background: var(--canvas); }
 .zte-module-layout [data-monitor-rows="traffic"] { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 [data-monitor-rows="traffic"] .zte-quota { min-height: 0; }
 [data-monitor-rows="traffic"] > .hint { margin: 0; }
-.zte-notification-grid > [data-jump] { justify-self: start; }
-.zte-bark-check {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  justify-items: start;
-  row-gap: var(--action-note-gap);
-}
-.zte-bark-check > output { overflow-wrap: anywhere; }
-.zte-bark-check > output:empty { display: none; }
 .zte-module-layout :is(#zte-charge-settings, #zte-battery-policy) .advanced-fields { grid-template-columns: minmax(0, 1fr); }
 
 
@@ -1622,7 +1613,6 @@ html, body { background: var(--canvas); }
 .zte-module-panel .list-row + .list-row { border-top: 1px solid #eeeef2; }
 .zte-module-layout [data-monitor-rows="cpu-controls"] .field { margin-block: 10px; }
 [data-monitor-rows="battery-indicator"] > form > output { display: block; margin-bottom: 10px; }
-[data-monitor-rows="battery-indicator"] .advanced-fields { grid-template-columns: minmax(0, 1fr); }
 
 @media (max-width: 900px) {
   .mobile-navigation { bottom: max(12px, env(safe-area-inset-bottom)); }
@@ -2986,8 +2976,7 @@ aside > #zte-wifi-qr {
 .zte-compact-controls > .field { flex: 0 1 auto; }
 .zte-compact-controls > .field-note { flex: 1 1 116px; }
 .zte-compact-controls > output { max-inline-size: 100%; }
-.zte-compact-controls + .hint,
-#zte-reboot-schedule .zte-compact-controls + .field-note { margin-block-start: 5px; }
+.zte-compact-controls + .hint { margin-block-start: 5px; }
 .zte-inline-picker > span {
   position: absolute;
   inline-size: 1px;
@@ -3045,24 +3034,6 @@ aside > #zte-wifi-qr {
   #zte-ota-protection .switch { grid-column: 2; grid-row: 1 / span 2; }
 }
 
-#zte-reboot-schedule .zte-compact-controls > .zte-switch-row { flex: 0 1 auto; }
-#zte-reboot-schedule .zte-compact-controls > .field:not(.zte-inline-picker) {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
-#zte-reboot-schedule .zte-compact-controls > .field:not(.zte-inline-picker) > span {
-  margin: 0;
-  flex: none;
-  font-size: 12px;
-}
-#zte-reboot-schedule input:is([type="time"], [type="datetime-local"], [type="number"]) {
-  inline-size: auto;
-  min-inline-size: 0;
-  padding-inline: 8px;
-}
-#zte-reboot-schedule input[type="number"] { inline-size: 68px; }
-
 #zte-physical-keys { container-type: inline-size; }
 .zte-key-groups {
   display: grid;
@@ -3117,31 +3088,6 @@ aside > #zte-wifi-qr {
 
 @media (max-width: 430px) {
   #advanced-reboot .section-description { flex-basis: 108px; }
-  :is(#zte-usb, #zte-reboot-schedule) .zte-compact-controls {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(100px, 1fr));
-    gap: 5px 8px;
-  }
-  :is(#zte-usb, #zte-reboot-schedule) .select-value {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  :is(#zte-usb, #zte-reboot-schedule) .zte-compact-controls > output,
-  #zte-reboot-schedule .field:has(> input[type="datetime-local"]) { grid-column: 1 / -1; }
-  #zte-reboot-schedule .zte-compact-controls > .field:not(.zte-inline-picker) {
-    display: grid;
-    gap: 3px;
-  }
-  #zte-reboot-schedule .field:has(> input[type="time"]) > span {
-    position: absolute;
-    inline-size: 1px;
-    block-size: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-  #zte-reboot-schedule input[type="time"] { inline-size: 100%; }
 }
 
 #app { --action-note-gap: 12px; }
@@ -3527,19 +3473,10 @@ aside > #zte-wifi-qr {
 .zte-wfc-stages .zte-wfc-progress small { font-size: 12px; line-height: 1.5; margin-top: 4px; }
 .zte-wfc-stages .zte-wfc-progress li[data-state="ready"] small { color: #167044; }
 
-.zte-module-layout [data-monitor-rows="openlist-service"] {
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: start;
-  column-gap: 12px;
-}
 [data-monitor-rows="openlist-service"] > output { grid-column: 1 / -1; }
 [data-monitor-rows="openlist-service"] > output:empty { display: none; }
 #app [data-monitor-rows="openlist-service"] .zte-tail-autostart { justify-content: flex-start; }
-.zte-openlist-controls { display: grid; gap: 8px; justify-self: end; }
-.zte-openlist-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.zte-openlist-controls { display: grid; gap: 12px; justify-self: start; }
+.zte-openlist-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 #app .zte-openlist-actions > .button { min-width: 0; margin: 0; }
 #app .zte-openlist-actions > .button[hidden] { display: none; }
-.zte-openlist-actions > .button:last-child { grid-column: 2; }
-@media (max-width: 520px) {
-  .zte-module-layout [data-monitor-rows="openlist-service"] { grid-template-columns: minmax(0, 1fr); }
-}

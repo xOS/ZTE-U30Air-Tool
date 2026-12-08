@@ -428,6 +428,7 @@ func (u *webUI) runESIMAction(ctx context.Context, bridge esimAPDU, eid, host st
 	})
 	if verified != nil {
 		if action == "download" {
+			bridge.addProfileSizes(ctx, verified)
 			return object{"profileResult": "verified", "profiles": verified, "downloadICCID": installed, "notice": "已回读确认新 Profile 写入所选 EID"}, nil
 		}
 		return object{"profileResult": "verified", "profiles": verified, "notice": "已回读确认目标 Profile 已移除"}, nil
@@ -955,6 +956,97 @@ func (a *esimAPDU) readEID(ctx context.Context) string {
 	return ""
 }
 
+// Profile size (9F25) is an optional ES10c field outside the default tag list.
+func (a esimAPDU) addProfileSizes(ctx context.Context, profiles []object) {
+	if len(profiles) == 0 || ctx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	a.reply(ctx, object{"func": "logic_channel_open", "param": a.aid})
+	if a.channel == 0 {
+		return
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer stop()
+		a.close(cleanup)
+	}()
+
+	// Local GetProfilesInfo, requesting ICCID and Profile Size only.
+	cla := fmt.Sprintf("%02X", 0x80|(a.channel&0x0f))
+	command := cla + "E2910008BF2D055C035A9F25"
+	var data []byte
+	for range 24 {
+		reply := a.reply(ctx, object{"func": "transmit", "param": command})
+		raw, err := hex.DecodeString(stockText(reply, "data"))
+		if err != nil || len(raw) < 2 {
+			return
+		}
+		data = append(data, raw[:len(raw)-2]...)
+		sw1, sw2 := raw[len(raw)-2], raw[len(raw)-1]
+		if sw1 == 0x61 {
+			command = fmt.Sprintf("%sC00000%02X", cla, sw2)
+			continue
+		}
+		if sw1 == 0x90 && sw2 == 0 {
+			sizes := esimProfileSizes(data)
+			for _, profile := range profiles {
+				if size, ok := sizes[stockText(profile, "iccid")]; ok {
+					profile["sizeBytes"] = size
+				}
+			}
+		}
+		return
+	}
+}
+
+func esimProfileSizes(data []byte) map[string]int64 {
+	var response, list asn1.RawValue
+	if rest, err := asn1.Unmarshal(data, &response); err != nil || len(rest) != 0 ||
+		response.Class != asn1.ClassContextSpecific || response.Tag != 45 || !response.IsCompound {
+		return nil
+	}
+	if rest, err := asn1.Unmarshal(response.Bytes, &list); err != nil || len(rest) != 0 ||
+		list.Class != asn1.ClassContextSpecific || list.Tag != 0 || !list.IsCompound {
+		return nil
+	}
+	result := make(map[string]int64)
+	for entries := list.Bytes; len(entries) > 0; {
+		var profile asn1.RawValue
+		var err error
+		entries, err = asn1.Unmarshal(entries, &profile)
+		if err != nil || profile.Class != asn1.ClassPrivate || profile.Tag != 3 || !profile.IsCompound {
+			return nil
+		}
+		var iccid string
+		var size int64 = -1
+		for fields := profile.Bytes; len(fields) > 0; {
+			var field asn1.RawValue
+			fields, err = asn1.Unmarshal(fields, &field)
+			if err != nil {
+				return nil
+			}
+			switch {
+			case field.Class == asn1.ClassApplication && field.Tag == 26 && len(field.Bytes) == 10:
+				var bcd [10]byte
+				for i, b := range field.Bytes {
+					bcd[i] = b<<4 | b>>4
+				}
+				iccid = canonicalZTEESIMICCID(hex.EncodeToString(bcd[:]))
+			case field.Class == asn1.ClassContextSpecific && field.Tag == 37:
+				if _, err := asn1.UnmarshalWithParams(field.FullBytes, &size, "tag:37"); err != nil {
+					size = -1
+				}
+			}
+		}
+		if zteICCID.MatchString(iccid) && size >= 0 && size <= 1<<53-1 {
+			result[iccid] = size
+		}
+	}
+	return result
+}
+
 func zteESIMAIDOrder(preferred string) []string {
 	aids := []string{preferred}
 	for _, aid := range zteESIMAIDs {
@@ -1071,7 +1163,7 @@ func (u *webUI) esimInventory(ctx context.Context, slot int) object {
 		if eid == "" || seen[eid] {
 			continue
 		}
-		card := object{"aid": aid, "eid": eid}
+		card := esimChip(aid, eid)
 		data, err := u.runESIM(ctx, slot, aid, "", []string{"profile", "list"})
 		if err == nil {
 			if profiles, ok := data["profiles"].([]object); ok {
@@ -1109,6 +1201,17 @@ func (u *webUI) esimInventory(ctx context.Context, slot int) object {
 
 func (u *webUI) runESIM(ctx context.Context, slot int, aid, host string, args []string) (object, error) {
 	return u.runESIMOnModem(ctx, esimAPDU{run: u.runner(), slot: slot, aid: aid}, host, args)
+}
+
+func esimChip(aid, eid string) object {
+	card := object{"aid": aid, "eid": eid}
+	switch aid {
+	case zteESIMAIDs[0]:
+		card["se"] = 1
+	case zteESIMAIDs[1]:
+		card["se"] = 2
+	}
+	return card
 }
 
 func (u *webUI) externalESIM(ctx context.Context, input object, action, host string, args []string) (object, error) {
@@ -1163,13 +1266,26 @@ func (u *webUI) externalESIM(ctx context.Context, input object, action, host str
 					result, err := u.runESIMAction(ctx, bridge, eid, host, args)
 					if err == nil && (action == "enable" || action == "disable" && sameZTEESIMICCID(activeICCID, args[2])) {
 						confirmExternalProfile(ctx, send, action, args[2], result)
+						u.staleExternalReadings(modem.id)
+						if action == "enable" && result["switchState"] == "verified" && !sameZTEESIMICCID(activeICCID, args[2]) {
+							identity := readExternalIdentity(ctx, send)
+							if identity["imei"] != nil && sameZTEESIMICCID(stockText(identity, "iccid"), args[2]) {
+								// The user initiated this switch and the new SIM is confirmed.
+								// Allow a guarded radio pause if the old LTE bearer stays active.
+								dataErr := u.restoreExternalMobileData(ctx, modem.id, send, u.externalSavedValues(identity), true, true)
+								if dataErr != nil {
+									result["dataError"] = dataErr.Error()
+								}
+							}
+						}
 					}
 					return result, err
 				}
 				continue
 			}
 			data, err := u.runESIMOnModem(ctx, bridge, "", []string{"profile", "list"})
-			card := object{"aid": aid, "eid": eid, "profiles": []object{}}
+			card := esimChip(aid, eid)
+			card["profiles"] = []object{}
 			if err == nil {
 				card["profiles"] = data["profiles"]
 				profiles, _ := data["profiles"].([]object)
@@ -1210,6 +1326,11 @@ func (u *webUI) addESIMChipDetails(ctx context.Context, cards []object, bridge e
 		if err == nil && info["eid"] == card["eid"] {
 			card["details"] = info["details"]
 		}
+	}
+	for _, card := range cards {
+		bridge.aid = stockText(card, "aid")
+		profiles, _ := card["profiles"].([]object)
+		bridge.addProfileSizes(ctx, profiles)
 	}
 }
 

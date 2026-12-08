@@ -80,6 +80,43 @@ func TestExternalESIMEIDWithUSBResponseFraming(t *testing.T) {
 	}
 }
 
+func TestESIMProfileSizesAreMatchedToICCID(t *testing.T) {
+	const sizeReply = "BF2D49A047E3115A0A986800214365870921439F25026000E3125A0A986800214365870921F3" +
+		"9F2503008400E30C5A0A98680000000000563412E3105A0A986800214365870921539F250180"
+	apdu := func(data string) string {
+		return fmt.Sprintf("+CGLA: %d,\"%s\"\nOK", len(data), data)
+	}
+	exchanges := map[string]string{
+		`AT+CCHO="` + zteISDR + `"`:                 "+CCHO: 2\nOK",
+		`AT+CGLA=2,26,"82E2910008BF2D055C035A9F25"`: apdu(sizeReply[:40] + "6138"),
+		`AT+CGLA=2,10,"82C0000038"`:                 apdu(sizeReply[40:] + "9000"),
+		"AT+CCHC=2":                                 "OK",
+	}
+	chip := esimAPDU{aid: zteISDR, external: func(_ context.Context, command string) (string, error) {
+		reply, ok := exchanges[command]
+		if !ok {
+			t.Fatalf("unexpected command %q", command)
+		}
+		delete(exchanges, command)
+		return reply, nil
+	}}
+	profiles := []object{
+		{"iccid": "89860000000000654321"},
+		{"iccid": "8986001234567890123"},
+		{"iccid": "89860012345678901234"},
+		{"iccid": "89860012345678901235"},
+	}
+	chip.addProfileSizes(context.Background(), profiles)
+	if len(exchanges) != 0 || profiles[0]["sizeBytes"] != nil || profiles[1]["sizeBytes"] != int64(33792) ||
+		profiles[2]["sizeBytes"] != int64(24576) || profiles[3]["sizeBytes"] != nil {
+		t.Fatalf("incorrect size readback: %v", profiles)
+	}
+	raw, err := hex.DecodeString(sizeReply)
+	if err != nil || esimProfileSizes(raw[:len(raw)-1]) != nil {
+		t.Fatal("an incomplete card response was accepted")
+	}
+}
+
 func TestExternalESIMWaitsForTargetIdentity(t *testing.T) {
 	target, previous := "89860012345678901234", "89860098765432101234"
 	if externalProfileReady("enable", target, previous, "READY") || externalProfileReady("enable", target, target, "NOT READY") {
@@ -133,6 +170,8 @@ esac
 			return "\n+CGLA: 46,\"BF3E125A10" + eid + "9000\"\n\nOK\n", nil
 		case `AT+CGLA=2,8,"82E29100"`:
 			return "\n+CGLA: 4,\"9000\"\n\nOK\n", nil
+		case `AT+CGLA=2,26,"82E2910008BF2D055C035A9F25"`:
+			return "\n+CGLA: 4,\"6A88\"\n\nOK\n", nil
 		case "AT+CCHC=2":
 			return "\nOK\n", nil
 		default:
@@ -621,6 +660,38 @@ func TestExternalCallQueuesRingAndMissedAndKeepsLine(t *testing.T) {
 	})
 }
 
+func TestExternalCallSourceMatchesSMS(t *testing.T) {
+	u := &webUI{app: &app{dir: t.TempDir()}}
+	const customName = "备用 · 港澳"
+	const modem = "1-1/1/5"
+	identity := object{"imei": "123456789012345"}
+	key := externalKey(stockText(identity, "imei"))
+	if err := u.saveExternalChoice(identity, "name", customName); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.externalState(func(s *externalCommunicationsState) bool {
+		s.Calls = append(s.Calls,
+			callHistoryEntry{At: 1, Source: "external", Device: "other", DeviceName: "QDC507 · 1-2"},
+			callHistoryEntry{At: 2, Source: "external", Device: key, DeviceName: "QDC507 · 1-1"})
+		s.ActiveByDevice[modem] = externalCall{DeviceKey: key, callTask: callTask{Source: "external", Device: modem, DeviceName: "QDC507 · 1-1"}}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := u.externalCallHistory(t.Context(), object{"source": "external"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := data["calls"].([]callHistoryEntry)
+	if len(rows) != 2 || rows[0].DeviceName != customName || rows[0].Device != key || rows[1].DeviceName != "QDC507" {
+		t.Fatalf("history: %+v", rows)
+	}
+	tasks, _ := u.externalCallSnapshot(modem)
+	if len(tasks) != 1 || tasks[0].DeviceName != customName || tasks[0].Device != modem {
+		t.Fatalf("tasks: %+v", tasks)
+	}
+}
+
 func TestExternalMultipartMigrationAndCompletion(t *testing.T) {
 	original := strings.Repeat("甲乙丙丁，", 30)
 	parts, err := externalSMS.Encode([]byte(original), externalSMS.From("+8613800000000"), externalSMS.WithTemplate(tpdu.TPDU{
@@ -893,6 +964,188 @@ func TestManageExternalAPNRequiresDisconnectedProfile(t *testing.T) {
 	active = "0"
 	if _, err := manageExternalModem(t.Context(), send, object{"action": "apn", "value": "internet"}); err != nil || writes != 1 {
 		t.Fatalf("inactive APN write = %d, %v", writes, err)
+	}
+}
+
+func TestExternalAPNChoicesAreScopedToSIM(t *testing.T) {
+	const imei, first, second = "123456789012345", "89442000000000000001", "89443000000000000002"
+	state := t.TempDir()
+	ui := &webUI{app: &app{dir: state}}
+	line := object{"imei": imei, "iccid": first}
+	next := object{"imei": imei, "iccid": second}
+	// The older file shape kept only the currently selected APN.
+	config := map[string]externalModuleConfig{externalKey(imei): {
+		SIMs: map[string]map[string]string{externalKey(first): {"apn": "legacy.example"}},
+	}}
+	if err := statefile.SaveJSON(filepath.Join(state, "external-modules.json"), config); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"a.example", "a.example", "b.example"} {
+		if err := ui.saveExternalChoice(line, "apn-add", value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ui.saveExternalChoice(line, "apn-remove", "legacy.example"); err == nil {
+		t.Fatal("deleting the active APN should require selecting a replacement first")
+	}
+	if err := ui.saveExternalChoice(line, "apn", "b.example"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ui.saveExternalChoice(line, "apn-remove", "a.example"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ui.saveExternalChoice(next, "apn-add", "other.example"); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := &webUI{app: &app{dir: state}}
+	saved, choices := reloaded.externalSavedConfig(line)
+	if saved["apn"] != "b.example" || !slices.Equal(choices, []string{"legacy.example", "b.example"}) {
+		t.Fatalf("legacy and newly selected APNs were not preserved: %v, %v", saved, choices)
+	}
+	saved, choices = reloaded.externalSavedConfig(next)
+	if saved["apn"] != "" || !slices.Equal(choices, []string{"other.example"}) {
+		t.Fatalf("APN settings leaked to the other SIM: %v, %v", saved, choices)
+	}
+}
+
+func TestExternalAPNReadExposesAllContexts(t *testing.T) {
+	data := object{}
+	addExternalATReading(data, "AT+CGDCONT?", `+CGDCONT: 2,"IPV4V6","ims","0.0.0.0",0,0
++CGDCONT: 1,"IP","internet","0.0.0.0",0,0
++CGDCONT: 3,"IPV6","","0.0.0.0",0,0
+OK`)
+	want := []object{
+		{"cid": 2, "protocol": "IPV4V6", "apn": "ims"},
+		{"cid": 1, "protocol": "IP", "apn": "internet"},
+		{"cid": 3, "protocol": "IPV6", "apn": ""},
+	}
+	if data["primaryAPN"] != "internet" || data["apnType"] != "IP" || !reflect.DeepEqual(data["apnContexts"], want) {
+		t.Fatalf("unexpected modem APN data: %v", data)
+	}
+}
+
+func TestExternalMobileDataSwitchUsesCurrentSIMAPN(t *testing.T) {
+	const imei, first, second = "123456789012345", "89442000000000000001", "89443000000000000002"
+	ui := &webUI{app: &app{dir: t.TempDir()}}
+	iccid, apn, active := first, "three.co.uk", true
+	var writes []string
+	send := func(_ context.Context, command string) (string, error) {
+		switch command {
+		case "AT+CGSN":
+			return imei + "\nOK", nil
+		case "AT+QCCID":
+			return "+QCCID: " + iccid + "\nOK", nil
+		case "AT+CGDCONT?":
+			return `+CGDCONT: 1,"IPV4V6","` + apn + `"`, nil
+		case "AT+CGACT?":
+			return fmt.Sprintf("+CGACT: 1,%d", map[bool]int{false: 0, true: 1}[active]), nil
+		case "AT+CGACT=0,1", "AT+CGACT=1,1":
+			writes = append(writes, command)
+			active = command == "AT+CGACT=1,1"
+		case `AT+CGDCONT=1,"IPV4V6",""`:
+			if active {
+				t.Fatal("attempted to change APN with data active")
+			}
+			writes = append(writes, command)
+			apn = ""
+		case `AT+CGDCONT=1,"IPV4V6","three.co.uk"`:
+			if active {
+				t.Fatal("attempted to restore APN with data active")
+			}
+			writes = append(writes, command)
+			apn = "three.co.uk"
+		default:
+			t.Fatalf("unexpected command %q", command)
+		}
+		return "OK", nil
+	}
+	firstLine := object{"imei": imei, "iccid": first}
+	if err := ui.saveExternalChoice(firstLine, "apn", "three.co.uk"); err != nil {
+		t.Fatal(err)
+	}
+	setData := func(value string) object {
+		t.Helper()
+		result, err := ui.applyExternalChoice(t.Context(), "1-1", send, object{"action": "data-allow", "value": value})
+		if err != nil || result["saved"] != true || result["pdpActive"] != (value == "1") {
+			t.Fatalf("mobile data %s: %v, %v", value, result, err)
+		}
+		return result
+	}
+	setData("0")
+	iccid = second
+	secondLine := object{"imei": imei, "iccid": second}
+	if err := ui.restoreExternalMobileData(t.Context(), "1-1", send, ui.externalSavedValues(secondLine), true, false); err != nil || active || apn != "" {
+		t.Fatalf("new SIM inherited old APN or enabled data: apn=%q active=%v err=%v", apn, active, err)
+	}
+	setData("1")
+	setData("0")
+	iccid = first
+	setData("1")
+	if apn != "three.co.uk" || ui.externalSavedValues(secondLine)["data-allow"] != "0" ||
+		!slices.Equal(writes, []string{"AT+CGACT=0,1", `AT+CGDCONT=1,"IPV4V6",""`, "AT+CGACT=1,1", "AT+CGACT=0,1",
+			`AT+CGDCONT=1,"IPV4V6","three.co.uk"`, "AT+CGACT=1,1"}) {
+		t.Fatalf("incorrect APN or data transition: %q %v", apn, writes)
+	}
+}
+
+func TestExternalProfileAPNRestoreWithPersistentBearer(t *testing.T) {
+	ui := &webUI{}
+	apn, bearer, radio := "previous.example", true, true
+	var changes []string
+	send := func(_ context.Context, command string) (string, error) {
+		switch command {
+		case "AT+CGDCONT?":
+			return `+CGDCONT: 1,"IPV4V6","` + apn + `"`, nil
+		case "AT+CGACT?":
+			if bearer {
+				return "+CGACT: 1,1", nil
+			}
+			return "+CGACT: 1,0", nil
+		case "AT+CGACT=0,1":
+			return "ERROR", errExternalATRejected
+		case "AT+CFUN?":
+			return "+CFUN: 1", nil
+		case "AT+CLCC":
+			return "OK", nil
+		case "AT+CFUN=4":
+			radio, bearer = false, false
+		case `AT+CGDCONT=1,"IPV4V6",""`:
+			if radio || bearer {
+				t.Fatal("APN write attempted while old bearer is active")
+			}
+			apn = ""
+		case "AT+CFUN=1":
+			radio = true
+		default:
+			t.Fatalf("unexpected command %q", command)
+		}
+		changes = append(changes, command)
+		return "OK", nil
+	}
+	if err := ui.restoreExternalMobileData(t.Context(), "1-1", send, nil, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if !radio || bearer || apn != "" || !slices.Equal(changes, []string{"AT+CFUN=4", `AT+CGDCONT=1,"IPV4V6",""`, "AT+CFUN=1"}) {
+		t.Fatalf("APN=%q bearer=%v radio=%v writes=%v", apn, bearer, radio, changes)
+	}
+}
+
+func TestExternalMobileDataReportsUnchangedBearer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	send := func(_ context.Context, command string) (string, error) {
+		switch command {
+		case "AT+CGACT?":
+			return "+CGACT: 1,1", nil
+		case "AT+CGACT=0,1":
+			return "OK", nil
+		default:
+			t.Fatalf("unexpected command %q", command)
+			return "", nil
+		}
+	}
+	if _, err := setExternalDataSession(ctx, send, false); err == nil {
+		t.Fatal("a successful command with an active bearer was treated as disabled")
 	}
 }
 
