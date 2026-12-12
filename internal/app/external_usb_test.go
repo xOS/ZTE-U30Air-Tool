@@ -1008,6 +1008,79 @@ func TestExternalAPNChoicesAreScopedToSIM(t *testing.T) {
 	}
 }
 
+func TestExternalAPNProfilePersistsWithoutExposingPassword(t *testing.T) {
+	ui := &webUI{app: &app{dir: t.TempDir()}}
+	sim := object{"imei": "123456789012345", "iccid": "89442000000000000001"}
+	profile, err := parseExternalAPNProfile(object{
+		"apnname": "test profile", "apn_agent": "proxy.example", "apn_port": "8080",
+		"apn_authentication": "1", "apn_user": "sample", "apn_pw": "fixture-only", "apn_protocol": "IP",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ui.saveExternalChoiceWithAPN(sim, "apn-add", "internet", &profile); err != nil {
+		t.Fatal(err)
+	}
+	_, choices, profiles := ui.externalAPNConfig(sim)
+	if !slices.Equal(choices, []string{"internet"}) || profiles["internet"] != profile {
+		t.Fatal("custom profile was not restored")
+	}
+	visible := publicExternalAPNProfiles(profiles)["internet"]
+	if visible.Password != "" || visible.Server != profile.Server || profiles["internet"].Password != profile.Password {
+		t.Fatal("APN response did not redact password safely")
+	}
+	if _, err := parseExternalAPNProfile(object{"apn_authentication": "1", "apn_pw": "invalid\""}); err == nil {
+		t.Fatal("invalid AT argument accepted")
+	}
+	if err := ui.saveExternalChoice(sim, "apn-remove", "internet"); err != nil {
+		t.Fatal(err)
+	}
+	_, choices, profiles = ui.externalAPNConfig(sim)
+	if len(choices) != 0 || len(profiles) != 0 {
+		t.Fatal("removed APN left stored credentials")
+	}
+}
+
+func TestExternalAPNChangesAuthenticationAndRollsBackOnRejection(t *testing.T) {
+	pdp, apn := "IPV4V6", "before"
+	auth := `+CGAUTH: 1,0`
+	fail := true
+	send := func(_ context.Context, command string) (string, error) {
+		switch command {
+		case "AT+CGDCONT?":
+			return fmt.Sprintf(`+CGDCONT: 1,"%s","%s"`, pdp, apn), nil
+		case "AT+CGACT?":
+			return "+CGACT: 1,0", nil
+		case "AT+CGAUTH?":
+			return auth, nil
+		case `AT+CGDCONT=1,"IP","internet"`:
+			pdp, apn = "IP", "internet"
+		case `AT+CGDCONT=1,"IPV4V6","before"`:
+			pdp, apn = "IPV4V6", "before"
+		case `AT+CGAUTH=1,1,"sample","fixture-only"`:
+			if fail {
+				return "", errExternalATRejected
+			}
+			auth = `+CGAUTH: 1,1,"sample","fixture-only"`
+		case "AT+CGAUTH=1,0":
+			auth = "+CGAUTH: 1,0"
+		default:
+			t.Fatal("unexpected APN write")
+		}
+		return "OK", nil
+	}
+	request := object{"value": "internet",
+		"apnProfile": externalAPNProfile{Auth: "1", User: "sample", Password: "fixture-only", Protocol: "IP"}}
+	if _, err := setExternalAPN(t.Context(), send, request); err == nil || pdp != "IPV4V6" || apn != "before" || auth != "+CGAUTH: 1,0" {
+		t.Fatal("APN or authentication was not rolled back")
+	}
+	fail = false
+	if _, err := setExternalAPN(t.Context(), send, request); err != nil || pdp != "IP" || apn != "internet" ||
+		auth != `+CGAUTH: 1,1,"sample","fixture-only"` {
+		t.Fatalf("modem did not verify the new APN: %v", err)
+	}
+}
+
 func TestExternalAPNReadExposesAllContexts(t *testing.T) {
 	data := object{}
 	addExternalATReading(data, "AT+CGDCONT?", `+CGDCONT: 2,"IPV4V6","ims","0.0.0.0",0,0
@@ -1074,7 +1147,7 @@ func TestExternalMobileDataSwitchUsesCurrentSIMAPN(t *testing.T) {
 	setData("0")
 	iccid = second
 	secondLine := object{"imei": imei, "iccid": second}
-	if err := ui.restoreExternalMobileData(t.Context(), "1-1", send, ui.externalSavedValues(secondLine), true, false); err != nil || active || apn != "" {
+	if err := ui.restoreExternalMobileData(t.Context(), "1-1", send, ui.externalSavedValues(secondLine), true, false, externalAPNProfile{}); err != nil || active || apn != "" {
 		t.Fatalf("new SIM inherited old APN or enabled data: apn=%q active=%v err=%v", apn, active, err)
 	}
 	setData("1")
@@ -1122,7 +1195,7 @@ func TestExternalProfileAPNRestoreWithPersistentBearer(t *testing.T) {
 		changes = append(changes, command)
 		return "OK", nil
 	}
-	if err := ui.restoreExternalMobileData(t.Context(), "1-1", send, nil, true, true); err != nil {
+	if err := ui.restoreExternalMobileData(t.Context(), "1-1", send, nil, true, true, externalAPNProfile{}); err != nil {
 		t.Fatal(err)
 	}
 	if !radio || bearer || apn != "" || !slices.Equal(changes, []string{"AT+CFUN=4", `AT+CGDCONT=1,"IPV4V6",""`, "AT+CFUN=1"}) {

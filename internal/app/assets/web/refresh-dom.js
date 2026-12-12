@@ -222,7 +222,70 @@ function expandSettingsCards(view) {
   stack.append(controls, device);
 }
 
+function normalizeConsole(view) {
+  for (const node of view.querySelectorAll('#more-sheet, .mobile-navigation, .navigation-glass-planes')) node.remove();
+  for (const node of view.querySelectorAll('.glass')) node.classList.remove('glass');
+  if (view.id === 'app') {
+    for (const [input, output] of [['topbar', 'zte-console-header'], ['sidebar', 'zte-console-sidebar'], ['main', 'zte-console-main']]) {
+      const shell = view.querySelector(':scope > .' + input);
+      if (!shell) continue;
+      // The renderer still uses .main to lock form controls during writes.
+      if (input !== 'main') shell.classList.remove(input);
+      shell.classList.add(output);
+    }
+    for (const node of view.querySelectorAll('.zte-console-sidebar > :is(.nav-caption, footer), .zte-console-header .brand small')) node.remove();
+  }
+  const page = view.id === 'page-content' ? view : view.querySelector('#page-content');
+  if (!page) return;
+  for (const details of page.querySelectorAll('details[open]')) details.open = false;
+  const atCommand = page.querySelector('textarea#at-command');
+  if (atCommand) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    for (const {name, value} of atCommand.attributes) input.setAttribute(name, value);
+    input.defaultValue = atCommand.defaultValue;
+    input.autocomplete = 'off';
+    input.autocapitalize = 'off';
+    atCommand.replaceWith(input);
+    const response = page.querySelector('.at-panel > #at-response');
+    if (response?.previousElementSibling?.matches('h3')) {
+      const result = document.createElement('section');
+      result.className = 'zte-device-workspace-section zte-at-section zte-at-result';
+      response.before(result);
+      result.append(result.previousElementSibling, response);
+    }
+    const instructions = page.querySelector('.form-grid:has(.at-panel) > .info-panel');
+    if (instructions) {
+      const section = document.createElement('section');
+      section.className = 'zte-device-workspace-section zte-at-section';
+      section.append(...instructions.querySelectorAll(':scope > p, :scope > .at-examples'));
+      instructions.append(section);
+    }
+  }
+  const forward = page.querySelector('form[data-submit="save-forward"]');
+  if (forward) {
+    const [sms, message] = forward.querySelectorAll(':scope > .form-panel');
+    if (sms && message) {
+      const formActions = forward.querySelector(':scope > .form-actions');
+      message.querySelector(':scope > h2')?.remove();
+      sms.append(...message.childNodes);
+      if (formActions) sms.append(formActions);
+      message.remove();
+      sms.classList.add('zte-forward-card');
+    }
+  }
+  page.querySelector('#form-apn .advanced-fields')?.classList.add('zte-apn-fields');
+  const summary = page.querySelector(':scope > .network-summary');
+  page.toggleAttribute('data-zte-overview', Boolean(summary));
+  if (!summary) return;
+  for (const node of page.querySelectorAll(':scope > :is(.network-summary, .stats-grid, .quick-grid)')) node.remove();
+  if (document.documentElement.dataset.deviceFirmware === 'zte-u30air') {
+    page.querySelector(':scope > .details.panel')?.remove();
+  }
+}
+
 export function updateNativeHTML(target, html) {
+  if (target.namespaceURI === 'http://www.w3.org/2000/svg' && html.includes('<feDisplacementMap')) return;
   const root = target.closest('#app');
   if (!root || !target.isConnected) {
     target.innerHTML = html;
@@ -232,6 +295,8 @@ export function updateNativeHTML(target, html) {
   const before = templates.get(target);
   const view = target.cloneNode(false);
   view.innerHTML = html;
+  normalizeConsole(view);
+  if (target.id === 'page-content') target.toggleAttribute('data-zte-overview', view.hasAttribute('data-zte-overview'));
   expandSettingsCards(view);
   const sameView = before && routes.get(root) === route && (target !== root ||
     Boolean(before.querySelector('#page-content')) === Boolean(view.querySelector('#page-content')));

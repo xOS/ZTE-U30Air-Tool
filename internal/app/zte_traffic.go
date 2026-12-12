@@ -89,7 +89,7 @@ func zteQuotaInput(fields object, period string) (zteDailyQuota, error) {
 	enabled := stockText(fields, period+"_package_enable")
 	mib, err := strconv.Atoi(stockText(fields, period+"_package"))
 	if (enabled != "0" && enabled != "1") || err != nil || mib < 0 || mib > 104857600 {
-		return zteDailyQuota{}, fmt.Errorf("请输入 0–104857600 之间的 MiB 整数，0 表示不限额")
+		return zteDailyQuota{}, fmt.Errorf("请输入 0–104857600 之间的 MB 整数，0 表示不限额")
 	}
 	if enabled == "0" || mib == 0 {
 		return zteDailyQuota{Enabled: "0"}, nil

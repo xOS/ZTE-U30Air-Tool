@@ -14,7 +14,6 @@ const replacements = [
   ['ZTE\u00a0U30 Air', projectName],
   ['Tailnet  配置', 'Tailscale'], ['Tailnet ', 'Tailscale'],
   ['钉钉机器人', 'Bark'], ['钉钉', 'Bark'], ['Webhook', '服务器地址'],
-  ['每日额度（MB）', '每日额度（MiB）'], ['每月额度（MB）', '每月额度（MiB）'],
 ];
 const actionLabels = new Map([
   ['保存 Wi-Fi 设置', '保存设置'],
@@ -88,23 +87,14 @@ if (zteFirmware) {
   }
 }
 
-function sidebarFooter(footer) {
-  if (footer.textContent !== projectName) footer.textContent = projectName;
-}
-
 function translateText(node) {
   if (!node.parentElement) return;
-  const sidebar = node.parentElement.closest('.sidebar footer');
-  if (sidebar) {
-    sidebarFooter(sidebar);
-    return;
-  }
   const actionLabel = actionLabels.get(node.data.trim());
   const action = actionLabel && node.parentElement.closest('button:not(.select-trigger, .choice-option), a.button');
   const title = titleLabels.get(node.data.trim());
   const heading = title && node.parentElement.closest('h1,h2,h3,h4,h5,h6,summary,legend,[role="heading"]');
   let text = translate(action ? actionLabel : heading ? title : node.data);
-  if (text.trim() === projectName && node.parentElement.matches('.topbar .brand > span:not(.brand-mark)')) {
+  if (text.trim() === projectName && node.parentElement.matches('.zte-console-header .brand > span:not(.brand-mark)')) {
     text = text.replace(projectName, headerTitle);
   }
   if (release && node.parentElement.closest('.page-footer')) {
@@ -120,12 +110,6 @@ function decorate(node) {
     return;
   }
   if (!(node instanceof Element)) return;
-  const footer = node.closest('.sidebar footer');
-  if (footer) {
-    sidebarFooter(footer);
-    return;
-  }
-  for (const item of node.querySelectorAll('.sidebar footer')) sidebarFooter(item);
   const fields = '[placeholder], a[href*="dingtalk"]';
   const elements = node.matches(fields) ? [node, ...node.querySelectorAll(fields)] : node.querySelectorAll(fields);
   for (const element of elements) {

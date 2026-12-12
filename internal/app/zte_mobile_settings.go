@@ -561,6 +561,19 @@ func (z *zteAPI) mobileSettings(ctx context.Context, password string, run comman
 		return z.readPIN(ctx, run)
 	case "pin-enable", "pin-disable", "pin-change", "pin-unlock":
 		return z.updatePIN(ctx, run, input)
+	case "registration-diagnosis":
+		slot := strconv.Itoa(int(z.slot.Load()))
+		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		dump, err := run(probe, "/system/bin/dumpsys", "telephony.registry")
+		if err != nil {
+			return nil, fmt.Errorf("无法读取当前 SIM 驻网状态: %w", err)
+		}
+		state := parseRegistry(string(dump), slot)
+		if state["registered"] == nil && state["registrationError"] == nil {
+			return nil, fmt.Errorf("当前 SIM 暂无驻网记录")
+		}
+		return object{"registered": state["registered"], "registrationError": state["registrationError"]}, nil
 	case "operator", "scan", "select-operator", "auto-operator":
 		slot := int(z.slot.Load())
 		readMode := func(ctx context.Context) string {

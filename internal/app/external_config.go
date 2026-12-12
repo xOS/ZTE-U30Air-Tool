@@ -5,8 +5,11 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"maps"
+	"net"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,13 +20,71 @@ import (
 )
 
 type externalModuleConfig struct {
-	Module map[string]string            `json:"module,omitempty"`
-	SIMs   map[string]map[string]string `json:"sims,omitempty"`
-	APNs   map[string][]string          `json:"apns,omitempty"`
-	WFC    map[string]externalWFCConfig `json:"wfc,omitempty"`
+	Module      map[string]string                        `json:"module,omitempty"`
+	SIMs        map[string]map[string]string             `json:"sims,omitempty"`
+	APNs        map[string][]string                      `json:"apns,omitempty"`
+	APNProfiles map[string]map[string]externalAPNProfile `json:"apnProfiles,omitempty"`
+	WFC         map[string]externalWFCConfig             `json:"wfc,omitempty"`
 }
 
 const maxExternalAPNs = 32
+
+var validExternalProxyHost = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$`)
+
+type externalAPNProfile struct {
+	Name     string `json:"name,omitempty"`
+	User     string `json:"user,omitempty"`
+	Password string `json:"password,omitempty"`
+	Server   string `json:"server,omitempty"`
+	Port     string `json:"port,omitempty"`
+	Auth     string `json:"auth,omitempty"`
+	Protocol string `json:"protocol,omitempty"`
+	MNC      string `json:"mnc,omitempty"`
+	Type     string `json:"type,omitempty"`
+	Bearer   string `json:"bearer,omitempty"`
+}
+
+func parseExternalAPNProfile(input object) (externalAPNProfile, error) {
+	profile := externalAPNProfile{
+		Name: stockText(input, "apnname"), User: stockText(input, "apn_user"),
+		Server: stockText(input, "apn_agent"), Port: stockText(input, "apn_port"),
+		Auth: stockText(input, "apn_authentication"), Protocol: stockText(input, "apn_protocol"),
+		MNC: stockText(input, "apn_mnc"), Type: stockText(input, "apn_type"), Bearer: stockText(input, "apn_loadbearingos"),
+	}
+	profile.Password, _ = input["apn_pw"].(string)
+	if len(profile.Name) > 64 || strings.ContainsFunc(profile.Name, unicode.IsControl) {
+		return profile, fmt.Errorf("APN 配置名称须在 64 字节以内")
+	}
+	for _, field := range []string{profile.User, profile.Password} {
+		if !validExternalAPNCredential(field) {
+			return profile, fmt.Errorf("用户名或密码包含模组无法传输的字符")
+		}
+	}
+	if !slices.Contains([]string{"", "0", "1", "2"}, profile.Auth) || (profile.Auth == "" || profile.Auth == "0") && (profile.User != "" || profile.Password != "") {
+		return profile, fmt.Errorf("请为 APN 凭据选择 PAP 或 CHAP")
+	}
+	if !slices.Contains([]string{"", "IP", "IPV6", "IPV4V6"}, profile.Protocol) {
+		return profile, fmt.Errorf("无效的 APN 协议")
+	}
+	if profile.Server != "" && (len(profile.Server) > 253 || net.ParseIP(profile.Server) == nil && !validExternalProxyHost.MatchString(profile.Server)) {
+		return profile, fmt.Errorf("代理服务器须为域名或 IP 地址")
+	}
+	if profile.Port != "" {
+		port, err := strconv.Atoi(profile.Port)
+		if err != nil || port < 1 || port > 65535 || profile.Server == "" {
+			return profile, fmt.Errorf("请输入服务器和有效的代理端口")
+		}
+	}
+	if profile.MNC != "" && (len(profile.MNC) < 2 || len(profile.MNC) > 3 || strings.Trim(profile.MNC, "0123456789") != "") ||
+		len(profile.Type) > 64 || len(profile.Bearer) > 16 || strings.ContainsFunc(profile.Type+profile.Bearer, unicode.IsControl) {
+		return profile, fmt.Errorf("无效的 MNC、APN 类型或承载系统")
+	}
+	return profile, nil
+}
+
+func validExternalAPNCredential(field string) bool {
+	return len(field) <= 95 && !strings.ContainsAny(field, "\"\\") && !strings.ContainsFunc(field, unicode.IsControl)
+}
 
 func (cfg externalModuleConfig) apnChoices(simKey string) []string {
 	choices := slices.Clone(cfg.APNs[simKey])
@@ -89,7 +150,7 @@ func (u *webUI) rememberExternalReadings(device string, read object) object {
 		// A fresh AT snapshot must not inherit subscriber or serving-network data
 		// from an earlier snapshot after card removal or loss of service.
 		for _, key := range []string{"imsi", "iccid", "phone", "registration", "registrationError", "operator", "operatorName", "plmn",
-			"primaryAPN", "apnType", "apns", "apnContexts", "savedAPNs", "pdpActive"} {
+			"primaryAPN", "apnType", "apns", "apnContexts", "savedAPNs", "apnProfiles", "pdpActive"} {
 			delete(view, key)
 		}
 		if read["iccid"] == nil {
@@ -151,6 +212,10 @@ func externalPersistentAction(action string) (module, sim bool) {
 }
 
 func (u *webUI) saveExternalChoice(identity object, action, value string) error {
+	return u.saveExternalChoiceWithAPN(identity, action, value, nil)
+}
+
+func (u *webUI) saveExternalChoiceWithAPN(identity object, action, value string, profile *externalAPNProfile) error {
 	modem, sim := externalPersistentAction(action)
 	if !modem && !sim {
 		return nil
@@ -203,6 +268,20 @@ func (u *webUI) saveExternalChoice(identity object, action, value string) error 
 				delete(cfg.APNs, simKey)
 			} else {
 				cfg.APNs[simKey] = choices
+			}
+			if action == "apn-remove" {
+				delete(cfg.APNProfiles[simKey], value)
+				if len(cfg.APNProfiles[simKey]) == 0 {
+					delete(cfg.APNProfiles, simKey)
+				}
+			} else if action == "apn-add" && profile != nil {
+				if cfg.APNProfiles == nil {
+					cfg.APNProfiles = map[string]map[string]externalAPNProfile{}
+				}
+				if cfg.APNProfiles[simKey] == nil {
+					cfg.APNProfiles[simKey] = map[string]externalAPNProfile{}
+				}
+				cfg.APNProfiles[simKey][value] = *profile
 			}
 		}
 		if action != "apn-add" && action != "apn-remove" {
@@ -388,16 +467,30 @@ func (u *webUI) externalSavedValues(identity object) map[string]string {
 }
 
 func (u *webUI) externalSavedConfig(identity object) (map[string]string, []string) {
+	values, choices, _ := u.externalAPNConfig(identity)
+	return values, choices
+}
+
+func (u *webUI) externalAPNConfig(identity object) (map[string]string, []string, map[string]externalAPNProfile) {
 	items, _, err := u.externalConfigs()
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	cfg := items[externalKey(stockText(identity, "imei"))]
 	simKey := externalKey(stockText(identity, "iccid"))
 	values := map[string]string{}
 	maps.Copy(values, cfg.Module)
 	maps.Copy(values, cfg.SIMs[simKey])
-	return values, cfg.apnChoices(simKey)
+	return values, cfg.apnChoices(simKey), cfg.APNProfiles[simKey]
+}
+
+func publicExternalAPNProfiles(profiles map[string]externalAPNProfile) map[string]externalAPNProfile {
+	visible := maps.Clone(profiles)
+	for apn, profile := range visible {
+		profile.Password = ""
+		visible[apn] = profile
+	}
+	return visible
 }
 
 func (u *webUI) applyExternalChoice(ctx context.Context, modemID string, send externalATSend, input object) (object, error) {
@@ -435,11 +528,19 @@ func (u *webUI) applyExternalChoice(ctx context.Context, modemID string, send ex
 		if !externalAPNName.MatchString(value) {
 			return nil, fmt.Errorf("请输入有效 APN")
 		}
-		if err := u.saveExternalChoice(identity, action, value); err != nil {
+		var profile *externalAPNProfile
+		if action == "apn-add" {
+			fields, err := parseExternalAPNProfile(input)
+			if err != nil {
+				return nil, err
+			}
+			profile = &fields
+		}
+		if err := u.saveExternalChoiceWithAPN(identity, action, value, profile); err != nil {
 			return nil, err
 		}
-		_, choices := u.externalSavedConfig(identity)
-		return object{"savedAPNs": choices}, nil
+		_, choices, profiles := u.externalAPNConfig(identity)
+		return object{"savedAPNs": choices, "apnProfiles": publicExternalAPNProfiles(profiles)}, nil
 	}
 	var result object
 	var err error
@@ -448,7 +549,8 @@ func (u *webUI) applyExternalChoice(ctx context.Context, modemID string, send ex
 			return nil, fmt.Errorf("无效的移动数据设置")
 		}
 		if value == "1" {
-			if err := prepareExternalAPN(ctx, send, u.externalSavedValues(identity)["apn"], false); err != nil {
+			saved, _, profiles := u.externalAPNConfig(identity)
+			if err := prepareExternalAPNProfile(ctx, send, saved["apn"], false, profiles[saved["apn"]]); err != nil {
 				return nil, err
 			}
 		} else {
@@ -485,11 +587,16 @@ func (u *webUI) applyExternalChoice(ctx context.Context, modemID string, send ex
 	} else {
 		if action == "apn" {
 			value = strings.TrimSpace(value)
-			saved, choices := u.externalSavedConfig(identity)
+			saved, choices, profiles := u.externalAPNConfig(identity)
 			if value != "" && len(choices) >= maxExternalAPNs && !slices.Contains(choices, value) {
 				return nil, fmt.Errorf("最多保存 %d 条 APN", maxExternalAPNs)
 			}
 			input["pauseRadio"] = saved["data-allow"] != "1"
+			profile := profiles[value]
+			if profile.Auth == "" && profiles[saved["apn"]].Auth != "" && saved["apn"] != value {
+				profile.Auth = "0"
+			}
+			input["apnProfile"] = profile
 		}
 		if action == "bands" && u.externalSavedValues(identity)["band-baseline"] == "" {
 			prior, err := readExternalAT(ctx, send, `AT+QCFG="band"`)
@@ -553,7 +660,7 @@ func (u *webUI) externalATConsole(ctx context.Context, input object) (object, er
 
 // Reload persisted preferences only on a confirmed device and SIM.
 func (u *webUI) restoreExternalConfig(ctx context.Context, modem externalUSBModem, send externalATSend, identity object, reattached, simChanged bool) bool {
-	choices := u.externalSavedValues(identity)
+	choices, _, profiles := u.externalAPNConfig(identity)
 	sim := externalKey(stockText(identity, "iccid"))
 	if sim == "" {
 		return false
@@ -591,7 +698,7 @@ func (u *webUI) restoreExternalConfig(ctx context.Context, modem externalUSBMode
 				_, _ = manageExternalModem(ctx, send, object{"action": entry.action, "value": value})
 			}
 		}
-		if err := u.restoreExternalMobileData(ctx, modem.id, send, choices, simChanged, false); err != nil {
+		if err := u.restoreExternalMobileData(ctx, modem.id, send, choices, simChanged, false, profiles[choices["apn"]]); err != nil {
 			return false
 		}
 	}
@@ -630,14 +737,14 @@ func (u *webUI) restoreExternalConfig(ctx context.Context, modem externalUSBMode
 	return true
 }
 
-func (u *webUI) restoreExternalMobileData(ctx context.Context, device string, send externalATSend, choices map[string]string, simChanged, pauseRadio bool) error {
+func (u *webUI) restoreExternalMobileData(ctx context.Context, device string, send externalATSend, choices map[string]string, simChanged, pauseRadio bool, profile externalAPNProfile) error {
 	enabled := choices["data-allow"] == "1"
 	if !enabled || simChanged {
 		u.disconnectExternalData(ctx, device)
 	}
 	apn, manual := choices["apn"]
 	if manual || simChanged {
-		if err := prepareExternalAPN(ctx, send, apn, pauseRadio); err != nil {
+		if err := prepareExternalAPNProfile(ctx, send, apn, pauseRadio, profile); err != nil {
 			return fmt.Errorf("APN 未恢复：%w", err)
 		}
 	}

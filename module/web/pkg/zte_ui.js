@@ -1,5 +1,6 @@
-import {confirmLegacyAction} from '/zte-monitor.js';
+import {confirmRendererAction} from '/zte-monitor.js';
 import { updateNativeHTML } from '/zte-refresh-dom.js';
+const retiredVisualAttributes = new Set(['data-glass-mode', 'data-glass-size', 'data-more-open']);
 let wasm;
 
 const heap = new Array(128).fill(undefined);
@@ -355,7 +356,7 @@ function __wbg_get_imports() {
         return isLikeNone(ret) ? 0 : addHeapObject(ret);
     }, arguments) };
     imports.wbg.__wbg_confirm_e2474272c4d0acee = function() { return handleError(function (arg0, arg1, arg2) {
-        const ret = confirmLegacyAction(getStringFromWasm0(arg1, arg2));
+        const ret = confirmRendererAction(getStringFromWasm0(arg1, arg2));
         return ret;
     }, arguments) };
     imports.wbg.__wbg_createElementNS_914d752e521987da = function() { return handleError(function (arg0, arg1, arg2, arg3, arg4) {
@@ -882,7 +883,8 @@ function __wbg_get_imports() {
         return isLikeNone(ret) ? 0 : addHeapObject(ret);
     }, arguments) };
     imports.wbg.__wbg_setAttribute_2704501201f15687 = function() { return handleError(function (arg0, arg1, arg2, arg3, arg4) {
-        getObject(arg0).setAttribute(getStringFromWasm0(arg1, arg2), getStringFromWasm0(arg3, arg4));
+        const name = getStringFromWasm0(arg1, arg2);
+        if (!retiredVisualAttributes.has(name)) getObject(arg0).setAttribute(name, getStringFromWasm0(arg3, arg4));
     }, arguments) };
     imports.wbg.__wbg_setInterval_cfbb32b46c873db2 = function() { return handleError(function (arg0, arg1, arg2) {
         const ret = getObject(arg0).setInterval(getObject(arg1), arg2);
@@ -892,7 +894,8 @@ function __wbg_get_imports() {
         getObject(arg0).setItem(getStringFromWasm0(arg1, arg2), getStringFromWasm0(arg3, arg4));
     }, arguments) };
     imports.wbg.__wbg_setProperty_f2cf326652b9a713 = function() { return handleError(function (arg0, arg1, arg2, arg3, arg4) {
-        getObject(arg0).setProperty(getStringFromWasm0(arg1, arg2), getStringFromWasm0(arg3, arg4));
+        const name = getStringFromWasm0(arg1, arg2);
+        if (name !== '--refraction' && name !== '--optical-radius') getObject(arg0).setProperty(name, getStringFromWasm0(arg3, arg4));
     }, arguments) };
     imports.wbg.__wbg_setTimeout_f2fe5af8e3debeb3 = function() { return handleError(function (arg0, arg1, arg2) {
         const ret = getObject(arg0).setTimeout(getObject(arg1), arg2);

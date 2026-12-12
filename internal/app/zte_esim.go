@@ -1272,7 +1272,8 @@ func (u *webUI) externalESIM(ctx context.Context, input object, action, host str
 							if identity["imei"] != nil && sameZTEESIMICCID(stockText(identity, "iccid"), args[2]) {
 								// The user initiated this switch and the new SIM is confirmed.
 								// Allow a guarded radio pause if the old LTE bearer stays active.
-								dataErr := u.restoreExternalMobileData(ctx, modem.id, send, u.externalSavedValues(identity), true, true)
+								choices, _, profiles := u.externalAPNConfig(identity)
+								dataErr := u.restoreExternalMobileData(ctx, modem.id, send, choices, true, true, profiles[choices["apn"]])
 								if dataErr != nil {
 									result["dataError"] = dataErr.Error()
 								}

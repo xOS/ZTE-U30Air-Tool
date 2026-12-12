@@ -224,7 +224,8 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 					}
 					return nil, err
 				}
-				info["saved"], info["savedAPNs"] = u.externalSavedConfig(info)
+				saved, apns, profiles := u.externalAPNConfig(info)
+				info["saved"], info["savedAPNs"], info["apnProfiles"] = saved, apns, publicExternalAPNProfiles(profiles)
 				if iccid := stockText(info, "iccid"); iccid != "" {
 					prev, _ := u.cachedExternalReadings(modem.id)
 					if stockText(prev, "iccid") != iccid || prev["eids"] == nil || input["fresh"] == true {
@@ -1312,12 +1313,28 @@ func setExternalAPN(ctx context.Context, send externalATSend, input object) (res
 	if err != nil || current["apnType"] == nil {
 		return nil, fmt.Errorf("无法读取主数据配置")
 	}
-	if current["primaryAPN"] == apn {
-		return object{"message": "APN 已是所填值"}, nil
+	profile, _ := input["apnProfile"].(externalAPNProfile)
+	previousPDP := stockText(current, "apnType")
+	pdp := profile.Protocol
+	if pdp == "" {
+		pdp = previousPDP
 	}
-	pdp := stockText(current, "apnType")
-	if !slices.Contains([]string{"IP", "IPV6", "IPV4V6"}, pdp) {
+	if !slices.Contains([]string{"IP", "IPV6", "IPV4V6"}, previousPDP) ||
+		!slices.Contains([]string{"IP", "IPV6", "IPV4V6"}, pdp) {
 		return nil, fmt.Errorf("该主数据配置的协议类型不支持编辑")
+	}
+	changeContext := current["primaryAPN"] != apn || previousPDP != pdp
+	var previousAuth externalAPNProfile
+	changeAuth := false
+	if profile.Auth != "" {
+		previousAuth, err = readExternalAPNAuth(ctx, send)
+		if err != nil {
+			return nil, err
+		}
+		changeAuth = !sameExternalAPNAuth(previousAuth, profile) || changeContext
+	}
+	if !changeContext && !changeAuth {
+		return object{"message": "APN 已是所填值"}, nil
 	}
 	session, err := readExternalAT(ctx, send, "AT+CGACT?")
 	if err != nil {
@@ -1344,8 +1361,46 @@ func setExternalAPN(ctx context.Context, send externalATSend, input object) (res
 			}
 		}()
 	}
-	if _, err := send(ctx, fmt.Sprintf(`AT+CGDCONT=1,"%s","%s"`, pdp, apn)); err != nil {
-		return nil, externalWriteError(err)
+	var contextWritten, authAttempted bool
+	defer func() {
+		if writeErr == nil || !contextWritten && !authAttempted {
+			return
+		}
+		restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		restoreFailed := false
+		if contextWritten {
+			oldAPN := stockText(current, "primaryAPN")
+			if oldAPN != "" && !externalAPNName.MatchString(oldAPN) {
+				restoreFailed = true
+			} else if _, err := send(restore, fmt.Sprintf(`AT+CGDCONT=1,"%s","%s"`, previousPDP, oldAPN)); err != nil {
+				restoreFailed = true
+			}
+		}
+		if authAttempted {
+			if err := writeExternalAPNAuth(restore, send, previousAuth); err != nil {
+				restoreFailed = true
+			}
+		}
+		if restoreFailed {
+			writeErr = fmt.Errorf("%w · 原 APN 恢复未确认，请刷新核对", writeErr)
+		}
+	}()
+	if changeContext {
+		if _, err := send(ctx, fmt.Sprintf(`AT+CGDCONT=1,"%s","%s"`, pdp, apn)); err != nil {
+			return nil, externalWriteError(err)
+		}
+		contextWritten = true
+	}
+	if changeAuth {
+		authAttempted = true
+		if err := writeExternalAPNAuth(ctx, send, profile); err != nil {
+			return nil, err
+		}
+		auth, err := readExternalAPNAuth(ctx, send)
+		if err != nil || !sameExternalAPNAuth(auth, profile) {
+			return nil, fmt.Errorf("APN 认证配置回读未确认")
+		}
 	}
 	next, err := readExternalAT(ctx, send, "AT+CGDCONT?")
 	if err != nil || next["primaryAPN"] != apn || next["apnType"] != pdp {
@@ -1354,18 +1409,63 @@ func setExternalAPN(ctx context.Context, send externalATSend, input object) (res
 	return object{}, nil
 }
 
-func prepareExternalAPN(ctx context.Context, send externalATSend, apn string, pauseRadio bool) error {
+func readExternalAPNAuth(ctx context.Context, send externalATSend) (externalAPNProfile, error) {
+	reply, err := send(ctx, "AT+CGAUTH?")
+	if err != nil {
+		return externalAPNProfile{}, fmt.Errorf("模组未提供 APN 认证回读")
+	}
+	for _, row := range externalATRows(reply, "+CGAUTH") {
+		if len(row) < 2 || row[0] != "1" {
+			continue
+		}
+		if row[1] == "0" {
+			break
+		}
+		if len(row) < 4 || !slices.Contains([]string{"1", "2"}, row[1]) ||
+			!validExternalAPNCredential(row[2]) || !validExternalAPNCredential(row[3]) {
+			return externalAPNProfile{}, fmt.Errorf("无法保留模组当前的 APN 认证配置")
+		}
+		if row[3] != "" && strings.Trim(row[3], "*") == "" {
+			return externalAPNProfile{}, fmt.Errorf("模组隐藏了当前 APN 密码，无法安全更改认证配置")
+		}
+		return externalAPNProfile{Auth: row[1], User: row[2], Password: row[3]}, nil
+	}
+	return externalAPNProfile{Auth: "0"}, nil
+}
+
+func sameExternalAPNAuth(previous, next externalAPNProfile) bool {
+	return previous.Auth == next.Auth && previous.User == next.User && previous.Password == next.Password
+}
+
+func writeExternalAPNAuth(ctx context.Context, send externalATSend, profile externalAPNProfile) error {
+	command := "AT+CGAUTH=1," + profile.Auth
+	if profile.Auth != "0" {
+		command += fmt.Sprintf(`,"%s","%s"`, profile.User, profile.Password)
+	}
+	if _, err := send(ctx, command); err != nil {
+		return fmt.Errorf("模组未确认 APN 认证设置")
+	}
+	return nil
+}
+
+func prepareExternalAPNProfile(ctx context.Context, send externalATSend, apn string, pauseRadio bool, profile externalAPNProfile) error {
 	current, err := readExternalAT(ctx, send, "AT+CGDCONT?")
 	if err != nil || current["primaryAPN"] == nil {
 		return fmt.Errorf("无法读取当前 APN")
 	}
-	if current["primaryAPN"] == apn {
+	if current["primaryAPN"] == apn && (profile.Protocol == "" || profile.Protocol == current["apnType"]) && profile.Auth == "" {
 		return nil
+	}
+	if current["primaryAPN"] == apn && (profile.Protocol == "" || profile.Protocol == current["apnType"]) && profile.Auth != "" {
+		auth, err := readExternalAPNAuth(ctx, send)
+		if err != nil || sameExternalAPNAuth(auth, profile) {
+			return err
+		}
 	}
 	if _, err := setExternalDataSession(ctx, send, false); err != nil && !pauseRadio {
 		return fmt.Errorf("无法停用旧 APN：%w", err)
 	}
-	_, err = setExternalAPN(ctx, send, object{"value": apn, "pauseRadio": pauseRadio})
+	_, err = setExternalAPN(ctx, send, object{"value": apn, "pauseRadio": pauseRadio, "apnProfile": profile})
 	return err
 }
 

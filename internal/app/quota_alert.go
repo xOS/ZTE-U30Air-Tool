@@ -280,7 +280,7 @@ func (u *webUI) checkQuota(ctx context.Context, state *quotaCheckpoint, save fun
 			notify, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
 			title := fmt.Sprintf("%s · 月流量达到 %d%%", config.Device, threshold)
-			body := fmt.Sprintf("已用 %.2f GiB / %.2f GiB", state.Used/1024, state.Limit/1024)
+			body := fmt.Sprintf("已用 %.2f GB / %.2f GB", state.Used/1024, state.Limit/1024)
 			if threshold == 100 {
 				body += "\n已用尽月额度，设备将关闭蜂窝数据。"
 			}
