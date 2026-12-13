@@ -10,10 +10,10 @@ import (
 )
 
 func init() {
-	zteOpenWFCTUN = openZTEWFCTUN
+	zteOpenTUN = openZTETUN
 }
 
-func openZTEWFCTUN(name string) (io.ReadWriteCloser, string, error) {
+func openZTETUN(name string) (io.ReadWriteCloser, string, error) {
 	var fd int
 	var err error
 	for _, device := range []string{"/dev/tun", "/dev/net/tun"} {
@@ -33,7 +33,7 @@ func openZTEWFCTUN(name string) (io.ReadWriteCloser, string, error) {
 	ifr.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI)
 	if err := unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr); err != nil {
 		_ = unix.Close(fd)
-		return nil, "", fmt.Errorf("无法配置 Wi-Fi Calling 中继接口：%w", err)
+		return nil, "", fmt.Errorf("无法配置 TUN 接口：%w", err)
 	}
 	assigned := strings.TrimRight(ifr.Name(), "\x00")
 	if assigned == "" {

@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-var zteOpenWFCTUN func(string) (io.ReadWriteCloser, string, error)
+var zteOpenTUN func(string) (io.ReadWriteCloser, string, error)
 
 func zteWiFiDNSServers(ctx context.Context, run commandFunc) ([]string, error) {
 	link, err := run(ctx, "/system/bin/dumpsys", "-t", "2", "connectivity")
@@ -451,7 +451,7 @@ type wfcTUNRelay struct {
 }
 
 func startWFCTUNRelay(ctx context.Context, run commandFunc, slot int, peer, localIP netip.Addr, proxy wfcProxy, onError func(error)) (*wfcTUNRelay, error) {
-	if zteOpenWFCTUN == nil || zteBindWiFi == nil {
+	if zteOpenTUN == nil || zteBindWiFi == nil {
 		return nil, fmt.Errorf("当前设备不支持 Wi-Fi Calling 代理隧道")
 	}
 	servers, err := zteWiFiDNSServers(ctx, run)
@@ -460,7 +460,7 @@ func startWFCTUNRelay(ctx context.Context, run commandFunc, slot int, peer, loca
 	}
 	dialer := zteNewWiFiDialer(servers)
 	tunName := "wfc_relay" + strconv.Itoa(slot)
-	tun, iface, err := zteOpenWFCTUN(tunName)
+	tun, iface, err := zteOpenTUN(tunName)
 	if err != nil {
 		return nil, err
 	}

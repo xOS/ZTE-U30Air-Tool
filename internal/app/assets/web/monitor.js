@@ -1609,13 +1609,22 @@ function sideStorePanel() {
   content.append(form);
   tip(content, '连入本设备热点，在 SideStore 中将 Device IP 设为相同地址，并关闭 Use Local VPN。');
   let saving = false;
+  let timer;
+  const renderStatus = info => {
+    const live = info.packets > 0
+      ? '已回环 ' + Number(info.packets).toLocaleString() + ' 包'
+      : '规则就绪，等待回环流量';
+    setText(status, info.error || (info.active ? live : info.enabled ? '等待热点就绪' : '回环已关闭'));
+    clearTimeout(timer);
+    if (info.enabled) timer = setTimeout(() => { if (canPoll(card, read)) void read(); }, 15000);
+  };
   const render = (info, force = false) => {
     syncValue(ip, info.ip, force);
     syncValue(enabled, info.enabled, force);
     syncValue(autoStart, info.autoStart, force);
-    setText(status, info.error || (info.active ? '回环已生效 · ' + info.ip : info.enabled ? '等待热点就绪' : '回环已关闭'));
+    renderStatus(info);
   };
-  readCard(card, 'network/sidestore-loopback', info => {
+  const read = readCard(card, 'network/sidestore-loopback', info => {
     if (saving) return;
     render(info);
     controls.disabled = false;
