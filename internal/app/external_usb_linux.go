@@ -198,6 +198,8 @@ func openExternalUSBAT(modem externalUSBModem, port externalUSBPort) (func(), fu
 		var reply strings.Builder
 		var packet [1024]byte
 		waitPrompt := submission
+		waitUSSD := strings.HasPrefix(header, `AT+CUSD=1,"`)
+		acknowledged := false
 		if submission {
 			defer func() {
 				if waitPrompt {
@@ -226,11 +228,13 @@ func openExternalUSBAT(modem externalUSBModem, port externalUSBPort) (func(), fu
 				reply.Reset()
 				continue
 			}
-			for line := range strings.SplitSeq(lines[:strings.LastIndex(lines, "\n")+1], "\n") {
+			complete := lines[:strings.LastIndex(lines, "\n")+1]
+			for line := range strings.SplitSeq(complete, "\n") {
 				line = strings.TrimSpace(line)
 				switch {
 				case line == "OK":
-					if strings.HasPrefix(header, `AT+CUSD=1,"`) && len(externalATRows(lines[:strings.LastIndex(lines, "\n")+1], "+CUSD")) == 0 {
+					acknowledged = true
+					if waitUSSD {
 						continue
 					}
 					return lines, nil
@@ -240,6 +244,9 @@ func openExternalUSBAT(modem externalUSBModem, port externalUSBPort) (func(), fu
 					}
 					return "", errExternalATRejected
 				}
+			}
+			if waitUSSD && acknowledged && len(externalATRows(complete, "+CUSD")) != 0 {
+				return lines, nil
 			}
 		}
 		return "", context.DeadlineExceeded

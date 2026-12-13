@@ -2398,9 +2398,17 @@ aside > #zte-wifi-qr {
 [data-zte-settings="network"] :is(.advanced-stack, .zte-network-settings-panels, .zte-network-dns-panels) > .panel {
   margin: 0;
 }
-[data-zte-settings="network"] .zte-network-settings-panels > :has(> :is([data-monitor-rows="kernel-firewall"], [data-monitor-rows="speed"])) {
+[data-zte-settings="network"] .zte-network-settings-panels > :has(> [data-monitor-rows="kernel-firewall"]),
+[data-zte-settings="network"] .zte-network-settings-panels:not(:has([data-monitor-rows="sidestore-loopback"])) > :has(> [data-monitor-rows="speed"]) {
   grid-column: 1 / -1;
 }
+.zte-loopback-switches, .zte-loopback-fields { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
+.zte-loopback-switches .zte-switch-row { gap: 7px; }
+.zte-loopback-switches h3 { margin: 0; }
+.zte-loopback-fields { align-items: end; }
+#app .zte-loopback-fields .field { --control-width: 10rem; margin: 0; }
+#app .zte-loopback-fields button { margin-block-end: calc((var(--control-height) - 32px) / 2); }
+[data-monitor-rows="sidestore-loopback"] output:not(:empty) { display: block; margin-block-start: 8px; }
 @media (min-width: 960px) {
   [data-zte-settings="network"] {
     grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -203,6 +203,8 @@ func Run() {
 		go ui.followZTESystemWiFi(smsCtx)
 	}
 	if zteB14 {
+		ui.sideStore.init(filepath.Join(*dir, "sidestore-loopback.json"))
+		go ui.maintainSideStoreLoopback(smsCtx)
 		wfcSMSWorker.Go(func() { ui.runWFCSMS(smsCtx) })
 		go ui.recoverZTEESIMAtBoot(smsCtx)
 		go ui.keepZTEWiredADB(smsCtx)

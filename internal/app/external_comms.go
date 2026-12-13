@@ -1020,6 +1020,55 @@ func externalLineName(devices map[string]externalModuleConfig, device, fallback 
 	}
 	return name
 }
+
+func (u *webUI) communicationDevices() (object, error) {
+	configs, _, _ := u.externalConfigs()
+	known := map[string]object{}
+	add := func(id, name string) {
+		if id != "" {
+			known[id] = object{"id": id, "name": externalLineName(configs, id, name)}
+		}
+	}
+	if err := u.externalState(func(s *externalCommunicationsState) bool {
+		for _, row := range s.Messages {
+			if !row.Hidden {
+				add(row.Device, row.DeviceName)
+			}
+		}
+		for _, row := range s.Calls {
+			if row.Source == "external" {
+				add(row.Device, row.DeviceName)
+			}
+		}
+		return false
+	}); err != nil {
+		return nil, err
+	}
+	modems, _ := scanExternalUSB(externalUSBRoot)
+	for _, modem := range modems {
+		if len(modem.ports) == 0 {
+			continue
+		}
+		cached, _ := u.cachedExternalReadings(modem.id)
+		id := externalKey(stockText(cached, "imei"))
+		if id == "" {
+			id = modem.id
+		}
+		add(id, modem.label())
+		known[id]["usbId"] = modem.id
+		known[id]["port"] = modem.port()
+		known[id]["online"] = true
+	}
+	devices := slices.Collect(maps.Values(known))
+	slices.SortFunc(devices, func(a, b object) int {
+		if byName := strings.Compare(stockText(a, "name"), stockText(b, "name")); byName != 0 {
+			return byName
+		}
+		return strings.Compare(stockText(a, "id"), stockText(b, "id"))
+	})
+	return object{"devices": devices}, nil
+}
+
 func externalSMSMatches(row externalMessage, filter, search string) bool {
 	if row.Hidden || (!strings.Contains(row.Number, search) && !strings.Contains(row.Body, search)) {
 		return false
@@ -1143,11 +1192,15 @@ func (u *webUI) deleteExternalSnapshot(records []sms.Position) (int, error) {
 	if len(records) == 0 {
 		return 0, nil
 	}
+	targets := make(map[sms.Position]struct{}, len(records))
+	for _, pos := range records {
+		targets[pos] = struct{}{}
+	}
 	n := 0
 	err := u.externalState(func(s *externalCommunicationsState) bool {
 		for i := range s.Messages {
 			row := &s.Messages[i]
-			if !row.Hidden && row.Read && slices.Contains(records, row.Position) {
+			if _, selected := targets[row.Position]; !row.Hidden && row.Read && selected {
 				row.Hidden, row.Notify = true, false
 				n++
 			}

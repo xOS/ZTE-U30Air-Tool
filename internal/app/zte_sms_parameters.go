@@ -2,7 +2,10 @@ package app
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -12,9 +15,110 @@ import (
 
 const zteSMSParameterFields = "sms_parameter_info"
 
-var smsValidity = map[string]string{"143": "twelve_hours", "167": "one_day", "173": "one_week", "244": "largest", "255": "largest"}
+var smsValidity = map[string]string{"143": "twelve_hours", "167": "one_day", "173": "one_week", "255": "largest"}
+var smsValidityCodes = map[string]int{"twelve_hours": 143, "one_day": 167, "one_week": 173, "largest": 255}
 
 var zteCSMPLine = regexp.MustCompile(`\+CSMP:\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)`)
+
+func smsCenter(raw string) string {
+	valid := func(value string) string {
+		value = callNumber(value)
+		if len(strings.TrimPrefix(value, "+")) > 20 {
+			return ""
+		}
+		return value
+	}
+	if number := valid(raw); number != "" {
+		return number
+	}
+	if decoded, err := hex.DecodeString(raw); err == nil {
+		return valid(string(decoded))
+	}
+	return ""
+}
+
+func smsValidityValue(raw string) string {
+	if value := smsValidity[raw]; value != "" {
+		return value
+	}
+	// Some firmware returns an exact relative validity outside the preset list.
+	if n, err := strconv.ParseUint(raw, 10, 8); err == nil {
+		return strconv.FormatUint(n, 10)
+	}
+	return ""
+}
+
+func readModemSMSCenter(ctx context.Context, send externalATSend) (string, bool) {
+	reply, err := send(ctx, "AT+CSCA?")
+	rows := externalATRows(reply, "+CSCA")
+	if err != nil || len(rows) != 1 || !strings.Contains(reply, "OK") {
+		return "", false
+	}
+	center := smsCenter(rows[0][0])
+	if center != "" && !strings.HasPrefix(center, "+") && len(rows[0]) >= 2 && rows[0][1] == "145" {
+		center = "+" + center
+	}
+	return center, center != "" || rows[0][0] == ""
+}
+
+func readModemSMSParameters(ctx context.Context, send externalATSend) ([4]int, bool) {
+	var values [4]int
+	reply, err := send(ctx, "AT+CSMP?")
+	match := zteCSMPLine.FindStringSubmatch(reply)
+	if err != nil || len(match) != 5 || !strings.Contains(reply, "OK") {
+		return values, false
+	}
+	for i, value := range match[1:] {
+		n, err := strconv.ParseUint(value, 10, 8)
+		if err != nil {
+			return values, false
+		}
+		values[i] = int(n)
+	}
+	return values, true
+}
+
+func setModemSMSParameters(ctx context.Context, send externalATSend, values [4]int) error {
+	reply, err := send(ctx, fmt.Sprintf("AT+CSMP=%d,%d,%d,%d", values[0], values[1], values[2], values[3]))
+	if err != nil || !strings.Contains(reply, "OK") {
+		return fmt.Errorf("基带未确认短信参数")
+	}
+	if actual, ok := readModemSMSParameters(ctx, send); !ok || actual != values {
+		return fmt.Errorf("短信参数未通过回读")
+	}
+	return nil
+}
+
+func nextModemSMSParameters(current [4]int, input object) ([4]int, error) {
+	next := current
+	if value, changed := input["report"]; changed {
+		switch value {
+		case "1":
+			next[0] |= 32
+		case "0":
+			next[0] &^= 32
+		default:
+			return current, fmt.Errorf("无效的短信送达报告设置")
+		}
+	}
+	if value, changed := input["validity"]; changed {
+		validity, _ := value.(string)
+		vp, ok := smsValidityCodes[validity]
+		if !ok || current[0]&0x18 != 0x10 {
+			return current, fmt.Errorf("当前短信有效期格式不支持所选值")
+		}
+		next[1] = vp
+	}
+	return next, nil
+}
+
+func reflectModemSMSParameters(view object, values [4]int) {
+	view["report"] = strconv.Itoa((values[0] >> 5) & 1)
+	view["validity"] = ""
+	if values[0]&0x18 == 0x10 {
+		view["validity"] = smsValidityValue(strconv.Itoa(values[1]))
+	}
+}
 
 func (u *webUI) smsParameterView(ctx context.Context, password string, input object) (object, error) {
 	z := u.stock.zte
@@ -29,94 +133,126 @@ func (u *webUI) smsParameterView(ctx context.Context, password string, input obj
 	if err != nil {
 		return nil, err
 	}
-	modemReport, modemValidity := view["report"] == "", view["validity"] == ""
-	if !modemReport && !modemValidity {
-		if saving {
-			return z.smsParameters(ctx, password, input)
-		}
-		return view, nil
-	}
 	slot := int(z.slot.Load())
-	read := func(ctx context.Context) ([4]int, bool) {
-		reply, err := u.zteOperatorAT(ctx, slot, "AT+CSMP?")
-		match := zteCSMPLine.FindStringSubmatch(reply)
-		var values [4]int
-		if err != nil || len(match) != 5 || !strings.HasSuffix(strings.TrimSpace(reply), "OK") {
-			return values, false
-		}
-		for i, value := range match[1:] {
-			n, err := strconv.Atoi(value)
-			if err != nil || n < 0 || n > 255 {
-				return values, false
-			}
-			values[i] = n
-		}
-		return values, true
+	send := func(ctx context.Context, at string) (string, error) {
+		return u.zteOperatorAT(ctx, slot, at)
 	}
-	current, available := read(ctx)
-	if !available {
-		if saving {
-			return z.smsParameters(ctx, password, input)
-		}
-		return view, nil
-	}
-	set := func(ctx context.Context, p [4]int) error {
-		reply, err := u.zteOperatorAT(ctx, slot, fmt.Sprintf("AT+CSMP=%d,%d,%d,%d", p[0], p[1], p[2], p[3]))
-		if err != nil || !strings.HasSuffix(strings.TrimSpace(reply), "OK") {
-			return fmt.Errorf("展锐基带未确认短信参数")
-		}
-		actual, ok := read(ctx)
-		if !ok || actual != p {
-			return fmt.Errorf("短信参数未通过回读")
-		}
-		return nil
-	}
+	center, centerKnown := readModemSMSCenter(ctx, send)
+	current, available := readModemSMSParameters(ctx, send)
 	if saving {
-		native := object{"action": "save"}
-		for key, value := range input {
-			native[key] = value
-		}
-		next := current
-		if val, changed := input["report"]; modemReport && changed {
-			switch val {
-			case "1":
-				next[0] |= 32
-			case "0":
-				next[0] &^= 32
-			default:
-				return nil, fmt.Errorf("无效的短信报告开关")
+		native := maps.Clone(input)
+		delete(native, "action")
+		delete(native, "source")
+		delete(native, "device")
+		if available {
+			if _, err := nextModemSMSParameters(current, input); err != nil {
+				return nil, err
 			}
 			delete(native, "report")
-		}
-		if val, changed := input["validity"]; modemValidity && changed {
-			validity, _ := val.(string)
-			vp, ok := map[string]int{"twelve_hours": 143, "one_day": 167, "one_week": 173, "largest": 255}[validity]
-			if !ok || current[0]&0x18 != 0x10 {
-				return nil, fmt.Errorf("当前短信有效期格式不支持所选值")
-			}
-			next[1] = vp
 			delete(native, "validity")
 		}
-		if next != current {
-			if err := set(ctx, next); err != nil {
-				_ = set(ctx, current)
+		if len(native) != 0 {
+			native["action"] = "save"
+			view, err = z.smsParameters(ctx, password, native)
+			if err != nil {
+				return nil, err
+			}
+			center, centerKnown = readModemSMSCenter(ctx, send)
+			if _, changed := input["center"]; changed && centerKnown &&
+				strings.TrimPrefix(center, "+") != strings.TrimPrefix(callNumber(stockText(input, "center")), "+") {
+				return nil, fmt.Errorf("基带回读的短信中心与保存值不一致")
+			}
+			if refreshed, ok := readModemSMSParameters(ctx, send); ok {
+				current, available = refreshed, true
+			} else if available {
+				return nil, fmt.Errorf("保存后无法读取当前短信参数")
+			}
+		}
+		if available {
+			next, err := nextModemSMSParameters(current, input)
+			if err != nil {
+				return nil, err
+			}
+			if next != current {
+				if err := setModemSMSParameters(ctx, send, next); err != nil {
+					return nil, errors.Join(err, setModemSMSParameters(ctx, send, current))
+				}
+			}
+			current = next
+		}
+	}
+
+	if centerKnown {
+		view["center"] = center
+		view["centerKnown"] = true
+	}
+	if available {
+		reflectModemSMSParameters(view, current)
+	}
+	return view, nil
+}
+
+func (u *webUI) externalSMSParameters(ctx context.Context, input object) (object, error) {
+	device := stockText(input, "device")
+	if device == "" {
+		return nil, fmt.Errorf("请选择要操作的扩展设备")
+	}
+	return u.externalModem(ctx, device, 12*time.Second, func(ctx context.Context, _ externalUSBModem, send externalATSend) (object, error) {
+		return readOrSaveExternalSMSParameters(ctx, send, input)
+	})
+}
+
+func readOrSaveExternalSMSParameters(ctx context.Context, send externalATSend, input object) (object, error) {
+	center, centerKnown := readModemSMSCenter(ctx, send)
+	current, available := readModemSMSParameters(ctx, send)
+	if input["action"] == "save" {
+		next := current
+		_, reportChanged := input["report"]
+		_, validityChanged := input["validity"]
+		if reportChanged || validityChanged {
+			if !available {
+				return nil, fmt.Errorf("当前扩展设备未返回短信参数")
+			}
+			var err error
+			next, err = nextModemSMSParameters(current, input)
+			if err != nil {
 				return nil, err
 			}
 		}
-		view, err = z.smsParameters(ctx, password, native)
-		if err != nil {
-			if next != current {
-				_ = set(ctx, current)
+		value := center
+		if raw, changed := input["center"]; changed {
+			value, _ = raw.(string)
+			value = callNumber(value)
+			if !centerKnown || value == "" || len(strings.TrimPrefix(value, "+")) > 20 {
+				return nil, fmt.Errorf("短信中心未就绪，或号码格式无效")
 			}
-			return nil, err
+		}
+		if next != current {
+			if err := setModemSMSParameters(ctx, send, next); err != nil {
+				return nil, errors.Join(err, setModemSMSParameters(ctx, send, current))
+			}
+		}
+		if value != center {
+			addressType := 129
+			if strings.HasPrefix(value, "+") {
+				addressType = 145
+			}
+			reply, err := send(ctx, fmt.Sprintf(`AT+CSCA="%s",%d`, value, addressType))
+			actual, known := readModemSMSCenter(ctx, send)
+			if err != nil || !strings.Contains(reply, "OK") || !known || actual != value {
+				err := fmt.Errorf("扩展设备未确认短信中心已保存")
+				if next != current {
+					err = errors.Join(err, setModemSMSParameters(ctx, send, current))
+				}
+				return nil, err
+			}
+			center = actual
 		}
 		current = next
 	}
-	if modemReport {
-		view["report"] = strconv.Itoa((current[0] >> 5) & 1)
-	}
-	if modemValidity && current[0]&0x18 == 0x10 {
-		view["validity"] = smsValidity[strconv.Itoa(current[1])]
+	view := object{"center": center, "centerKnown": centerKnown, "report": "", "validity": ""}
+	if available {
+		reflectModemSMSParameters(view, current)
 	}
 	return view, nil
 }
@@ -142,8 +278,8 @@ func (z *zteAPI) deleteSMS(ctx context.Context, password, rows string) error {
 }
 
 func zteSMSParametersView(raw object) object {
-	return object{"center": stockText(raw, "sms_para_sca"), "report": stockText(raw, "sms_para_status_report"),
-		"validity": smsValidity[stockText(raw, "sms_para_validity_period")]}
+	return object{"center": smsCenter(stockText(raw, "sms_para_sca")), "report": stockText(raw, "sms_para_status_report"),
+		"validity": smsValidityValue(stockText(raw, "sms_para_validity_period"))}
 }
 
 func (z *zteAPI) smsParameters(ctx context.Context, password string, input object) (object, error) {
@@ -207,7 +343,7 @@ func (z *zteAPI) writeSMSParameters(ctx context.Context, fields object) (object,
 	}
 	args := url.Values{"MessageCenter": {center}, "save_location": {"native"}, "notCallback": {"true"}}
 	for key, param := range map[string]string{"report": "status_save", "validity": "save_time"} {
-		if value := stockText(next, key); value != "" {
+		if value := stockText(next, key); value != "" && (key != "validity" || smsValidityCodes[value] != 0) {
 			args.Set(param, value)
 		}
 	}

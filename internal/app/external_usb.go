@@ -898,12 +898,18 @@ func withExternalATLimit(ctx context.Context, modem externalUSBModem,
 
 func externalATRows(reply, tag string) [][]string {
 	var rows [][]string
+	limit := 256
+	if tag == "+CUSD" {
+		limit = 2048
+	}
 	for raw := range strings.SplitSeq(reply, "\n") {
 		line, ok := strings.CutPrefix(strings.TrimSpace(raw), tag+":")
-		if !ok || len(line) > 256 {
+		if !ok || len(line) > limit {
 			continue
 		}
-		fields, err := csv.NewReader(strings.NewReader(strings.TrimSpace(line))).Read()
+		reader := csv.NewReader(strings.NewReader(strings.TrimSpace(line)))
+		reader.TrimLeadingSpace = true
+		fields, err := reader.Read()
 		if err == nil && len(fields) > 0 {
 			rows = append(rows, fields)
 		}
@@ -1188,6 +1194,19 @@ func manageExternalSMS(ctx context.Context, send externalATSend, input object) (
 		parts, err := externalSMS.Encode([]byte(body), externalSMS.To(number))
 		if err != nil || len(parts) != 1 {
 			return nil, fmt.Errorf("当前一次可发送一段短信，请缩短内容")
+		}
+		if fields, ok := readModemSMSParameters(ctx, send); ok {
+			if fields[0]&int(tpdu.FoSRR) != 0 {
+				parts[0].FirstOctet |= tpdu.FoSRR
+			} else {
+				parts[0].FirstOctet &^= tpdu.FoSRR
+			}
+			if fields[0]&0x18 == 0x10 {
+				var validity tpdu.ValidityPeriod
+				if _, err := validity.UnmarshalBinary([]byte{byte(fields[1])}, tpdu.VpfRelative); err == nil {
+					parts[0].SetVP(validity)
+				}
+			}
 		}
 		raw, err := parts[0].MarshalBinary()
 		if err != nil {

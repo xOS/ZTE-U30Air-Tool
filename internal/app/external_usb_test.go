@@ -620,6 +620,38 @@ func TestExternalSMSMergesWithNativePagination(t *testing.T) {
 	}
 }
 
+func TestCommunicationDevicesRetainsOfflineHistory(t *testing.T) {
+	u := &webUI{app: &app{dir: t.TempDir()}}
+	if err := u.externalState(func(s *externalCommunicationsState) bool {
+		s.Messages = []externalMessage{
+			{Device: "sms-only", DeviceName: "短信设备 · 1-1"},
+			{Device: "shared", DeviceName: "共用设备 · 1-2"},
+			{Device: "deleted", DeviceName: "已删除设备", Hidden: true},
+		}
+		s.Calls = []callHistoryEntry{
+			{Source: "external", Device: "call-only", DeviceName: "通话设备 · 1-3"},
+			{Source: "external", Device: "shared", DeviceName: "共用设备 · 1-2"},
+			{Source: "internal", Device: "primary"},
+		}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := u.communicationDevices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, device := range result["devices"].([]object) {
+		if device["online"] != true {
+			got[stockText(device, "id")] = stockText(device, "name")
+		}
+	}
+	if len(got) != 3 || got["sms-only"] != "短信设备" || got["call-only"] != "通话设备" || got["shared"] != "共用设备" {
+		t.Fatalf("unexpected offline devices: %v", got)
+	}
+}
+
 func TestExternalCallQueuesRingAndMissedAndKeepsLine(t *testing.T) {
 	u := &webUI{app: &app{dir: t.TempDir()}}
 	config := settings{Key: "fixture"}

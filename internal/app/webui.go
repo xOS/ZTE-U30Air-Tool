@@ -88,6 +88,7 @@ type webUI struct {
 	clients          clientSettings
 	hosts            hostMappings
 	firewall         firewallSettings
+	sideStore        sideStoreLoopback
 	dns              dnsSettings
 	batteryLED       batteryIndicator
 	physicalKeys     *powerkey.Control
@@ -387,6 +388,9 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 	case "/v1/network/firewall":
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 		data, err = u.firewall.route(r.Context(), u.runner(), input)
+	case "/v1/network/sidestore-loopback":
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(25 * time.Second))
+		data, err = u.sideStoreRoute(r.Context(), input)
 	case "/v1/network/indicators":
 		data, err = u.networkLED.route(input)
 	case "/v1/indicators/scheme":
@@ -530,6 +534,8 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		}
 	case "/v1/calls/history":
 		data, err = u.externalCallHistory(r.Context(), input)
+	case "/v1/comms/devices":
+		data, err = u.communicationDevices()
 	case "/v1/calls/callback":
 		calls := u.browserCallLog()
 		if stockText(input, "source") == "external" {
@@ -802,7 +808,9 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			err = fmt.Errorf("当前设备未提供中兴短信发送接口")
 		}
 	case "/v1/sms/parameters":
-		if u.stock.zte != nil {
+		if stockText(input, "source") == "external" {
+			data, err = u.externalSMSParameters(r.Context(), input)
+		} else if u.stock.zte != nil {
 			data, err = u.smsParameterView(r.Context(), password, input)
 		} else {
 			err = fmt.Errorf("当前设备未提供中兴短信配置接口")
@@ -817,24 +825,19 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			err = fmt.Errorf("当前设备未提供中兴 USSD 接口")
 		}
 	case "/v1/sms/preview-read":
-		data, err = u.previewDelete(jsonvalue.Text(input["search"]), stockText(input, "source"), stockText(input, "device"))
+		data, err = u.previewDelete(jsonvalue.Text(input["search"]))
 	case "/v1/sms/delete-read":
 		data, err = u.deleteRead(r.Context(), jsonvalue.Text(input["token"]), password)
 	case "/v1/sms/read-all":
 		search := jsonvalue.Text(input["search"])
-		source := stockText(input, "source")
-		if source != "external" {
-			data, err = u.markMatchingInboxRead(r.Context(), search)
-		} else {
-			data = object{}
-		}
-		if err == nil && source != "internal" {
+		data, err = u.markMatchingInboxRead(r.Context(), search)
+		if err == nil {
 			var n int
-			n, err = u.changeExternalMessages(sms.Position{}, "all", search, stockText(input, "device"))
+			n, err = u.changeExternalMessages(sms.Position{}, "all", search)
 			total := stockInt(data, "changed") + n
 			data["changed"], data["marked"], data["updated"], data["count"] = total, total, total, total
-			if data["unread"] != nil {
-				data["unread"] = stockInt(data, "unread") + u.externalUnread()
+			if stockInt(data, "code") == 400 {
+				data["error"] = fmt.Sprintf("已将 %d 条短信标为已读，其余操作未完成", total)
 			}
 		}
 	case "/v1/sms/mark-read", "/v1/sms/mark-unread":

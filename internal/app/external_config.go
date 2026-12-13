@@ -754,22 +754,49 @@ func (u *webUI) restoreExternalMobileData(ctx context.Context, device string, se
 
 func (u *webUI) externalUSSD(ctx context.Context, input object) (object, error) {
 	code := strings.TrimSpace(stockText(input, "command"))
-	if len(code) == 0 || len(code) > 32 || strings.Trim(code, "0123456789*#") != "" {
+	if !ussdCode.MatchString(code) {
 		return nil, fmt.Errorf("请输入有效的 USSD 指令")
 	}
-	return u.externalModem(ctx, stockText(input, "device"), 29*time.Second, func(ctx context.Context, _ externalUSBModem, send externalATSend) (object, error) {
+	device := stockText(input, "device")
+	if device == "" {
+		return nil, fmt.Errorf("请选择要操作的扩展设备")
+	}
+	return u.externalModem(ctx, device, 29*time.Second, func(ctx context.Context, _ externalUSBModem, send externalATSend) (object, error) {
 		reply, err := send(ctx, `AT+CUSD=1,"`+code+`",15`)
 		if err != nil {
 			return nil, externalWriteError(err)
 		}
-		rows := externalATRows(reply, "+CUSD")
-		if len(rows) == 0 || len(rows[0]) < 2 {
-			return nil, fmt.Errorf("外接运营商未返回 USSD 内容")
-		}
-		encoding := ""
-		if len(rows[0]) > 2 {
-			encoding = rows[0][2]
-		}
-		return object{"text": decodeUSSD(rows[0][1], encoding), "reply": rows[0][0] == "1", "source": "external"}, nil
+		return externalUSSDResult(reply)
 	})
+}
+
+func externalUSSDResult(reply string) (object, error) {
+	rows := externalATRows(reply, "+CUSD")
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("外接运营商未返回 USSD 内容")
+	}
+	row := rows[len(rows)-1]
+	switch row[0] {
+	case "2":
+		if len(row) == 1 || row[1] == "" {
+			return object{"text": "运营商已结束 USSD 会话", "reply": false, "source": "external"}, nil
+		}
+	case "3":
+		return nil, fmt.Errorf("USSD 已由其他终端处理")
+	case "4":
+		return nil, fmt.Errorf("当前设备或网络不支持该 USSD 操作")
+	case "5":
+		return nil, fmt.Errorf("运营商 USSD 应答超时")
+	case "0", "1":
+	default:
+		return nil, fmt.Errorf("外接设备返回未知 USSD 状态 %s", row[0])
+	}
+	if len(row) < 2 || row[1] == "" {
+		return nil, fmt.Errorf("运营商 USSD 应答为空")
+	}
+	encoding := ""
+	if len(row) > 2 {
+		encoding = row[2]
+	}
+	return object{"text": decodeUSSD(row[1], encoding), "reply": row[0] == "1", "source": "external"}, nil
 }

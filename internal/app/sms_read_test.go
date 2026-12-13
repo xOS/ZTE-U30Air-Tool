@@ -79,6 +79,71 @@ func TestReadAllBatchesAndReturnsOriginalWebUICount(t *testing.T) {
 	}
 }
 
+func TestBulkSMSIgnoresDeviceScopeAndUsesSearch(t *testing.T) {
+	sqlite, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 unavailable")
+	}
+	dir := t.TempDir()
+	database := filepath.Join(dir, "sms.db")
+	runSQL := func(ctx context.Context, sql string) ([]byte, error) {
+		return exec.CommandContext(ctx, sqlite, database, sql).CombinedOutput()
+	}
+	schema := "CREATE TABLE sms (_id INTEGER PRIMARY KEY,date INTEGER,address TEXT,body TEXT,type INTEGER,read INTEGER,seen INTEGER,locked INTEGER);" +
+		"INSERT INTO sms VALUES (1,10,'123','target',1,0,0,0),(2,20,'123','other',1,0,0,0),(3,30,'123','target',1,1,1,1);"
+	if out, err := runSQL(t.Context(), schema); err != nil {
+		t.Fatalf("fixture: %s, %v", out, err)
+	}
+	ui := &webUI{app: &app{dir: dir, db: sms.DB{Tool: sqlite, Path: database}}}
+	ui.command = func(ctx context.Context, tool string, args ...string) ([]byte, error) {
+		if tool == "/system/bin/content" {
+			return runSQL(ctx, "DELETE FROM sms WHERE "+args[len(args)-1]+";")
+		}
+		return exec.CommandContext(ctx, tool, args...).CombinedOutput()
+	}
+	if err := ui.externalState(func(s *externalCommunicationsState) bool {
+		for _, item := range []struct{ device, body string }{{"one", "target"}, {"two", "target"}, {"two", "other"}} {
+			s.Messages = append(s.Messages, externalMessage{
+				Position: sms.Position{ID: s.nextID(), Date: 50}, Device: item.device, Body: item.body,
+			})
+		}
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	request := func(path string, fields object) object {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, path, nil)
+		w := httptest.NewRecorder()
+		ui.route(w, r, "", fields)
+		var result object
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("%s: %s (%d, %v)", path, w.Body.String(), w.Code, err)
+		}
+		return result
+	}
+	scoped := object{"search": "target", "source": "external", "device": "one"}
+	if result := request("/v1/sms/read-all", scoped); stockInt(result, "changed") != 3 {
+		t.Fatalf("read count across three devices: %v", result)
+	}
+	if result := request("/v1/sms/read-all", scoped); stockInt(result, "changed") != 0 {
+		t.Fatalf("repeated read: %v", result)
+	}
+	preview := request("/v1/sms/preview-read", scoped)
+	if stockInt(preview, "count") != 3 {
+		t.Fatalf("delete preview across three devices: %v", preview)
+	}
+	if result := request("/v1/sms/delete-read", object{"token": preview["token"]}); stockInt(result, "deleted") != 3 {
+		t.Fatalf("deleted across three devices: %v", result)
+	}
+	if out, err := ui.app.db.Query("SELECT _id FROM sms ORDER BY _id;"); err != nil || out != "2\n3" {
+		t.Fatalf("unmatched and locked native rows: %q, %v", out, err)
+	}
+	if ui.externalUnread() != 1 {
+		t.Fatal("unmatched external SMS changed")
+	}
+}
+
 func TestMarkMessageReadUsesTheViewedInboxRecord(t *testing.T) {
 	sqlite, err := exec.LookPath("sqlite3")
 	if err != nil {
@@ -166,7 +231,7 @@ func TestDeleteSnapshotPreservesChangedLockedUnreadAndNewMessages(t *testing.T) 
 		runSQL("DELETE FROM sms WHERE " + args[len(args)-1] + ";")
 		return nil, nil
 	}
-	preview, err := ui.previewDelete()
+	preview, err := ui.previewDelete("")
 	if err != nil || preview["count"] != 2 {
 		t.Fatalf("preview: %v %v", preview, err)
 	}

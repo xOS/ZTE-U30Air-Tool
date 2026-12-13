@@ -82,38 +82,20 @@ func makeDeletePreview(db sms.DB, search string) (deletePreview, error) {
 	return deletePreview{token: token, expires: time.Now().Add(2 * time.Minute), selection: deletableSMS + " AND (" + strings.Join(terms, " OR ") + ")", ids: ids}, nil
 }
 
-func (u *webUI) previewDelete(search ...string) (object, error) {
-	term, source := "", ""
-	if len(search) > 0 {
-		term = search[0]
+func (u *webUI) previewDelete(search string) (object, error) {
+	preview, err := makeDeletePreview(u.app.db, search)
+	if err != nil {
+		return nil, err
 	}
-	if len(search) > 1 {
-		source = search[1]
-	}
-	var preview deletePreview
-	var err error
-	if source != "external" {
-		preview, err = makeDeletePreview(u.app.db, term)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if source != "internal" {
-		device := ""
-		if len(search) > 2 {
-			device = u.externalFilterDevice(search[2])
-		}
-		_ = u.externalState(func(s *externalCommunicationsState) bool {
-			for _, row := range s.Messages {
-				if len(preview.ids)+len(preview.external) >= 200 {
-					break
-				}
-				if row.Read && (device == "" || device == row.Device) && externalSMSMatches(row, "", term) {
-					preview.external = append(preview.external, row.Position)
-				}
+	if err := u.externalState(func(s *externalCommunicationsState) bool {
+		for _, row := range s.Messages {
+			if row.Read && externalSMSMatches(row, "", search) {
+				preview.external = append(preview.external, row.Position)
 			}
-			return false
-		})
+		}
+		return false
+	}); err != nil {
+		return nil, err
 	}
 	if preview.token == "" && len(preview.external) > 0 {
 		preview.token, err = randomToken()
