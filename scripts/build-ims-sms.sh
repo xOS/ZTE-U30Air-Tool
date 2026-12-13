@@ -12,6 +12,10 @@ verify() {
   printf '%s  %s\n' "$checksum" "$1" | shasum -a 256 -c -
 }
 if [ ! -f "$source" ] && [ -z "${WFC_IMS_SOURCE:-}" ]; then
+  if [ "${ZTE_OFFLINE:-0}" = 1 ]; then
+    printf 'Offline build requires local %s\n' "$source" >&2
+    exit 1
+  fi
   curl -fsSL --retry 2 "https://codeload.github.com/damonto/ims-go/tar.gz/$commit" -o "$work/ims-source.tar.gz"
   verify "$work/ims-source.tar.gz"
   mv -f "$work/ims-source.tar.gz" "$source"
@@ -23,6 +27,9 @@ tar -xf "$source" --strip-components=1 -C "$checkout"
 cp "$engine_source/"*.go "$checkout/cmd/zte-ims-sms/"
 (
   cd "$checkout"
+  if [ "${ZTE_OFFLINE:-0}" = 1 ]; then
+    export GOPROXY=off GONOPROXY=none GOSUMDB=off GOTOOLCHAIN=local
+  fi
   patch -s -p1 < "$engine_source/upstream.patch"
   go mod edit -require=github.com/warthog618/sms@v0.3.0
   if [ "${WFC_IMS_TESTS:-0}" = 1 ]; then

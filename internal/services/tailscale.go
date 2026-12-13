@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -70,11 +72,7 @@ func (t *Tailscale) coreDir() string {
 func (t *Tailscale) cli() string { return filepath.Join(t.coreDir(), "tailscale") }
 
 func (t *Tailscale) command(ctx context.Context, socket string, args ...string) ([]byte, error) {
-	command := exec.CommandContext(ctx, t.cli(), append([]string{"--socket=" + socket}, args...)...)
-	if len(args) > 0 && args[0] == "status" {
-		return command.Output()
-	}
-	return command.CombinedOutput()
+	return exec.CommandContext(ctx, t.cli(), append([]string{"--socket=" + socket}, args...)...).CombinedOutput()
 }
 
 func tailSocket(path string) bool {
@@ -83,6 +81,11 @@ func tailSocket(path string) bool {
 }
 
 func (t *Tailscale) activeSocket(ctx context.Context) (string, string) {
+	socket, source, _ := t.findStatus(ctx, false)
+	return socket, source
+}
+
+func (t *Tailscale) findStatus(ctx context.Context, peers bool) (string, string, tailStatus) {
 	for _, item := range []struct{ path, source string }{
 		{"/data/adb/tailscale/tmp/tailscaled.sock", "Magisk"},
 		{"/data/adb/tailscale/tailscaled.sock", "Magisk"},
@@ -90,15 +93,19 @@ func (t *Tailscale) activeSocket(ctx context.Context) (string, string) {
 		{t.localSocket(), moduleinfo.ID},
 	} {
 		if tailSocket(item.path) {
-			probe, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
-			_, err := t.command(probe, item.path, "status", "--json", "--peers=false")
+			timeout := 700 * time.Millisecond
+			if peers {
+				timeout = 2 * time.Second
+			}
+			probe, cancel := context.WithTimeout(ctx, timeout)
+			state, err := t.readStatus(probe, item.path, peers)
 			cancel()
 			if err == nil {
-				return item.path, item.source
+				return item.path, item.source, state
 			}
 		}
 	}
-	return "", ""
+	return "", "", tailStatus{}
 }
 
 func (t *Tailscale) launch(ctx context.Context) error {
@@ -156,7 +163,7 @@ func (t *Tailscale) launch(ctx context.Context) error {
 			return tailStartupError(logFile.Name(), settings.SOCKSPort)
 		case <-timer.C:
 			if tailSocket(t.localSocket()) {
-				if _, err := t.command(ctx, t.localSocket(), "status", "--json"); err == nil {
+				if _, err := t.readStatus(ctx, t.localSocket(), false); err == nil {
 					return nil
 				}
 			}
@@ -188,6 +195,64 @@ type tailNode struct {
 	Online   bool     `json:"Online"`
 }
 
+type tailStatus struct {
+	Backend string              `json:"BackendState"`
+	Version string              `json:"Version"`
+	AuthURL string              `json:"AuthURL"`
+	IPs     []string            `json:"TailscaleIPs"`
+	Self    *tailNode           `json:"Self"`
+	Peer    map[string]tailNode `json:"Peer"`
+	Health  []string            `json:"Health"`
+}
+
+func tailStatusLocal(ctx context.Context, socket string, peers bool) (tailStatus, error) {
+	var state tailStatus
+	dialer := net.Dialer{}
+	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "unix", socket)
+	}}
+	client := http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	endpoint := fmt.Sprintf("http://local-tailscaled.sock/localapi/v0/status?peers=%t", peers)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return state, err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return state, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return state, fmt.Errorf("Tailscale LocalAPI: HTTP %d", response.StatusCode)
+	}
+	err = json.NewDecoder(io.LimitReader(response.Body, 16<<20)).Decode(&state)
+	if err == nil && state.Backend == "" {
+		err = fmt.Errorf("Tailscale LocalAPI 未返回连接状态")
+	}
+	return state, err
+}
+
+func (t *Tailscale) readStatus(ctx context.Context, socket string, peers bool) (tailStatus, error) {
+	state, err := tailStatusLocal(ctx, socket, peers)
+	if err == nil || ctx.Err() != nil {
+		return state, err
+	}
+	// Keep compatibility with independently installed cores with different APIs.
+	args := []string{"--socket=" + socket, "status", "--json", fmt.Sprintf("--peers=%t", peers)}
+	output, err := exec.CommandContext(ctx, t.cli(), args...).Output()
+	if err != nil {
+		return tailStatus{}, err
+	}
+	state = tailStatus{}
+	err = json.Unmarshal(output, &state)
+	if err == nil && state.Backend == "" {
+		err = fmt.Errorf("Tailscale 客户端未返回连接状态")
+	}
+	return state, err
+}
+
 func safeTailLink(input string) string {
 	link, err := url.Parse(input)
 	if err == nil && link.Scheme == "https" && link.Host != "" && link.User == nil {
@@ -197,11 +262,16 @@ func safeTailLink(input string) string {
 }
 
 func (t *Tailscale) status(ctx context.Context) map[string]any {
-	socket, source := t.activeSocket(ctx)
-	return t.socketStatus(ctx, socket, source)
+	socket, source, state := t.findStatus(ctx, true)
+	return t.statusView(socket, source, state)
 }
 
 func (t *Tailscale) socketStatus(ctx context.Context, socket, source string) map[string]any {
+	state, _ := t.readStatus(ctx, socket, true)
+	return t.statusView(socket, source, state)
+}
+
+func (t *Tailscale) statusView(socket, source string, state tailStatus) map[string]any {
 	info, statErr := os.Lstat(t.statePath())
 	savedLogin := statErr == nil && info.Mode().IsRegular() && info.Size() > 0
 	view := map[string]any{"backend": "Stopped", "source": moduleinfo.ID, "autoStart": t.autoStart(),
@@ -211,17 +281,7 @@ func (t *Tailscale) socketStatus(ctx context.Context, socket, source string) map
 	}
 	view["source"], view["backend"] = source, "Unavailable"
 	view["canLogout"], view["canResetLogin"] = false, source == moduleinfo.ID && savedLogin
-	output, err := t.command(ctx, socket, "status", "--json")
-	var state struct {
-		Backend string              `json:"BackendState"`
-		Version string              `json:"Version"`
-		AuthURL string              `json:"AuthURL"`
-		IPs     []string            `json:"TailscaleIPs"`
-		Self    *tailNode           `json:"Self"`
-		Peer    map[string]tailNode `json:"Peer"`
-		Health  []string            `json:"Health"`
-	}
-	if err != nil || json.Unmarshal(output, &state) != nil {
+	if state.Backend == "" {
 		return view
 	}
 	if state.Self != nil && len(state.Self.IPs) == 0 {

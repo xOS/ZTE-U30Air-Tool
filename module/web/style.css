@@ -1629,7 +1629,6 @@ form button[type="submit"] ~ :is(output, [aria-live="polite"]) { clear: both; }
   block-size: 34px;
   min-block-size: 34px;
 }
-#app .header-actions [data-action="nav:sms"] > svg { color: var(--glyph-green); }
 #app .header-actions [data-action="logout"] > svg { color: var(--glyph-coral); }
 #app .page-heading .refresh > svg { color: var(--action-accent); }
 #app :is(.button.primary, button[type="submit"]) {
@@ -3127,7 +3126,6 @@ html:has(#app > .zte-console-header) { scroll-padding-top: 76px; }
   background: transparent;
   box-shadow: none;
 }
-#app .header-actions [data-action="nav:sms"] > svg { color: var(--glyph-amber); }
 #app .header-actions [data-action="logout"] > svg { color: var(--admin-red); }
 #app .zte-console-header #header-battery > .battery-svg { inline-size: 20px; block-size: 20px; }
 
@@ -3190,7 +3188,11 @@ html:has(#app > .zte-console-header) { scroll-padding-top: 76px; }
 #app > :is(.zte-console-sidebar, .zte-more-menu) :is([data-action="nav:wifi"], [data-action="nav:forward"]) { --glyph: var(--admin-green); }
 #app > :is(.zte-console-sidebar, .zte-more-menu) :is([data-module="traffic"], [data-module="hardware"], [data-module="indicators"]) { --glyph: var(--admin-orange); }
 #app > :is(.zte-console-sidebar, .zte-more-menu) :is([data-module="hosts"], [data-module="ssh"], [data-module="tail-net"]) { --glyph: var(--admin-violet); }
-#app > :is(.zte-console-sidebar, .zte-more-menu) :is([data-action="nav:sms"], [data-module="calls"]) { --glyph: var(--admin-red); }
+#app .header-actions [data-action="nav:sms"] > svg,
+#app > :is(.zte-console-sidebar, .zte-more-menu) .nav-item[data-action="nav:sms"] > svg {
+  color: var(--glyph-amber);
+}
+#app > :is(.zte-console-sidebar, .zte-more-menu) [data-module="calls"] { --glyph: var(--admin-red); }
 
 .zte-more-menu {
   position: fixed;

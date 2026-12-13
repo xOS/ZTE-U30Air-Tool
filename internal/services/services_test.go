@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,46 @@ import (
 
 	"local/zte-u30air-tool/internal/statefile"
 )
+
+func TestTailscaleRefreshUsesLocalSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "zte-tail-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	manager := Tailscale{dir: dir, binDir: t.TempDir()}
+	listener, err := net.Listen("unix", manager.localSocket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries := make(chan string, 2)
+	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Host != "local-tailscaled.sock" || r.URL.Path != "/localapi/v0/status" {
+			http.NotFound(w, r)
+			return
+		}
+		peers := r.URL.Query().Get("peers")
+		queries <- peers
+		state := tailStatus{Backend: "Running", Version: "1.104.7", IPs: []string{"100.64.0.10"}, Self: &tailNode{DNSName: "router.example."}}
+		if peers == "true" {
+			state.Peer = map[string]tailNode{"key": {HostName: "second-node", Online: true}}
+		}
+		_ = json.NewEncoder(w).Encode(state)
+	})}
+	t.Cleanup(func() { _ = server.Close() })
+	go server.Serve(listener)
+
+	if _, err := manager.readStatus(t.Context(), manager.localSocket(), false); err != nil || <-queries != "false" {
+		t.Fatalf("lightweight status did not use LocalAPI: %v", err)
+	}
+	state := manager.socketStatus(t.Context(), manager.localSocket(), "test")
+	self, _ := state["self"].(*tailNode)
+	peers, _ := state["peers"].([]tailNode)
+	if state["backend"] != "Running" || self == nil || self.DNSName != "router.example." || len(self.IPs) != 1 ||
+		len(peers) != 1 || peers[0].HostName != "second-node" || <-queries != "true" {
+		t.Fatalf("full status did not populate the console view: %v", state)
+	}
+}
 
 func TestTailscaleResetLoginKeepsRoutingSettings(t *testing.T) {
 	manager := Tailscale{dir: t.TempDir()}

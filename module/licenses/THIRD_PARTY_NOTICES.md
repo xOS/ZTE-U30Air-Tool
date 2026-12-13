@@ -15,7 +15,7 @@ Material baseline token values: Copyright 2023 Google LLC, Apache-2.0. Source: m
 
 Interface icons: Google Material Symbols Rounded, 20/24 dp optical sizes, weight 400, grade 0, FILL 0/1 variants for navigation selection. Copyright Google LLC, Apache-2.0 (full Apache license included). Individual pinned commit, URLs and SHA-256 checksums are in rust/ui/src/app/material-symbols/provenance.json. Embedded SVG paths are rendered by Rust/WASM; no icon font or external runtime requests.
 
-The embedded SSH and Wi-Fi QR features use golang.org/x/crypto, golang.org/x/sys, github.com/creack/pty, and github.com/skip2/go-qrcode. Their license texts are included in this directory.
+The embedded SSH and Wi-Fi QR features use golang.org/x/crypto, golang.org/x/sys, and github.com/skip2/go-qrcode. The SSH terminal uses the platform's PTY interfaces.
 
 SFTP uses github.com/pkg/sftp v1.13.12 and its dependency github.com/kr/fs v0.1.0. The included license texts are pkg-sftp-LICENSE.txt and kr-fs-LICENSE.txt.
 

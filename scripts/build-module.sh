@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+if [ "${ZTE_OFFLINE:-0}" = 1 ]; then
+  export GOPROXY=off GONOPROXY=none GOSUMDB=off GOTOOLCHAIN=local
+fi
+
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 output=${1:-"$root/dist"}
 mkdir -p "$output"
@@ -44,10 +48,17 @@ d8_jar=${WFC_D8_JAR:-"$cache/r8-8.3.37.jar"}
 verify_build_tool() {
   printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c -
 }
+fetch_build_tool() {
+  if [ "${ZTE_OFFLINE:-0}" = 1 ]; then
+    printf 'Offline build requires local %s\n' "$3" >&2
+    exit 1
+  fi
+  curl -fsSL --retry 2 "$1" -o "$2"
+}
 if [ -z "${WFC_ANDROID_JAR:-}" ]; then
   sdk_sha=a71eb5eea6dfa4152a64e80f6afa3cd2fdd9b09bb533501b09ed8bfe1b1000ff
   if [ ! -f "$android_jar" ]; then
-    curl -fsSL --retry 2 'https://android.googlesource.com/platform/prebuilts/sdk/+/refs/tags/android-13.0.0_r83/33/system/android.jar?format=TEXT' -o "$work/android.txt"
+    fetch_build_tool 'https://android.googlesource.com/platform/prebuilts/sdk/+/refs/tags/android-13.0.0_r83/33/system/android.jar?format=TEXT' "$work/android.txt" "$android_jar"
     base64 --decode < "$work/android.txt" > "$work/android.jar"
     verify_build_tool "$sdk_sha" "$work/android.jar"
     mv -f "$work/android.jar" "$android_jar"
@@ -57,7 +68,7 @@ fi
 if [ -z "${WFC_D8_JAR:-}" ]; then
   d8_sha=59753e70a74f918389cc87f1b7d66b5c0862932559167425708ded159e3de439
   if [ ! -f "$d8_jar" ]; then
-    curl -fsSL --retry 2 'https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.3.37/r8-8.3.37.jar' -o "$work/r8.jar"
+    fetch_build_tool 'https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.3.37/r8-8.3.37.jar' "$work/r8.jar" "$d8_jar"
     verify_build_tool "$d8_sha" "$work/r8.jar"
     mv -f "$work/r8.jar" "$d8_jar"
   fi

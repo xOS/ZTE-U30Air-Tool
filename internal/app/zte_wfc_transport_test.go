@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -20,10 +21,8 @@ import (
 	"testing"
 	"time"
 
-	masque "github.com/quic-go/masque-go"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
-	"github.com/yosida95/uritemplate/v3"
 )
 
 func TestWFCIKEValidatesTheTransportResponse(t *testing.T) {
@@ -243,9 +242,7 @@ func TestWFCUsesAuthenticatedCONNECTUDP(t *testing.T) {
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(certificate)
-	tmpl := uritemplate.MustNew("https://" + endpoint.LocalAddr().String() + "/.well-known/masque/udp/{target_host}/{target_port}/")
-	server := &masque.Proxy{}
-	defer server.Close()
+	expectedPath := "/.well-known/masque/udp/127.0.0.1/" + fmt.Sprint(target.LocalAddr().(*net.UDPAddr).Port) + "/"
 	srv := http3.Server{TLSConfig: &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{crt}, PrivateKey: key}}, NextProtos: []string{http3.NextProtoH3}},
 		QUICConfig: &quic.Config{EnableDatagrams: true}, EnableDatagrams: true,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -253,12 +250,36 @@ func TestWFCUsesAuthenticatedCONNECTUDP(t *testing.T) {
 				w.WriteHeader(http.StatusProxyAuthRequired)
 				return
 			}
-			req, err := masque.ParseProxyRequest(r, tmpl)
-			if err != nil || req.Target != target.LocalAddr().String() {
+			if r.Method != http.MethodConnect || r.Proto != "connect-udp" || r.URL.EscapedPath() != expectedPath ||
+				r.Header.Get(http3.CapsuleProtocolHeader) != "?1" {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			_ = server.Proxy(w, req)
+			peer, err := net.DialUDP("udp4", nil, target.LocalAddr().(*net.UDPAddr))
+			if err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			defer peer.Close()
+			_ = peer.SetDeadline(time.Now().Add(3 * time.Second))
+			w.Header().Set(http3.CapsuleProtocolHeader, "?1")
+			w.WriteHeader(http.StatusOK)
+			stream := w.(http3.HTTPStreamer).HTTPStream()
+			defer stream.Close()
+			datagram, err := stream.ReceiveDatagram(r.Context())
+			if err != nil || len(datagram) == 0 || datagram[0] != 0 {
+				return
+			}
+			if _, err := peer.Write(datagram[1:]); err != nil {
+				return
+			}
+			var payload [1024]byte
+			if n, err := peer.Read(payload[:]); err == nil {
+				// An unregistered context is ignored. Zero can use multiple varint widths.
+				_ = stream.SendDatagram([]byte{2, 'x'})
+				_ = stream.SendDatagram(append([]byte{0x40, 0}, payload[:n]...))
+				_, _ = io.Copy(io.Discard, stream)
+			}
 		})}
 	defer srv.Close()
 	go srv.Serve(endpoint)

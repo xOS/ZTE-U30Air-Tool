@@ -1,12 +1,14 @@
 package sshserver
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
 	"io"
 	"net"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -28,7 +30,11 @@ func testSSHSigner(t *testing.T) ssh.Signer {
 }
 
 func TestSSHAuthenticationAndStartup(t *testing.T) {
-	manager := &Server{dir: t.TempDir(), shell: "/bin/sh"}
+	shellPath := "/bin/sh"
+	if runtime.GOOS == "android" {
+		shellPath = "/system/bin/sh"
+	}
+	manager := &Server{dir: t.TempDir(), shell: shellPath}
 	manager.Initialize()
 	t.Cleanup(manager.Shutdown)
 	if _, err := manager.Route(map[string]any{"action": "start"}); err == nil {
@@ -104,6 +110,32 @@ func TestSSHAuthenticationAndStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
+	terminal, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer terminal.Close()
+	if err := terminal.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatal(err)
+	}
+	var terminalOutput bytes.Buffer
+	terminal.Stdout = &terminalOutput
+	terminalInput, err := terminal.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := terminal.Start("test -t 0 && test -t 1 && read -r line && stty size"); err != nil {
+		t.Fatal(err)
+	}
+	if err := terminal.WindowChange(43, 112); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintln(terminalInput, "continue"); err != nil {
+		t.Fatal(err)
+	}
+	if err := terminal.Wait(); err != nil || !bytes.Contains(terminalOutput.Bytes(), []byte("43 112")) {
+		t.Fatalf("SSH interactive terminal did not apply the new size: %q, %v", terminalOutput.String(), err)
+	}
 	shell, err := client.NewSession()
 	if err != nil {
 		t.Fatal(err)

@@ -25,14 +25,32 @@ Go 负责控制台、网络选择和中继、代理传输、状态汇总和独�
 
 | 主模块直接依赖 | 用途和保留原因 |
 | --- | --- |
-| `creack/pty` | SSH 交互终端的创建、控制终端和窗口调整。虽只有一个文件引用，替换仍需维护 Android、Linux、macOS 的 PTY 分配和进程控制。 |
 | `pkg/sftp`、`x/crypto` | SFTP、SSH 服务和认证。 |
 | `insomniacslk/dhcp` | 扩展网卡 DHCP 客户端、热点固定 IP 和中继 DHCP 包处理。 |
 | `ncruces/go-sqlite3` | Android 短信库、通话历史和 OpenList 的 SQLite 数据操作，含正在使用的 WAL 数据库。 |
 | `nyaruka/phonenumbers/v2` | 主设备和扩展设备的国际号码解析及规范化。 |
-| `quic-go`、`masque-go`、`uritemplate/v3` | Wi‑Fi Calling 的 HTTP/3 CONNECT‑UDP。URI 模板的直接调用很少，MASQUE 本身也引用同一包。 |
+| `quic-go` | Wi‑Fi Calling 代理的 QUIC、TLS 和 HTTP/3 传输。 |
 | `skip2/go-qrcode` | Wi‑Fi 入网二维码，包含编码和纠错。 |
 | `warthog618/sms` | 扩展设备的短信 PDU、编码和多段处理，IMS 引擎也使用它。 |
 | `x/net`、`x/sys` | DNS 报文、BPF、Android 及 Linux 系统调用。 |
 
-主模块的 `go mod tidy -diff` 无变更。IMS 引擎构建使用固定提交的 ims-go 源码和本地补丁，Android SDK 和 D8 仅在构建时使用。OpenList、Tailscale 和 lpac 是模块随包工具，分别负责文件服务、组网和 eSIM 管理。回环复用了已有 TUN 代码和系统工具。
+SSH 伪终端通过本地 PTY 接口创建和调整窗口，移除了 `creack/pty`。Wi‑Fi Calling 代理只使用固定路径的 CONNECT‑UDP 客户端、代理鉴权和 UDP 数据报。项目按 [RFC 9298](https://www.rfc-editor.org/rfc/rfc9298) 实现这些操作，移除了 `masque-go`、`uritemplate/v3` 和间接依赖 `httpsfv`。回环复用了已有 TUN 代码和系统工具。
+
+IMS 引擎构建使用固定提交的 ims-go 源码和本地补丁，Android SDK 和 D8 仅在构建时使用。OpenList、Tailscale 和 lpac 是模块随包工具，分别负责文件服务、组网和 eSIM 管理。
+
+## 全功能依赖取舍
+
+| 功能 | 本地实现和外部边界 | 取舍 |
+| --- | --- | --- |
+| 控制台、会话、设备总览、流量计数、日志和电源调度 | 本机托管 HTML、CSS、JS、WASM 和 SVG。Go 读取系统统计、Android 服务及原厂本机接口。 | 保留随包 WASM 渲染器和纯本地资源。换渲染器需要迁移完整页面和交互，无法减少运行时远程访问。 |
+| 热点／上联／中继、在线设备、固定 IP、扩展网卡 | 复用 Android Wi-Fi、dnsmasq、Linux 路由和网卡。Go 的 DHCP 客户端与中继处理 DHCP 协商、续租和释放。本机生成入网二维码。 | DHCP 模块同时服务三条路径，保留其协议解析和现有客户端。B14 实机没有 `udhcpc`，dnsmasq 负责服务端。保留本地二维码库可以离线生成且保持标准纠错。 |
+| 防火墙、DNS、域名映射、UPnP、SideStore | 使用设备的 iptables、TUN、Android DNS 和 Go 的 HTTP、XML、DNS 包编码。 | 继续复用系统工具与现有 `x/sys`、`x/net`，无需新的守护进程。自定义 DNS 可使用用户选定的解析服务。 |
+| SIM、频段、小区、AT／USSD、调试、充电、灯光、物理按键和 OTA | 主设备使用原厂本机接口、AT 和 Android 设置。扩展设备使用 USB/AT、QMI 等本机能力。 | 保留固件适配层，优先调用设备实际提供的功能。B14 的系统 Wi-Fi 补丁只在需要时构建，使用本机固件文件及本地 apktool。 |
+| 短信、通话、通知队列和 OpenList 本地数据 | Go 读取 SQLite，支持 Android provider 的 WAL；短信已读更新含事务，WFC 入库复用 Android SQLite。外接模块短信使用 PDU 编解码。 | B14 没有系统 `sqlite3` 命令。保留共享的 SQLite 驱动、国际号码规则和短信 PDU 库，避免破坏正在使用的数据库、号码规范化及多段短信。 |
+| eSIM 和 Wi‑Fi Calling | lpac 通过本项目的 APDU／HTTP 传输调用卡片；独立 IMS 引擎和 Android 桥接接入运营商 ePDG、IMS 及用户配置的代理。 | 保留小型 lpac 及 Go IMS 引擎，停用功能时无需启动这些路径。lpac 复用经校验的本地发行归档，以归档版本生成版本信息，并使用 Zig 自带的目标架构工具离线编译。eSIM 下载需要运营商配置服务器，Wi‑Fi Calling 需要运营商网络服务。 |
+| SSH／SFTP | 本地 PTY、Go SSH、SFTP 协议与认证。 | 已本地化 PTY。保留 SSH、证书处理和 SFTP 协议库。 |
+| Tailscale | 控制台通过 Unix 套接字从本机 daemon 读状态及节点。连接和路由操作沿用官方 CLI，核心按配置启用。 | 移除状态刷新时反复启动 CLI 的依赖。实机随包 daemon 不能直接兼作 CLI。保留两份官方核心以及更新、登录、出口节点和子网配置。对较旧核心保留 CLI 状态回退。 [官方 LocalAPI 客户端](https://raw.githubusercontent.com/tailscale/tailscale/v1.104.7/client/local/local.go) |
+| OpenList | 数据与服务均在设备。SFTP 是独立功能，OpenList 还支持其各类存储后端和网页会话。 | 保留官方随包核心，确保离线安装后可直接开启。第三方网盘只有配置该仓库时才需要。 |
+| Bark、外网测速和核心更新 | 通知发送到用户配置的 Bark 地址。公网测速访问选定测速节点。Tailscale 和 OpenList 在线更新访问各自官方分发源。 | 这些外部连接分别由通知策略或用户操作触发。保留自定义 Bark 服务、境内测速节点和独立核心更新。控制台自身的局域网访问仍只依赖设备。 |
+
+主模块和 IMS 引擎共享底层功能方向，但分别编译为原生程序，IMS 引擎的 GPL 源码、补丁和组件许可证随包发放。常规构建可预先准备本地 Go 缓存、Android SDK、D8、IMS 和 lpac 源码；运行 `ZTE_OFFLINE=1` 复用这些输入。整包中的体积主要来自 OpenList 和 Tailscale 二进制，适配系统接口及少量 Go 封装只能降低主程序体积或运行时开销。

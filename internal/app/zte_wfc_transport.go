@@ -16,6 +16,7 @@ import (
 	"log"
 	"math/big"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -24,14 +25,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
-	masque "github.com/quic-go/masque-go"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
-	"github.com/yosida95/uritemplate/v3"
+	"github.com/quic-go/quic-go/quicvarint"
 	"local/zte-u30air-tool/internal/statefile"
 )
 
@@ -342,90 +343,200 @@ func (p *wfcSOCKSPacket) Read(body []byte) (int, error) {
 }
 
 type wfcMASQUEPacket struct {
-	*masque.Conn
+	stream *http3.RequestStream
+	conn   *quic.Conn
 	socket net.PacketConn
+
+	mu       sync.Mutex
+	deadline time.Time
+	close    sync.Once
+	closeErr error
 }
 
 func (p *wfcMASQUEPacket) Close() error {
-	defer p.socket.Close()
-	return p.Conn.Close()
+	p.close.Do(func() {
+		p.closeErr = errors.Join(p.conn.CloseWithError(0, ""), p.socket.Close())
+	})
+	return p.closeErr
+}
+
+func (p *wfcMASQUEPacket) SetDeadline(deadline time.Time) error {
+	p.mu.Lock()
+	p.deadline = deadline
+	p.mu.Unlock()
+	return nil
 }
 
 func (p *wfcMASQUEPacket) Read(body []byte) (int, error) {
-	n, _, err := p.ReadFrom(body)
-	return n, err
+	p.mu.Lock()
+	deadline := p.deadline
+	p.mu.Unlock()
+	ctx := p.conn.Context()
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	for {
+		data, err := p.stream.ReceiveDatagram(ctx)
+		if errors.Is(err, context.DeadlineExceeded) {
+			return 0, os.ErrDeadlineExceeded
+		}
+		if err != nil {
+			return 0, err
+		}
+		id, offset, err := quicvarint.Parse(data)
+		if err != nil {
+			return 0, fmt.Errorf("CONNECT-UDP 数据报无效：%w", err)
+		}
+		if id == 0 {
+			return copy(body, data[offset:]), nil
+		}
+	}
 }
 
-func (p *wfcMASQUEPacket) Write(body []byte) (int, error) { return p.WriteTo(body, nil) }
+func (p *wfcMASQUEPacket) Write(body []byte) (int, error) {
+	p.mu.Lock()
+	deadline := p.deadline
+	p.mu.Unlock()
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	// RFC 9298 reserves context ID zero for unmodified UDP payloads.
+	if err := p.stream.SendDatagram(append([]byte{0}, body...)); err != nil {
+		return 0, err
+	}
+	return len(body), nil
+}
 
 func openWFCMASQUE(ctx context.Context, dialer *net.Dialer, proxy wfcProxy, target netip.AddrPort, roots *tls.Config) (wfcDatagram, error) {
-	endpoint, err := uritemplate.New("https://" + proxy.Address + "/.well-known/masque/udp/{target_host}/{target_port}/")
+	hostSegment := strings.ReplaceAll(url.PathEscape(target.Addr().String()), ":", "%3A")
+	endpoint := fmt.Sprintf("https://%s/.well-known/masque/udp/%s/%d/", proxy.Address, hostSegment, target.Port())
+	request, err := http.NewRequestWithContext(ctx, http.MethodConnect, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
-	request, err := masque.NewRequest(ctx, endpoint, target.String())
-	if err != nil {
-		return nil, err
-	}
+	request.Proto = "connect-udp"
+	request.Header.Set(http3.CapsuleProtocolHeader, "?1")
 	if proxy.Username != "" {
-		request.Header().Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(proxy.Username+":"+proxy.Password)))
+		request.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(proxy.Username+":"+proxy.Password)))
 	}
 	config := roots.Clone()
 	config.NextProtos = []string{http3.NextProtoH3}
 	config.MinVersion = tls.VersionTLS13
-	var socket net.PacketConn
-	transport := masque.Transport{TLSClientConfig: config, DialAddr: func(ctx context.Context, address string, tlsConfig *tls.Config, quicConfig *quic.Config) (*quic.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
-		}
-		resolver := dialer.Resolver
-		if resolver == nil {
-			resolver = net.DefaultResolver
-		}
-		ips, err := resolver.LookupNetIP(ctx, "ip", host)
-		if err != nil || len(ips) == 0 {
-			return nil, fmt.Errorf("无法解析 CONNECT-UDP 代理")
-		}
-		n, _ := strconv.Atoi(port)
-		var lastErr error
-		for _, peer := range ips {
-			peer = peer.Unmap()
-			network := "udp6"
-			if peer.Is4() {
-				network = "udp4"
-			}
-			listen := net.ListenConfig{}
-			if !peer.IsLoopback() {
-				listen.Control = dialer.Control
-			}
-			socket, err = listen.ListenPacket(ctx, network, ":0")
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			tlsConfig = tlsConfig.Clone()
-			tlsConfig.ServerName = host
-			conn, err := quic.Dial(ctx, socket, net.UDPAddrFromAddrPort(netip.AddrPortFrom(peer, uint16(n))), tlsConfig, quicConfig)
-			if err == nil {
-				return conn, nil
-			}
-			lastErr = err
-			socket.Close()
-		}
-		return nil, fmt.Errorf("无法连接 HTTPS CONNECT-UDP 代理：%w", lastErr)
-	}}
-	conn, res, err := transport.Dial(request)
+	conn, socket, err := dialWFCQUIC(ctx, dialer, proxy.Address, config)
 	if err != nil {
-		if socket != nil {
-			socket.Close()
-		}
-		if res != nil && res.StatusCode == 407 {
-			return nil, fmt.Errorf("CONNECT-UDP 代理拒绝凭据")
-		}
 		return nil, err
 	}
-	return &wfcMASQUEPacket{Conn: conn, socket: socket}, nil
+	packet := &wfcMASQUEPacket{conn: conn, socket: socket}
+	// Interrupt blocking HTTP/3 setup if the caller cancels during the handshake.
+	stop := context.AfterFunc(ctx, func() { _ = packet.Close() })
+	var ready bool
+	defer func() {
+		stop()
+		if !ready {
+			_ = packet.Close()
+		}
+	}()
+	stream, err := openWFCConnectUDP(ctx, conn, request)
+	if err != nil {
+		return nil, err
+	}
+	if !stop() {
+		return nil, context.Cause(ctx)
+	}
+	packet.stream, ready = stream, true
+	go func() {
+		// Drain the control stream and close the tunnel when the peer ends it.
+		_, _ = io.Copy(io.Discard, stream)
+		_ = packet.Close()
+	}()
+	return packet, nil
+}
+
+func dialWFCQUIC(ctx context.Context, dialer *net.Dialer, address string, config *tls.Config) (*quic.Conn, net.PacketConn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, nil, err
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return nil, nil, fmt.Errorf("CONNECT-UDP 代理端口无效")
+	}
+	resolver := dialer.Resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	ips, err := resolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return nil, nil, fmt.Errorf("无法解析 CONNECT-UDP 代理")
+	}
+	config.ServerName = host
+	quicConfig := &quic.Config{EnableDatagrams: true, InitialPacketSize: 1350}
+	var lastErr error
+	for _, peer := range ips {
+		peer = peer.Unmap()
+		network := "udp6"
+		if peer.Is4() {
+			network = "udp4"
+		}
+		listen := net.ListenConfig{}
+		if !peer.IsLoopback() {
+			listen.Control = dialer.Control
+		}
+		socket, err := listen.ListenPacket(ctx, network, ":0")
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		conn, err := quic.Dial(ctx, socket, net.UDPAddrFromAddrPort(netip.AddrPortFrom(peer, uint16(n))), config, quicConfig)
+		if err == nil {
+			return conn, socket, nil
+		}
+		lastErr = err
+		socket.Close()
+	}
+	return nil, nil, fmt.Errorf("无法连接 HTTPS CONNECT-UDP 代理：%w", lastErr)
+}
+
+func openWFCConnectUDP(ctx context.Context, conn *quic.Conn, request *http.Request) (*http3.RequestStream, error) {
+	if d := conn.ConnectionState().SupportsDatagrams; !d.Local || !d.Remote {
+		return nil, fmt.Errorf("代理未启用 QUIC 数据报")
+	}
+	transport := http3.Transport{EnableDatagrams: true}
+	client := transport.NewClientConn(conn)
+	select {
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	case <-conn.Context().Done():
+		return nil, context.Cause(conn.Context())
+	case <-client.ReceivedSettings():
+	}
+	if settings := client.Settings(); !settings.EnableExtendedConnect || !settings.EnableDatagrams {
+		return nil, fmt.Errorf("代理未启用 HTTP/3 CONNECT-UDP")
+	}
+	stream, err := client.OpenRequestStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := stream.SendRequestHeader(request); err != nil {
+		return nil, err
+	}
+	response, err := stream.ReadResponse()
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode == http.StatusProxyAuthRequired {
+		return nil, fmt.Errorf("CONNECT-UDP 代理拒绝凭据")
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, fmt.Errorf("CONNECT-UDP 代理返回 HTTP %d", response.StatusCode)
+	}
+	capsule, _, _ := strings.Cut(response.Header.Get(http3.CapsuleProtocolHeader), ";")
+	if strings.TrimSpace(capsule) != "?1" {
+		return nil, fmt.Errorf("代理未确认 Capsule Protocol")
+	}
+	return stream, nil
 }
 
 func wfcIKEProposal() []byte {

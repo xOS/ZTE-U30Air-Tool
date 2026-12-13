@@ -14,6 +14,10 @@
 
 独立 Wi‑Fi 短信引擎使用固定版本的 [ims-go](https://github.com/damonto/ims-go)，安装包包含其源码、补丁和 GPL-3.0 许可证。离线构建可用 `WFC_IMS_SOURCE` 指定已缓存的源码归档。
 
+准备好这些工具、源码和 Go 模块缓存后，可用 `ZTE_OFFLINE=1 sh scripts/build-module.sh` 离线构建。离线模式只读取本地输入，缺少缓存时会报错。也可以从已有安装包的 `licenses/ims-sms-source/ims-go.tar.gz` 取出同一版本的 IMS 源码归档，供下次构建使用。
+
+`sh scripts/build-lpac.sh` 在首次构建时校验并缓存固定版本的 eSIM 核心源码。之后可用 `ZTE_OFFLINE=1 sh scripts/build-lpac.sh` 重建，或用 `LPAC_SOURCE` 指定相同版本的本地源码包。
+
 ```sh
 go test ./...
 sh scripts/build-module.sh

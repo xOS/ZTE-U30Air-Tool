@@ -10,9 +10,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/creack/pty"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 )
 
 const maxSSHSessions = 4
@@ -60,11 +60,44 @@ type sshDimensions struct {
 	Columns, Rows, PixelWidth, PixelHeight uint32
 }
 
-func (size sshDimensions) window() *pty.Winsize {
-	return &pty.Winsize{
-		Cols: uint16(min(size.Columns, 65535)), Rows: uint16(min(size.Rows, 65535)),
-		X: uint16(min(size.PixelWidth, 65535)), Y: uint16(min(size.PixelHeight, 65535)),
+func (size sshDimensions) resize(tty *os.File) error {
+	window := unix.Winsize{
+		Col: uint16(min(size.Columns, 65535)), Row: uint16(min(size.Rows, 65535)),
+		Xpixel: uint16(min(size.PixelWidth, 65535)), Ypixel: uint16(min(size.PixelHeight, 65535)),
 	}
+	return unix.IoctlSetWinsize(int(tty.Fd()), unix.TIOCSWINSZ, &window)
+}
+
+func startTerminal(cmd *exec.Cmd, size sshDimensions) (*os.File, error) {
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		return nil, err
+	}
+	var started bool
+	defer func() {
+		if !started {
+			master.Close()
+		}
+	}()
+	slaveName, err := terminalSlave(master)
+	if err != nil {
+		return nil, err
+	}
+	slave, err := os.OpenFile(slaveName, os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer slave.Close()
+	if err := size.resize(master); err != nil {
+		return nil, err
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	started = true
+	return master, nil
 }
 
 func (s *Server) serveSSHSession(parent context.Context, channel ssh.Channel, requests <-chan *ssh.Request, allowPTY bool) {
@@ -105,7 +138,7 @@ func (s *Server) serveSSHSession(parent context.Context, channel ssh.Channel, re
 				var next sshDimensions
 				if terminal != "" && ssh.Unmarshal(req.Payload, &next) == nil {
 					size = next
-					accepted = tty == nil || pty.Setsize(tty, size.window()) == nil
+					accepted = tty == nil || size.resize(tty) == nil
 				}
 			case "shell", "exec":
 				var arguments struct{ Command string }
@@ -175,7 +208,7 @@ func (s *Server) startSSHCommand(ctx context.Context, channel ssh.Channel, termi
 	if terminal != "" {
 		cmd.Env = append(cmd.Env, "TERM="+terminal)
 		var err error
-		tty, err = pty.StartWithSize(cmd, size.window())
+		tty, err = startTerminal(cmd, size)
 		if err != nil {
 			return nil, nil, nil, err
 		}
