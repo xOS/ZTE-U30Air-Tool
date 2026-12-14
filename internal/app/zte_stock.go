@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,7 +27,8 @@ type zteAPI struct {
 	smsMu          sync.Mutex
 	ussdMu         sync.Mutex
 	proof          [32]byte
-	rejected       [32]byte
+	rejected       atomic.Pointer[[32]byte]
+	localRetryAt   atomic.Int64
 	until          time.Time
 	cookie         []*http.Cookie
 	slot           atomic.Int32
@@ -49,6 +51,34 @@ var errZTEDuplicate = errors.New("中兴原厂提示已有管理会话，请稍�
 
 func zteHash(text string) string {
 	return fmt.Sprintf("%X", sha256.Sum256([]byte(text)))
+}
+
+func allowZTEStockLocal(ctx context.Context, run commandFunc) error {
+	const iptables = "/system/bin/iptables"
+	rule := []string{"-i", "lo", "-p", "tcp", "--dport", "8080", "-m", "comment", "--comment", "ZTU30_STOCK_LOCAL", "-j", "ACCEPT"}
+	if _, err := run(ctx, iptables, append([]string{"-w", "2", "-C", "INPUT"}, rule...)...); err == nil {
+		return nil
+	}
+	_, err := run(ctx, iptables, append([]string{"-w", "2", "-I", "INPUT", "1"}, rule...)...)
+	return err
+}
+
+func (z *zteAPI) repairLocalAccess() {
+	if z.localGateway == nil {
+		return
+	}
+	now := time.Now()
+	previous := z.localRetryAt.Load()
+	if previous > now.UnixNano() || !z.localRetryAt.CompareAndSwap(previous, now.Add(30*time.Second).UnixNano()) {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := allowZTEStockLocal(ctx, systemCommand); err != nil {
+			log.Printf("ZTE factory loopback access: %v", err)
+		}
+	}()
 }
 
 func (z *zteAPI) request(ctx context.Context, args url.Values, write bool) (object, []*http.Cookie, error) {
@@ -85,6 +115,7 @@ func (z *zteAPI) request(ctx context.Context, args url.Values, write bool) (obje
 	}
 	response, err := z.client.Do(req)
 	if err != nil {
+		z.repairLocalAccess()
 		return nil, nil, fmt.Errorf("无法访问中兴原厂管理接口: %w", err)
 	}
 	defer response.Body.Close()
@@ -116,9 +147,12 @@ func (z *zteAPI) browserLogin(ctx context.Context, password string, explicit boo
 }
 
 func (z *zteAPI) credentialRejected(password string) bool {
-	z.mu.Lock()
-	defer z.mu.Unlock()
-	return sha256.Sum256([]byte(password)) == z.rejected
+	return z.rejectedCredential(sha256.Sum256([]byte(password)))
+}
+
+func (z *zteAPI) rejectedCredential(digest [32]byte) bool {
+	rejected := z.rejected.Load()
+	return rejected != nil && *rejected == digest
 }
 
 func (z *zteAPI) authenticatePassword(ctx context.Context, password string, explicit bool) error {
@@ -126,7 +160,7 @@ func (z *zteAPI) authenticatePassword(ctx context.Context, password string, expl
 		return errZTEPassword
 	}
 	digest := sha256.Sum256([]byte(password))
-	if !explicit && digest == z.rejected {
+	if !explicit && z.rejectedCredential(digest) {
 		return errZTEPassword
 	}
 	if z.localGateway != nil {
@@ -193,14 +227,14 @@ func (z *zteAPI) authenticatePassword(ctx context.Context, password string, expl
 	case "5":
 		return errZTELocked
 	case "1", "3", "failure", "fail":
-		z.rejected = digest
+		z.rejected.Store(&digest)
 		return errZTEPassword
 	default:
 		return fmt.Errorf("中兴原厂拒绝登录，状态 %q", status)
 	}
 	z.cookie, z.proof, z.until = cookies, digest, time.Now().Add(time.Minute)
-	if digest == z.rejected {
-		z.rejected = [32]byte{}
+	if z.rejectedCredential(digest) {
+		z.rejected.Store(nil)
 	}
 	return nil
 }

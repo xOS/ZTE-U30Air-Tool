@@ -48,10 +48,12 @@ func (u *webUI) mobileRadio(ctx context.Context, password string) object {
 	cache.mu.Unlock()
 	radio := radioView(registry, raw, true)
 	if u.zteB14 {
-		radio["nws"] = stockText(wfc, "operator")
-		if wfc["registered"] != true {
-			radio = object{"nws": stockText(wfc, "operator")}
-		} else if neighbors := u.cachedNRNeighbors(ctx, slot, wfc, radio); neighbors != nil {
+		if wfc["registered"] == false || wfc["state"] == "no-sim" || wfc["state"] == "switching" || wfc["airplane"] == true {
+			radio = object{}
+		} else if operator := stockText(wfc, "operator"); operator != "" {
+			radio["nws"] = operator
+		}
+		if neighbors := u.cachedNRNeighbors(ctx, slot, wfc, radio); neighbors != nil {
 			radio["modemNeighbors"] = neighbors
 		}
 	}

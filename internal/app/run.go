@@ -121,6 +121,11 @@ func Run() {
 	if zteB14 && stockURL == "http://127.0.0.1:8080" {
 		ui.stock.zte.settingsDB = "/data/user/0/com.zte.web/databases/web_settings.db"
 		ui.stock.zte.localGateway = hotspotGateway
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := allowZTEStockLocal(ctx, ui.runner()); err != nil {
+			log.Printf("ZTE factory loopback access: %v", err)
+		}
+		cancel()
 	}
 	ui.sessions.path = filepath.Join(*dir, "web-sessions.json")
 	ui.sessions.seal = true

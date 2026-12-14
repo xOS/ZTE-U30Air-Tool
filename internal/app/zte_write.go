@@ -131,7 +131,8 @@ func (z *zteAPI) set(ctx context.Context, cmd int, password string, fields objec
 	if err == nil && cmd == 123 && stockText(fields, "changelogon_pwd") != password {
 		z.until = time.Time{}
 		z.cookie = nil
-		z.rejected = sha256.Sum256([]byte(password))
+		digest := sha256.Sum256([]byte(password))
+		z.rejected.Store(&digest)
 	}
 	return reply, err
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,57 @@ import (
 	"testing"
 	"time"
 )
+
+func TestZTEStockAccessAddsOnlyALocalException(t *testing.T) {
+	var present bool
+	var inserts int
+	run := func(_ context.Context, name string, args ...string) ([]byte, error) {
+		rule := []string{"-i", "lo", "-p", "tcp", "--dport", "8080", "-m", "comment", "--comment", "ZTU30_STOCK_LOCAL", "-j", "ACCEPT"}
+		if name != "/system/bin/iptables" {
+			t.Fatalf("unexpected firewall tool: %s", name)
+		}
+		switch {
+		case slices.Equal(args, append([]string{"-w", "2", "-C", "INPUT"}, rule...)):
+			if !present {
+				return nil, errors.New("rule not installed")
+			}
+		case slices.Equal(args, append([]string{"-w", "2", "-I", "INPUT", "1"}, rule...)):
+			present = true
+			inserts++
+		default:
+			t.Fatalf("unexpected firewall changes: %v", args)
+		}
+		return nil, nil
+	}
+	for range 2 {
+		if err := allowZTEStockLocal(t.Context(), run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if inserts != 1 {
+		t.Fatalf("local rule inserted %d times", inserts)
+	}
+}
+
+func TestZTEConsoleSessionChecksRejectionWhileFactoryIsBusy(t *testing.T) {
+	z := &zteAPI{}
+	rejected := sha256.Sum256([]byte("obsolete-test-password"))
+	z.rejected.Store(&rejected)
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	result := make(chan bool, 1)
+	go func() {
+		result <- z.credentialRejected("obsolete-test-password") && !z.credentialRejected("current-test-password")
+	}()
+	select {
+	case matches := <-result:
+		if !matches {
+			t.Fatal("unexpected rejection result")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("local session check blocked on the factory lock")
+	}
+}
 
 func TestU30AirDeviceIdentity(t *testing.T) {
 	properties := map[string]string{

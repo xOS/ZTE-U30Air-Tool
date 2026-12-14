@@ -44,4 +44,5 @@ clear_firewall_chain() {
 clear_firewall_chain iptables filter FORWARD ZTU30_FILTER
 clear_firewall_chain ip6tables filter FORWARD ZTU30_FILTER
 clear_firewall_chain iptables nat PREROUTING ZTU30_FORWARD
+while /system/bin/iptables -w 2 -D INPUT -i lo -p tcp --dport 8080 -m comment --comment ZTU30_STOCK_LOCAL -j ACCEPT 2>/dev/null; do :; done
 # Keep the private local settings and cursor for a reinstall.

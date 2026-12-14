@@ -895,7 +895,11 @@ function queueHeader(delay = 30000) {
       if (response.ok) {
         const data = await response.json();
         if (!request.signal.aborted) {
-          if (notice && notice === currentConnectionNotice()) notice.hidden = true;
+          if (notice && notice === currentConnectionNotice()) {
+            notice.hidden = true;
+            const page = app.querySelector('#page-content');
+            if (page) refreshPageData(page, false);
+          }
           headerStatus = data;
           renderHeader();
         }
@@ -1868,7 +1872,9 @@ async function post(path, fields = {}, timeout = 18000) {
   checkSession(response);
   if (!response.ok) {
     const result = await response.json().catch(() => ({}));
-    throw new Error(result.error || result.message || '设备操作失败');
+    const error = new Error(result.error || result.message || '设备操作失败');
+    error.status = response.status;
+    throw error;
   }
   if (path === 'stock/set') {
     const result = await response.clone().json();
@@ -2740,7 +2746,7 @@ function registerRefresh(node, read) {
   return refresh;
 }
 
-function refreshPageData(page) {
+function refreshPageData(page, refreshHeader = true) {
   for (const node of page.querySelectorAll('[data-refresh-data]')) {
     if (!node.closest('[hidden]')) void dataRefreshers.get(node)?.();
   }
@@ -2754,16 +2760,39 @@ function refreshPageData(page) {
     rateTimer = undefined;
     setRateSampling();
   }
-  queueHeader(0);
+  if (refreshHeader) queueHeader(0);
 }
 
 function readCard(node, path, apply, output, fields = {}) {
+  let retries = 0, retryTimer;
   const read = registerRefresh(node, async () => {
+    clearTimeout(retryTimer);
+    let data;
     try {
-      const data = await (await post(path, fields)).json();
-      if (node.isConnected) apply(data);
+      data = await (await post(path, fields)).json();
     } catch (error) {
-      if (node.isConnected) setText(output, error.message);
+      if (!node.isConnected) return;
+      const transient = error.status >= 500 || error.name === 'TypeError' || error.name === 'TimeoutError' ||
+        /无法访问中兴原厂管理接口/.test(error.message);
+      if (transient && password && retries < 2) {
+        retries++;
+        setText(output, '状态读取暂缓，正在重试');
+        retryTimer = setTimeout(() => {
+          if (canPoll(node, read)) void read();
+        }, 1500 * retries);
+      } else {
+        retries = 0;
+        setText(output, error.message);
+      }
+      return;
+    }
+    retries = 0;
+    if (node.isConnected) {
+      try {
+        apply(data);
+      } catch (error) {
+        setText(output, error.message);
+      }
     }
   });
   void read();

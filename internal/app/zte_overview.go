@@ -261,7 +261,10 @@ func zteOverviewHotspotState(observed, uplink object, actual, fallback string, b
 }
 
 func applyZTESIMView(view, wfc object) {
-	view["wifiCalling"], view["operator"] = wfc, stockText(wfc, "operator")
+	view["wifiCalling"] = wfc
+	if operator := stockText(wfc, "operator"); operator != "" {
+		view["operator"] = operator
+	}
 	switch {
 	case wfc["state"] == "switching":
 		view["cellular"] = object{"state": "switching"}
@@ -271,10 +274,10 @@ func applyZTESIMView(view, wfc object) {
 		view["cellular"] = object{"state": "airplane"}
 	case wfc["registered"] == false:
 		view["cellular"] = object{"state": "no-service"}
+	default:
+		return
 	}
-	if wfc["registered"] != true {
-		view["radio"], view["signal"] = object{}, object{}
-	}
+	view["operator"], view["radio"], view["signal"] = "", object{}, object{}
 }
 
 func updateZTEDashboardBand(view, wifi object) {

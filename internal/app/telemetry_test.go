@@ -11,6 +11,19 @@ import (
 	"local/zte-u30air-tool/internal/jsonvalue"
 )
 
+func TestMissingWiFiCallingSampleDoesNotEraseCellularStatus(t *testing.T) {
+	view := object{"operator": "测试运营商", "cellular": object{"state": "connected"}, "radio": object{"band": "n78"}, "signal": object{"rsrp": -82}}
+	applyZTESIMView(view, nil)
+	if view["operator"] != "测试运营商" || asObject(view["radio"])["band"] != "n78" || asObject(view["signal"])["rsrp"] != -82 {
+		t.Fatalf("valid cellular readings were discarded: %v", view)
+	}
+	applyZTESIMView(view, object{"state": "no-sim"})
+	if asObject(view["cellular"])["state"] != "no-sim" || view["operator"] != "" ||
+		len(asObject(view["radio"])) != 0 || len(asObject(view["signal"])) != 0 {
+		t.Fatalf("old cellular readings survived confirmed SIM removal: %v", view)
+	}
+}
+
 func TestSampleProcessesRanksRSSAndUsesOnlyProcessNames(t *testing.T) {
 	root := t.TempDir()
 	for _, process := range []struct {
