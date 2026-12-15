@@ -400,8 +400,8 @@ func runSession(ctx context.Context, stop context.CancelFunc, emit func(event), 
 	err = client.Connect(connect)
 	done()
 	if err != nil {
-		reportRetry(err, emit)
 		progress := client.ConnectionProgress()
+		reportRetry(err, progress.Attempt, emit)
 		if progress.LastFailure != nil {
 			emit(event{Kind: "state", State: "unavailable", Attempt: progress.Attempt,
 				Stage: string(progress.LastFailure.Stage), Failure: progress.LastFailure.Code})
@@ -425,7 +425,7 @@ func runSession(ctx context.Context, stop context.CancelFunc, emit func(event), 
 		select {
 		case <-ctx.Done():
 			shutdown, finish := context.WithTimeout(context.Background(), 6*time.Second)
-			reportRetry(client.DeregisterAndroidReference(shutdown), emit)
+			reportRetry(client.DeregisterAndroidReference(shutdown), client.ConnectionProgress().Attempt, emit)
 			finish()
 			return nil
 		case report := <-smsEvents.Reports:
@@ -462,6 +462,7 @@ func runSession(ctx context.Context, stop context.CancelFunc, emit func(event), 
 			if recovered == nil && client.Registration().Registered && recovery.due(line, time.Now()) {
 				result := make(chan time.Duration, 1)
 				recovered = result
+				attempt := client.ConnectionProgress().Attempt
 				send.Go(func() {
 					refresh, done := context.WithTimeout(ctx, 12*time.Second)
 					defer done()
@@ -470,7 +471,7 @@ func runSession(ctx context.Context, stop context.CancelFunc, emit func(event), 
 					if err != nil {
 						state = "refresh-failed"
 					}
-					pause, _ := registration.RetryAfterDelay(err)
+					pause := reportRetry(err, attempt, emit)
 					emit(event{Kind: "downlink", State: state})
 					result <- pause
 				})
@@ -574,10 +575,12 @@ func publishSession(ctx context.Context, client *ims.Client, events *ims.Events,
 	}
 }
 
-func reportRetry(err error, emit func(event)) {
+func reportRetry(err error, attempt uint64, emit func(event)) time.Duration {
 	if delay, ok := registration.RetryAfterDelay(err); ok {
-		emit(event{Kind: "state", State: "connecting", Retry: int(delay.Round(time.Second) / time.Second)})
+		emit(event{Kind: "state", State: "connecting", Retry: int(delay / time.Second), Attempt: attempt})
+		return delay
 	}
+	return 0
 }
 
 func sendSMS(parent context.Context, client *ims.Client, store *smsStore, request sendRequest, attempt uint64) event {

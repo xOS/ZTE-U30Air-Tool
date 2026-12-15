@@ -19,9 +19,13 @@ B14 实机验证使用 USB ADB。模块安装、读取 Android 私有消息库�
 
 ## Wi‑Fi Calling 与依赖
 
-Go 负责控制台、网络选择和中继、代理传输、状态汇总和独立 IMS 引擎管理。Android Java 组件负责系统订阅和 SIM 鉴权、系统 IKE/IPsec 隧道、Android 短信数据库访问以及可调用的系统语音编解码。扩展设备还有一条由 Go 引擎直接调用 SIM 和 IMS 协议的路径。
+主设备和扩展设备的常驻会话共用 `zte-ims-sms`。引擎用 Go 执行 IKEv2、EAP‑AKA、用户态 IPsec、IMS SIP 注册和短信收发，也处理入站呼叫信令。主设备通过 `WfcSim` 访问 Android 系统订阅和 SIM 鉴权，通过 `WfcSmsStore` 将接收的短信写入 Android 短信库。扩展设备的身份读取、AT/APDU 鉴权和消息存储均走 Go 路径。Java 的 `WfcTunnel` 用于单独的隧道和注册检测，Java 媒体代码可访问 Android 编解码器。常驻引擎的来电信令与完整的双向通话音频分开验证。
 
-现阶段保留 Android 桥接。统一为 Go 仍需实现 Android Binder 访问，或另行接管 IKEv2、EAP‑AKA、IPsec、SIM 鉴权及媒体接口。迁移需重新验证主设备与扩展设备的注册、接入切换、收发短信和通话。
+VoCat 把 AT、QMI、读卡器等 SIM 接口接到 Go 的协议层，并为经验证的 ZXIC 平台单独配置 AT 方言。Hideck 将 Go 的 SIM 适配接入 `vowifi-go`，分开跟踪 ePDG 隧道、IMS 注册和下行请求。两种做法都把 AKA 运算交给卡片。Hideck 的 AMR 转码还会加载系统原生库。[VoCat 的 ZXIC 适配](https://github.com/ui-beam-9/VoCat/blob/c9e22795f5f7093672b0b8b3407a233388233f4d/internal/vowifi/zxic_adapter.go) · [Hideck 的 SIM 鉴权](https://github.com/yibaiba/hideck/blob/d10d7769a7dc9f7370fdb29c9f48b204f83930a0/internal/sim/aka_provider.go) · [Hideck 的协议与下行恢复](https://github.com/yibaiba/hideck/blob/d10d7769a7dc9f7370fdb29c9f48b204f83930a0/docs/vowifi-protocol-alignment.md) · [Hideck 的原生编解码接口](https://github.com/yibaiba/hideck/blob/d10d7769a7dc9f7370fdb29c9f48b204f83930a0/internal/audiotranscode/native.go)
+
+U30 Air 的 Go 实现已经能探测 USIM、ISIM 逻辑通道。迁移主设备鉴权需要验证当前卡槽的 AUTHENTICATE，以及 Profile 切换、USIM 与 ISIM 选择和同步失败响应。短信入库迁移还需验证 Android 短信库事务、索引和新短信通知。现有桥接继续用于这些系统操作。
+
+IMS 下行恢复会将运营商给出的 Retry-After 传给控制台。当前会话的较长等待期限会保留到后续重连，仍在线的会话继续按实况报告注册和收发状态。
 
 | 主模块直接依赖 | 用途和保留原因 |
 | --- | --- |

@@ -445,12 +445,6 @@ func (s *zteWFCSMS) readEvents(p *wfcSMSProcess) {
 				}
 			}
 		}
-		if s.profile == p.profile && event.Retry > 0 && event.Retry <= 86400 {
-			s.retryAt = time.Now().Add(time.Duration(event.Retry) * time.Second)
-			if p.profile.slot == -1 {
-				log.Printf("扩展 IMS 退避 seconds=%d", event.Retry)
-			}
-		}
 		s.mu.Unlock()
 	}
 	_ = p.in.Close()
@@ -473,7 +467,19 @@ func (s *zteWFCSMS) applyLiveEvent(p *wfcSMSProcess, event wfcSMSEvent, now time
 	if event.Attempt < live.attempt && event.Attempt != 0 {
 		return
 	}
-	if event.Kind == "state" && event.Retry == 0 {
+	if event.Retry != 0 {
+		if s.profile == p.profile && event.Retry > 0 && event.Retry <= 86400 {
+			deadline := now.Add(time.Duration(event.Retry) * time.Second)
+			if deadline.After(s.retryAt) {
+				s.retryAt = deadline
+				if p.profile.slot == -1 {
+					log.Printf("扩展 IMS 退避 seconds=%d", event.Retry)
+				}
+			}
+		}
+		return
+	}
+	if event.Kind == "state" {
 		if event.Attempt != live.attempt {
 			*live = wfcSMSLive{attempt: event.Attempt}
 		}

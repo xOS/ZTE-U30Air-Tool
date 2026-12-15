@@ -250,6 +250,29 @@ func TestZTEWiFiCallingLiveSMSEvidence(t *testing.T) {
 	}
 }
 
+func TestZTEWiFiCallingPreservesCarrierRetryDeadline(t *testing.T) {
+	now := time.Now()
+	for _, slot := range []int{0, -1} {
+		profile := wfcSMSProfile{slot: slot, key: "active-profile"}
+		process := &wfcSMSProcess{profile: profile, live: wfcSMSLive{attempt: 2, heartbeat: now, tunnel: true}}
+		session := zteWFCSMS{profile: profile, process: process, state: "ready"}
+
+		session.applyLiveEvent(process, wfcSMSEvent{Kind: "state", State: "connecting", Retry: 180}, now)
+		session.applyLiveEvent(process, wfcSMSEvent{Kind: "state", State: "connecting", Retry: 30}, now.Add(time.Second))
+		session.applyLiveEvent(process, wfcSMSEvent{Kind: "state", State: "connecting", Retry: 600, Attempt: 1}, now)
+		if want := now.Add(180 * time.Second); !session.retryAt.Equal(want) {
+			t.Fatalf("slot %d: shorter or stale delay replaced the carrier deadline: got %v, want %v", slot, session.retryAt, want)
+		}
+		session.applyLiveEvent(process, wfcSMSEvent{Kind: "state", State: "connecting", Retry: 240}, now)
+		if want := now.Add(240 * time.Second); !session.retryAt.Equal(want) {
+			t.Fatalf("slot %d: longer delay was discarded: got %v, want %v", slot, session.retryAt, want)
+		}
+		if session.state != "ready" || !process.live.tunnel || process.live.attempt != 2 {
+			t.Fatalf("slot %d: retry notice changed the live session", slot)
+		}
+	}
+}
+
 func TestZTEESIMRequiresFreshModemAndAndroidProfile(t *testing.T) {
 	const target = "8912345678900000001"
 	const previous = "8912345678900000002"
