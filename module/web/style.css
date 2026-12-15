@@ -3411,13 +3411,26 @@ html:has(.zte-more-menu[open]) { overflow: hidden; }
 #app .button.danger:not(:disabled) { border-color: rgba(244, 67, 54, .24); background: var(--admin-red); color: #fff; }
 #app :is(.button, button[type="submit"]):disabled { opacity: .72; color: var(--admin-muted); }
 [data-action-tone="blue"] { --zte-action-bg: var(--action-accent); }
-[data-action-tone="green"] { --zte-action-bg: var(--admin-green); }
-[data-action-tone="orange"] { --zte-action-bg: var(--admin-orange); }
-[data-action-tone="red"] { --zte-action-bg: var(--admin-red); }
-:is(#app, .zte-confirm-dialog) :is(button, a)[data-action-tone]:not(:disabled) {
+[data-action-tone="green"] { --zte-action-bg: var(--admin-green); --zte-action-track: var(--green-track); }
+[data-action-tone="orange"] { --zte-action-bg: var(--admin-orange); --zte-action-track: var(--orange-track); }
+[data-action-tone="red"] { --zte-action-bg: var(--admin-red); --zte-action-track: var(--red-track); }
+:is(#app, .zte-confirm-dialog) button:disabled {
+  --zte-action-disabled-bg: var(--zte-action-track, var(--surface-high));
+  --zte-action-foreground: var(--admin-muted);
+}
+/* Action groups give unclassified actions the primary tone. */
+:is(#app, .zte-confirm-dialog) :is(button, a)[data-action-tone]:is(:enabled, :disabled, a),
+:is(#app, .zte-confirm-dialog)
+  :where(.advanced-actions, .form-actions, .sms-actions, .zte-confirm-actions,
+         .zte-call-session-actions, .zte-call-task-actions, .zte-call-task-footer,
+         .zte-host-row-actions, .zte-log-actions, .zte-openlist-controls, .zte-uplink-actions,
+         .zte-wifi-radio-buttons, .zte-sms-line-controls):has(:is(button, a):is([data-action-tone], .primary, .danger, [type="submit"]))
+  :is(button.button, button.text-button, button[data-action], button[type="submit"], a.button):not(
+    [data-action-tone], [role="switch"], .segment, .choice-option, .select-trigger,
+    .nav-item, .password-eye, .close-button, .zte-dialog-close, :is(.segmented, .zte-dial-keys, .zte-band-choices, .zte-at-quick) *) {
   border-color: transparent;
-  background: var(--zte-action-bg);
-  color: #fff;
+  background: var(--zte-action-disabled-bg, var(--zte-action-bg, var(--action-accent)));
+  color: var(--zte-action-foreground, #fff);
   --glyph-foreground: currentColor;
 }
 #app .zte-phone-dialog .zte-dial-keys > .button {

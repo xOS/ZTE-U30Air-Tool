@@ -1742,7 +1742,8 @@ function confirmAction(message, facts = []) {
   buttons.className='zte-confirm-actions';
   const cancel=actionButton('取消'), confirm=actionButton('确认');
   confirm.className='button primary';
-  confirm.dataset.actionTone = document.activeElement?.dataset.actionTone || actionTone(message) || 'blue';
+  confirm.dataset.actionTone = actionTone(message.replace(/^(?:确认|确定|是否)(?:要)?/, '')) ||
+    document.activeElement?.dataset.actionTone || 'blue';
   cancel.autofocus=true;
   buttons.append(cancel,confirm);
   dialog.append(header,detail);
@@ -1819,10 +1820,10 @@ export function confirmRendererAction(message) {
 }
 
 function actionTone(label) {
-  if (/^(删除|移除|清空|清除|重置|恢复出厂|关机|挂断|拒接)/.test(label)) return 'red';
-  if (/^(停止|断开|重启|停用|退出登录|关闭(?:热点|中继|数据|锁定)|释放 IP|立即应用|切换|刷入|升级)/.test(label)) return 'orange';
-  if (/^(启动|开启|启用|连接(?!状态|方式|设备)|拨打|拨号$|接听|回拨|恢复识别|继续通话)/.test(label)) return 'green';
-  if (/^(保存|保持配置|应用|发送|立即执行|修改|添加|加入名单|锁定|解锁|解除|登录$|一键已读|标为已读|标为未读|下载配置)/.test(label)) return 'blue';
+  if (/^(删除|移除|清空|清除|重置|恢复出厂|关机|挂断|拒接|擦除)/.test(label)) return 'red';
+  if (/^(编辑|修改|改名|重命名|保存名称|切换|停止|断开|重启|停用|禁用|退出登录|关闭(?:热点|中继|数据|锁定|保护)|释放\s*IP|立即应用|刷入|升级|检查更新|恢复(?:默认|原厂|出口|试亮)|本机出口|选择网络|自动选网|解除锁定)/.test(label)) return 'orange';
+  if (/^(复制|拷贝|启动|开启|启用|连接(?!状态|方式|设备|提示|详情)|拨打|拨号$|接听|回拨|恢复识别|继续通话|开始采集|热点共享|解锁|授权(?:连接|登录))/.test(label)) return 'green';
+  if (/^(保存|保持配置|应用|发送|立即执行|添加|加入名单|锁定|登录$|一键已读|标为已读|标为未读|下载|上传|导入|导出|开始测速|测试|检测|验证|驻网诊断|读取|读联系人|扫描|重新扫描|试亮)/.test(label)) return 'blue';
   return '';
 }
 
@@ -2400,9 +2401,11 @@ function renderLive() {
   panel.querySelector('[data-live-card="signal"]').dataset.cellularState = cellular.state || 'unknown';
   const qos = radio.internetQoS;
   set('cellQoS', qos?.kind && Number.isFinite(qos.value) ? qos.kind + ' ' + qos.value : 'QCI / 5QI —');
-  const planRates = [['↓',qos?.ambrDownKbps], ['↑',qos?.ambrUpKbps]];
-  set('cellAMBR', planRates.filter(([, rate]) => Number.isFinite(rate))
-    .map(([direction, rate]) => direction + (rate / 1e6).toLocaleString('zh-CN', {maximumFractionDigits:3}) + ' Gbps').join(' ') || '—');
+  const planRates = [['↓', qos?.ambrDownKbps], ['↑', qos?.ambrUpKbps]];
+  set('cellAMBR', planRates.map(([direction, rate]) => {
+    const text = formatNegotiatedRate(rate);
+    return text && direction + text;
+  }).filter(Boolean).join(' ') || '—');
   const cell = radio.serving || {};
   const neighbors = reportedNeighbors(radio);
   const neighborCount = neighbors.length || Array.isArray(radio.modemNeighbors) ? neighbors.length + ' 个' : '';
@@ -2647,6 +2650,15 @@ function canSample() {
   return !!(panel?.isConnected && monitoredModes.has(panel.dataset.mode) && password && !document.hidden);
 }
 
+function formatNegotiatedRate(kbps) {
+  if (!Number.isFinite(kbps) || kbps < 0) return '';
+  if (kbps > 0 && kbps < 0.001) return '<1 bps';
+  const [value, unit] = kbps >= 1e6 ? [kbps / 1e6, 'Gbps']
+    : kbps >= 1e3 ? [kbps / 1e3, 'Mbps']
+    : kbps >= 1 ? [kbps, 'kbps'] : [kbps * 1e3, 'bps'];
+  return value.toLocaleString('zh-CN', {maximumFractionDigits:3}) + ' ' + unit;
+}
+
 function formatNetworkRate(rate) {
   if (!Number.isFinite(rate) || rate < 0) return '—';
   // Modem and traffic measurements use decimal kilobits per second.
@@ -2870,8 +2882,11 @@ function syncAdminControls() {
     more.addEventListener('click', showMoreMenu);
     refresh.before(more);
   }
-  for (const button of app.querySelectorAll('button[data-action]:not(.nav-item, .segment, .select-trigger, .refresh, [data-action-tone])')) {
-    const tone = actionTone((button.getAttribute('aria-label') || button.title || button.textContent).trim());
+  const actions = 'button:is([data-action], .button, .text-button, [type="submit"]):not([data-action-tone], .nav-item, .segment, .select-trigger, .choice-option, .refresh, .password-eye, .close-button, .zte-dialog-close, [role="switch"])';
+  for (const button of app.querySelectorAll(actions)) {
+    if (button.closest('.page-heading, .header-actions, .segmented, .zte-band-choices, .zte-at-quick, .zte-dial-keys')) continue;
+    const tone = actionTone(button.textContent.trim()) ||
+      actionTone(button.getAttribute('aria-label')?.trim() || '') || actionTone(button.title.trim());
     if (tone) button.dataset.actionTone = tone;
   }
   const groups = new Set(app.querySelectorAll('.segmented, .sms-filters'));
@@ -7528,7 +7543,7 @@ function openListPanels() {
   actions.className = 'zte-openlist-actions';
   actions.append(start, stop);
   const open = document.createElement('a');
-  open.className = 'button primary';
+  open.className = 'button quiet';
   open.textContent = '打开页面';
   open.setAttribute('aria-label', '打开 OpenList');
   open.target = '_blank';
@@ -9319,6 +9334,7 @@ function mountTailscale(page) {
   auth.target = '_blank';
   auth.rel = 'noopener noreferrer';
   auth.className = 'button primary';
+  auth.dataset.actionTone = 'green';
   auth.textContent = '打开授权';
   auth.setAttribute('aria-label', '打开 Tailscale 授权页面');
   auth.style.display = 'none';
