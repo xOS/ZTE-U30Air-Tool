@@ -10,9 +10,7 @@
 
 需要 Go 1.26.3 或更新版本、`zip`、`unzip` 和 `patch`，并提前准备 Android ARM64 OpenList、ARM64 Tailscale 和 ARM64 `lpac` 核心，将可执行文件放在 `module/bin/`。独立 eSIM 管理所需的 ARM64 `lpac` 可通过 `sh scripts/build-lpac.sh` 构建，构建工具为 Zig、CMake 和 Python 3。
 
-独立 Wi‑Fi Calling 隧道组件需要 JDK 17 或更新版本。构建脚本首次运行时下载并校验 Android 13 系统 API 桩和 D8。离线构建可用 `WFC_ANDROID_JAR` 和 `WFC_D8_JAR` 指定本地文件。
-
-独立 Wi‑Fi 短信引擎使用固定版本的 [ims-go](https://github.com/damonto/ims-go)，安装包包含其源码、补丁和 GPL-3.0 许可证。离线构建可用 `WFC_IMS_SOURCE` 指定已缓存的源码归档。
+Wi‑Fi Calling 的主设备适配、扩展设备适配和独立 IMS 引擎统一使用 Go。引擎使用固定版本的 ims-go，安装包包含源码、补丁和 GPL-3.0 许可证。构建使用 WASI SDK 27 生成带 FTS3 的 SQLite 组件，运行时由 Go 加载。离线构建可用 `WFC_IMS_SOURCE`、`WFC_SQLITE_SOURCE` 和 `WFC_WASI_CLANG` 指定本地输入。[ims-go 源码](https://github.com/damonto/ims-go)
 
 准备好这些工具、源码和 Go 模块缓存后，可用 `ZTE_OFFLINE=1 sh scripts/build-module.sh` 离线构建。离线模式只读取本地输入，缺少缓存时会报错。也可以从已有安装包的 `licenses/ims-sms-source/ims-go.tar.gz` 取出同一版本的 IMS 源码归档，供下次构建使用。
 

@@ -4,16 +4,16 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
@@ -30,11 +30,11 @@ import (
 	"github.com/damonto/ims-go/ims/sip"
 	"github.com/damonto/ims-go/ims/sms"
 	"github.com/damonto/ims-go/ims/voice"
+	ipsectransport "github.com/damonto/ims-go/ipsec/transport"
 	"github.com/damonto/ims-go/swu/tunnel"
 )
 
 var international = regexp.MustCompile(`^\+[1-9][0-9]{6,14}$`)
-var helperPath = regexp.MustCompile(`^/data/system/zte-wfc-sms-[a-z0-9]+/tunnel\.jar$`)
 var requestID = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type sendRequest struct {
@@ -188,6 +188,7 @@ type event struct {
 	Stage   string           `json:"stage,omitempty"`
 	Failure string           `json:"failure,omitempty"`
 	Call    *json.RawMessage `json:"call,omitempty"`
+	Probe   *map[string]any  `json:"probe,omitempty"`
 }
 
 func main() {
@@ -218,10 +219,7 @@ func run(ctx context.Context, stop context.CancelFunc, emit func(event)) error {
 		if err != nil || !peer.IsGlobalUnicast() {
 			return errors.New("invalid relay peer")
 		}
-		fd := uintptr(3)
-		if len(os.Args) == 3 {
-			fd = 5
-		}
+		const fd = 5
 		file := os.NewFile(fd, "wfc-relay")
 		conn, err := net.FileConn(file)
 		_ = file.Close()
@@ -231,95 +229,70 @@ func run(ctx context.Context, stop context.CancelFunc, emit func(event)) error {
 		defer conn.Close()
 		underlay.relay = &relayPacketConn{Conn: conn, peer: peer}
 	}
-	card, store, cleanup, err := openSIM(ctx)
+	card, store, cleanup, err := openSIM()
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	underlay.card = card
 	store.runID, store.wake, store.emit = time.Now().UnixNano(), make(chan struct{}, 1), emit
 	return runSession(ctx, stop, emit, store, card, underlay)
 }
 
-func openSIM(ctx context.Context) (*platformSIM, *smsStore, func(), error) {
-	if len(os.Args) == 3 && os.Args[1] == "external" {
-		directory := os.Args[2]
-		if !filepath.IsAbs(directory) || filepath.Clean(directory) != directory ||
-			filepath.Base(filepath.Dir(directory)) != "external-wfc" || !requestID.MatchString(filepath.Base(directory)) {
-			return nil, nil, nil, errors.New("invalid external SIM storage directory")
-		}
+func openSIM() (*platformSIM, *smsStore, func(), error) {
+	if len(os.Args) != 3 {
+		return nil, nil, nil, errors.New("invalid IMS arguments")
+	}
+	mode, directory := os.Args[1], os.Args[2]
+	base := "wfc-sms"
+	if mode == "external" {
+		base = "external-wfc"
+	}
+	if mode != "native" && mode != "external" && mode != "tunnel" && mode != "registration" ||
+		!filepath.IsAbs(directory) || filepath.Clean(directory) != directory ||
+		filepath.Base(filepath.Dir(directory)) != base || !requestID.MatchString(filepath.Base(directory)) {
+		return nil, nil, nil, errors.New("invalid SIM storage directory")
+	}
+	if mode == "native" || mode == "external" {
 		if err := os.MkdirAll(directory, 0700); err != nil {
 			return nil, nil, nil, err
 		}
-		in, out := os.NewFile(3, "sim-reply"), os.NewFile(4, "sim-request")
-		cleanup := func() { _ = in.Close(); _ = out.Close() }
-		card := &platformSIM{in: out, out: bufio.NewScanner(in)}
-		var err error
-		card.ident, err = card.read("sim")
-		if err != nil || len(card.ident) != 9 || len(card.ident[1]) < 5 || len(card.ident[1]) > 6 {
-			cleanup()
-			return nil, nil, nil, errors.New("external SIM not available")
-		}
-		return card, &smsStore{directory: directory, external: card}, cleanup, nil
 	}
-	if len(os.Args) != 5 || !helperPath.MatchString(os.Args[1]) || filepath.Clean(os.Args[4]) != os.Args[4] ||
-		!filepath.IsAbs(os.Args[4]) || filepath.Base(filepath.Dir(os.Args[4])) != "wfc-sms" ||
-		!requestID.MatchString(filepath.Base(os.Args[4])) {
-		return nil, nil, nil, errors.New("invalid engine arguments")
-	}
-	jar := os.Args[1]
-	slot, slotErr := strconv.Atoi(os.Args[2])
-	sub, subErr := strconv.Atoi(os.Args[3])
-	if slotErr != nil || slot < 0 || slot > 1 || subErr != nil || sub < 0 {
-		return nil, nil, nil, errors.New("invalid subscription")
-	}
-	if err := os.MkdirAll(os.Args[4], 0700); err != nil {
-		return nil, nil, nil, err
-	}
-	procCtx, cancelProc := context.WithCancel(context.Background())
-	// The caller owns the SIM bridge until the IMS session ends.
-	proc := exec.CommandContext(procCtx, "su", "1000", "-c", "CLASSPATH="+jar+
-		" exec /system/bin/app_process64 /system/bin dev.zte.u30air.WfcSim "+strconv.Itoa(slot)+" "+strconv.Itoa(sub))
-	in, err := proc.StdinPipe()
-	if err != nil {
-		cancelProc()
-		return nil, nil, nil, err
-	}
-	out, err := proc.StdoutPipe()
-	if err != nil || proc.Start() != nil {
-		_ = in.Close()
-		cancelProc()
-		return nil, nil, nil, errors.New("SIM reader unavailable")
-	}
-	cleanup := func() { cancelProc(); _ = in.Close(); _ = proc.Wait() }
-	card := &platformSIM{in: in, out: bufio.NewScanner(out)}
+	in, out := os.NewFile(3, "sim-reply"), os.NewFile(4, "sim-request")
+	cleanup := func() { _ = in.Close(); _ = out.Close() }
+	card := &platformSIM{in: out, out: bufio.NewScanner(in)}
+	var err error
 	card.ident, err = card.read("sim")
-	if err != nil || len(card.ident) != 9 || len(card.ident[1]) < 5 {
+	if err != nil || len(card.ident) != 9 || len(card.ident[1]) < 5 || len(card.ident[1]) > 6 {
 		cleanup()
 		return nil, nil, nil, errors.New("SIM not available")
 	}
-	return card, &smsStore{subscription: sub, jar: jar, directory: os.Args[4]}, cleanup, nil
+	subscription := 0
+	if mode == "native" {
+		subscription, err = strconv.Atoi(os.Getenv("ZTE_WFC_SUBSCRIPTION"))
+		if err != nil || subscription < 0 {
+			cleanup()
+			return nil, nil, nil, errors.New("invalid Android subscription")
+		}
+	}
+	store := &smsStore{directory: directory, card: card, subscription: subscription}
+	if mode == "native" {
+		db, err := openAndroidSMSDatabase(androidSMSDatabase)
+		if err != nil {
+			cleanup()
+			return nil, nil, nil, err
+		}
+		store.native = db
+		return card, store, func() { _ = db.Close(); cleanup() }, nil
+	}
+	return card, store, cleanup, nil
 }
 
 func runSession(ctx context.Context, stop context.CancelFunc, emit func(event), store *smsStore, card *platformSIM, underlay wifiUnderlay) error {
-	var storage sync.WaitGroup
-	storage.Go(func() {
-		timer := time.NewTicker(20 * time.Second)
-		defer timer.Stop()
-		for {
-			store.flush(ctx)
-			select {
-			case <-ctx.Done():
-				return
-			case <-timer.C:
-			case <-store.wake:
-			}
-		}
-	})
-	defer func() { stop(); storage.Wait() }()
-	voiceTest := os.Getenv("ZTE_WFC_VOICE_TEST") == "1"
+	mode := os.Args[1]
+	probe := mode == "registration" || mode == "tunnel"
+	voiceTest := !probe && os.Getenv("ZTE_WFC_VOICE_TEST") == "1"
 	transport := "tcp"
-	if store.external != nil && os.Getenv("ZTE_WFC_SIP_TRANSPORT") == "udp" {
+	if os.Args[1] == "external" && os.Getenv("ZTE_WFC_SIP_TRANSPORT") == "udp" {
 		transport = "udp"
 	}
 
@@ -348,6 +321,9 @@ func runSession(ctx context.Context, stop context.CancelFunc, emit func(event), 
 			IPSecModes: []string{"trans"},
 		},
 		AcceptSMS: func(ctx context.Context, message sms.Incoming) error {
+			if probe {
+				return &sms.RPError{Cause: sms.RPCauseMemoryCapacityExceeded}
+			}
 			err := store.receive(ctx, message)
 			if err != nil {
 				emit(event{Kind: "sms-error", State: "spool"})
@@ -362,8 +338,27 @@ func runSession(ctx context.Context, stop context.CancelFunc, emit func(event), 
 	if err != nil {
 		return err
 	}
-	store.attempt = func() uint64 { return client.ConnectionProgress().Attempt }
 	defer client.Close()
+	if probe {
+		runWFCProbe(ctx, client, mode, emit)
+		return nil
+	}
+	store.attempt = func() uint64 { return client.ConnectionProgress().Attempt }
+	var storage sync.WaitGroup
+	storage.Go(func() {
+		timer := time.NewTicker(20 * time.Second)
+		defer timer.Stop()
+		for {
+			store.flush(ctx)
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			case <-store.wake:
+			}
+		}
+	})
+	defer func() { stop(); storage.Wait() }()
 	commands := make(chan sendRequest)
 	go func() {
 		defer stop()
@@ -435,9 +430,9 @@ func runSession(ctx context.Context, stop context.CancelFunc, emit func(event), 
 				continue
 			}
 			emit(event{Kind: "voice", State: "ringing"})
-			persistIMSCall(ctx, card, emit, "ringing", invite.Call.ID(), invite.FromNumber, invite.ReceivedAt)
+			persistIMSCall(emit, "ringing", invite.Call.ID(), invite.FromNumber, invite.ReceivedAt)
 			if state := invite.Call.State(); state == voice.CallStateEnded || state == voice.CallStateFailed {
-				persistIMSCall(ctx, card, emit, "ended", invite.Call.ID(), "", time.Now())
+				persistIMSCall(emit, "ended", invite.Call.ID(), "", time.Now())
 				emit(event{Kind: "voice-ended"})
 				continue
 			}
@@ -447,13 +442,13 @@ func runSession(ctx context.Context, stop context.CancelFunc, emit func(event), 
 				done()
 				if err == nil {
 					emit(event{Kind: "voice", State: "rejected"})
-					persistIMSCall(ctx, card, emit, "rejected", invite.Call.ID(), "", time.Now())
+					persistIMSCall(emit, "rejected", invite.Call.ID(), "", time.Now())
 				}
 			}
 		case call := <-callEvents:
 			if call.State == voice.CallStateEnded || call.State == voice.CallStateFailed {
 				emit(event{Kind: "voice-ended"})
-				persistIMSCall(ctx, card, emit, "ended", call.CallID, "", call.At)
+				persistIMSCall(emit, "ended", call.CallID, "", call.At)
 			}
 		case <-check.C:
 			if underlay.relay != nil && !client.State().Active {
@@ -496,7 +491,130 @@ func runSession(ctx context.Context, stop context.CancelFunc, emit func(event), 
 	}
 }
 
-func persistIMSCall(ctx context.Context, card *platformSIM, emit func(event), state, id, number string, at time.Time) {
+func runWFCProbe(ctx context.Context, client *ims.Client, mode string, emit func(event)) {
+	report := map[string]any{"state": "wifi", "simReady": true, "ikeAuthenticated": false, "tunnelEstablished": false, "pcscfCount": 0}
+	defer func() { emit(event{Kind: "probe", Probe: &report}) }()
+	if mode == "tunnel" {
+		probe, done := context.WithTimeout(ctx, 34*time.Second)
+		defer done()
+		err := client.ProbeAndroidReferenceTunnel(probe, func(info tunnel.Info, stack *ipsectransport.Netstack) {
+			peers := info.PCSCFAddresses()
+			report["state"], report["ikeAuthenticated"], report["tunnelEstablished"], report["pcscfCount"] = "tunnel", true, true, len(peers)
+			if stack == nil {
+				return
+			}
+			for _, peer := range peers[:min(3, len(peers))] {
+				if code := wfcProbeSIP(probe, stack, peer); code > 0 {
+					report["state"], report["sipStatus"] = "sip", code
+					return
+				}
+			}
+		})
+		if err != nil {
+			progress := client.ConnectionProgress()
+			if progress.Stage != "epdg_resolve" && !report["tunnelEstablished"].(bool) {
+				report["state"] = "authentication"
+			}
+			if progress.LastFailure != nil {
+				report["failure"] = progress.LastFailure.Code
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				report["timeout"] = true
+			}
+		}
+		return
+	}
+
+	connect, done := context.WithTimeout(ctx, 60*time.Second)
+	err := client.Connect(connect)
+	done()
+	progress := client.ConnectionProgress()
+	if err != nil {
+		report["state"], report["imsError"] = "authentication", true
+		if strings.HasPrefix(string(progress.Stage), "ims_") {
+			report["state"], report["ikeAuthenticated"], report["tunnelEstablished"] = "tunnel", true, true
+		}
+		if progress.LastFailure != nil {
+			report["failure"] = progress.LastFailure.Code
+		}
+		var response *sip.ResponseError
+		if errors.As(err, &response) {
+			report["imsRegister"] = response.StatusCode
+		}
+		return
+	}
+	if client.Registration().Registered {
+		report["state"], report["ikeAuthenticated"], report["tunnelEstablished"] = "registered", true, true
+		report["imsAKA"], report["imsProtectedTCP"], report["imsBinding"], report["imsRegister"] = true, true, true, 200
+		shutdown, finish := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
+		if client.DeregisterAndroidReference(shutdown) == nil {
+			report["imsDeregister"] = 200
+		}
+		finish()
+	}
+}
+
+type wfcProbeTransport interface {
+	LocalAddr() net.Addr
+	WritePacket(context.Context, []byte) error
+	ReadPacket(context.Context) ([]byte, net.Addr, error)
+	Close() error
+}
+
+func wfcProbeSIP(ctx context.Context, stack *ipsectransport.Netstack, peer net.IP) int {
+	for _, protocol := range []string{"udp", "tcp"} {
+		probe, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		var conn wfcProbeTransport
+		var err error
+		if protocol == "udp" {
+			conn, err = stack.DialUDP(probe, ipsectransport.UDPConfig{RemoteIP: peer, RemotePort: 5060})
+		} else {
+			conn, err = stack.DialTCP(probe, ipsectransport.TCPConfig{RemoteIP: peer, RemotePort: 5060})
+		}
+		var code int
+		if err == nil {
+			code = wfcOptions(probe, conn, peer, protocol)
+			_ = conn.Close()
+		}
+		cancel()
+		if code > 0 {
+			return code
+		}
+	}
+	return 0
+}
+
+func wfcOptions(ctx context.Context, conn wfcProbeTransport, peer net.IP, protocol string) int {
+	var entropy [12]byte
+	if _, err := rand.Read(entropy[:]); err != nil {
+		return 0
+	}
+	tag := hex.EncodeToString(entropy[:])
+	host := peer.String()
+	if peer.To4() == nil {
+		host = "[" + host + "]"
+	}
+	uri := "sip:" + host
+	message := fmt.Sprintf("OPTIONS %s SIP/2.0\r\nVia: SIP/2.0/%s %s;branch=z9hG4bK%s;rport\r\nMax-Forwards: 0\r\nFrom: <sip:anonymous@anonymous.invalid>;tag=%s\r\nTo: <%s>\r\nCall-ID: %s@zte-u30air\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n",
+		uri, strings.ToUpper(protocol), conn.LocalAddr(), tag, tag, uri, tag)
+	if err := conn.WritePacket(ctx, []byte(message)); err != nil {
+		return 0
+	}
+	response, _, err := conn.ReadPacket(ctx)
+	if err != nil {
+		return 0
+	}
+	firstLine, _, _ := strings.Cut(string(response[:min(len(response), 1024)]), "\n")
+	fields := strings.Fields(firstLine)
+	if len(fields) >= 2 && fields[0] == "SIP/2.0" {
+		if code, err := strconv.Atoi(fields[1]); err == nil && code >= 200 && code < 700 {
+			return code
+		}
+	}
+	return 0
+}
+
+func persistIMSCall(emit func(event), state, id, number string, at time.Time) {
 	if id == "" {
 		return
 	}
@@ -511,15 +629,8 @@ func persistIMSCall(ctx context.Context, card *platformSIM, emit func(event), st
 	if err != nil {
 		return
 	}
-	if len(os.Args) == 5 {
-		record := json.RawMessage(payload)
-		emit(event{Kind: "native-call", Call: &record})
-		return
-	}
-	fields, err := card.transact(ctx, "call", base64.StdEncoding.EncodeToString(payload), "call")
-	if err != nil || len(fields) != 1 || fields[0] != "stored" {
-		emit(event{Kind: "voice", State: "record-error"})
-	}
+	record := json.RawMessage(payload)
+	emit(event{Kind: "native-call", Call: &record})
 }
 
 func publishSession(ctx context.Context, client *ims.Client, events *ims.Events, emit func(event), external bool, transport string) {

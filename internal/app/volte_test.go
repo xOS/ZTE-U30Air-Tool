@@ -273,6 +273,30 @@ func TestZTEWiFiCallingPreservesCarrierRetryDeadline(t *testing.T) {
 	}
 }
 
+func TestGoWFCAuthenticationUsesLogicalChannelAndPreservesAUTS(t *testing.T) {
+	commands := []string{
+		`AT+CCHO="A0000000871002"`,
+		`AT+CGLA=1,78,"018800812210` + strings.Repeat("00", 16) + "10" + strings.Repeat("00", 16) + `"`,
+		`AT+CGLA=1,10,"01C0000010"`,
+		"AT+CCHC=1",
+	}
+	replies := []string{"+CCHO: 1\r\nOK", `+CGLA: 4,"6110"` + "\r\nOK",
+		`+CGLA: 36,"DC0E` + strings.Repeat("A5", 14) + `9000"` + "\r\nOK", "OK"}
+	count := 0
+	send := func(_ context.Context, command string) (string, error) {
+		if count >= len(commands) || command != commands[count] {
+			t.Fatalf("unexpected APDU command %q at step %d", command, count)
+		}
+		result := replies[count]
+		count++
+		return result, nil
+	}
+	result := wfcCardAKA(t.Context(), send, "A0000000871002", make([]byte, 32))
+	if count != len(commands) || len(result) != 4 || result[0] != "" || result[3] != strings.Repeat("\xa5", 14) {
+		t.Fatalf("AKA resynchronization evidence lost: %v after %d steps", result, count)
+	}
+}
+
 func TestZTEESIMRequiresFreshModemAndAndroidProfile(t *testing.T) {
 	const target = "8912345678900000001"
 	const previous = "8912345678900000002"

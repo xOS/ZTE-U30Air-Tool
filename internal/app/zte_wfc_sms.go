@@ -4,13 +4,15 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"encoding/asn1"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"os"
+	"net/netip"
+	"net/url"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -26,7 +28,6 @@ type wfcSMSProfile struct {
 	key, country           string
 	underlay, network      string
 	proxy                  wfcProxy
-	proxyHost              string
 	sipTransport           string
 	voiceTest, voiceReject bool
 }
@@ -34,6 +35,7 @@ type wfcSMSProfile struct {
 type wfcSMSEvent struct {
 	Kind, ID, State, Stage, Failure string
 	Call                            json.RawMessage
+	Probe                           object
 	Code, Retry                     int
 	Attempt                         uint64
 	Tunnel                          bool
@@ -62,7 +64,6 @@ type wfcSMSProcess struct {
 	in      io.WriteCloser
 	out     io.ReadCloser
 	cmd     *exec.Cmd
-	temp    string
 	done    chan struct{}
 	write   sync.Mutex
 	pending map[string]chan wfcSMSEvent
@@ -197,12 +198,7 @@ func (u *webUI) readWFCSMSProfile(ctx context.Context, policy map[string]bool) (
 		if !ok {
 			return profile, "proxy-unavailable"
 		}
-		operators, _ := run(ctx, getpropPath, "gsm.sim.operator.numeric")
-		fields := strings.Split(strings.TrimSpace(string(operators)), ",")
-		if slot >= len(fields) || carrierEPDG(fields[slot]) == "" {
-			return profile, "waiting-sim"
-		}
-		profile.proxy, profile.proxyHost = proxy, carrierEPDG(fields[slot])
+		profile.proxy = proxy
 	}
 	profile.underlay = underlay
 	if underlay == "external" {
@@ -218,14 +214,12 @@ func (u *webUI) readWFCSMSProfile(ctx context.Context, policy map[string]bool) (
 	if err != nil || !strings.Contains(string(wifi), "Wifi is connected to ") {
 		return profile, "wifi-required"
 	}
-	if profile.proxy.Scheme != "" {
-		dns, err := zteWiFiDNSServers(ctx, run)
-		if err != nil {
-			return profile, "wifi-required"
-		}
-		raw, _ := json.Marshal(wfcEngineNetwork{Interface: "wlan0", DNS: dns})
-		profile.network = string(raw)
+	dns, err := zteWiFiDNSServers(ctx, run)
+	if err != nil {
+		return profile, "wifi-required"
 	}
+	raw, _ := json.Marshal(wfcEngineNetwork{Interface: "wlan0", DNS: dns})
+	profile.network = string(raw)
 	return profile, "connecting"
 }
 
@@ -312,7 +306,11 @@ func (s *zteWFCSMS) reconcile(parent context.Context, u *webUI) bool {
 	if state != "connecting" || retry || parent.Err() != nil {
 		return watch
 	}
-	process, err := s.start(parent, u.wfcTunnelPath, profile)
+	if !u.wfcProbeMu.TryLock() {
+		return watch
+	}
+	defer u.wfcProbeMu.Unlock()
+	process, err := u.startNativeWFC(parent, profile, "native")
 	if err != nil {
 		s.mu.Lock()
 		s.state = "unavailable"
@@ -340,67 +338,218 @@ func (s *zteWFCSMS) reconcile(parent context.Context, u *webUI) bool {
 	return watch
 }
 
-func (s *zteWFCSMS) start(parent context.Context, helper string, profile wfcSMSProfile) (*wfcSMSProcess, error) {
-	if _, err := os.Stat(s.engine); err != nil {
-		return nil, err
-	}
-	source, err := os.ReadFile(helper)
+func (u *webUI) startNativeWFC(parent context.Context, profile wfcSMSProfile, mode string) (*wfcSMSProcess, error) {
+	session := &u.wfcSMS
+	ctx, done := context.WithTimeout(parent, 12*time.Second)
+	defer done()
+	ident, applications, err := u.nativeWFCIdentity(ctx, profile)
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp("/data/system", "zte-wfc-sms-")
-	if err != nil {
-		return nil, err
+	var network wfcEngineNetwork
+	if err := json.Unmarshal([]byte(profile.network), &network); err != nil {
+		return nil, errors.New("无法读取 Wi-Fi Calling 接入网络")
 	}
-	remove := true
-	defer func() {
-		if remove {
-			_ = os.RemoveAll(dir)
-		}
-	}()
-	jar := filepath.Join(dir, "tunnel.jar")
-	if os.WriteFile(jar, source, 0400) != nil || os.Chown(jar, 0, 1000) != nil || os.Chmod(jar, 0440) != nil ||
-		os.Chown(dir, 0, 1000) != nil || os.Chmod(dir, 0750) != nil {
-		return nil, errors.New("could not prepare Android SIM helper")
+	link := externalWFCUnderlay{iface: network.Interface, localIP: network.LocalIP, dns: network.DNS}
+	cmd := exec.Command(session.engine, mode, filepath.Join(session.directory, profile.key))
+	cmd.Env = []string{"ZTE_WFC_SUBSCRIPTION=" + strconv.Itoa(profile.subscription)}
+	if mode != "native" {
+		cmd = exec.CommandContext(parent, session.engine, mode, filepath.Join(session.directory, profile.key))
 	}
-	command := exec.Command(s.engine, jar, strconv.Itoa(profile.slot), strconv.Itoa(profile.subscription), filepath.Join(s.directory, profile.key))
-	command.Env = append(os.Environ(), "ZTE_WFC_VOICE_TEST=1")
-	if profile.voiceReject {
-		command.Env = append(command.Env, "ZTE_WFC_VOICE_REJECT=1")
-	}
-	if profile.network != "" {
-		command.Env = append(command.Env, "ZTE_WFC_UNDERLAY="+profile.network)
-	}
-	var closeRelay func()
-	if profile.proxy.Scheme != "" {
-		var network wfcEngineNetwork
-		if err := json.Unmarshal([]byte(profile.network), &network); err != nil {
-			return nil, err
-		}
-		link := externalWFCUnderlay{iface: network.Interface, localIP: network.LocalIP, dns: network.DNS}
-		closeRelay, err = prepareExternalWFCRelay(parent, command, link, profile.proxy, profile.proxyHost)
-		if err != nil {
-			return nil, err
-		}
-		defer command.ExtraFiles[0].Close()
-		defer func() {
-			if remove {
-				closeRelay()
+	return startWFCProcess(parent, cmd, profile, link, profile.proxy, ident, nil,
+		func(parent context.Context, action string, payload []byte) []string {
+			ctx, cancel := context.WithTimeout(parent, 8*time.Second)
+			defer cancel()
+			if !u.lockNativeWFCSIM(ctx, profile) {
+				return nil
 			}
-		}()
+			defer u.atMutex.Unlock()
+			run := u.runner()
+			send := func(ctx context.Context, command string) (string, error) {
+				return zteAT(ctx, run, profile.slot, command)
+			}
+			aid := applications["usim"]
+			if action == "aka" && applications["isim"] != "" {
+				aid = applications["isim"]
+			}
+			result := wfcCardAKA(ctx, send, aid, payload)
+			if !u.matchesNativeWFCSIM(ctx, profile) {
+				return nil
+			}
+			return result
+		}, nil)
+}
+
+func (u *webUI) lockNativeWFCSIM(ctx context.Context, profile wfcSMSProfile) bool {
+	if !zteWait(ctx, 4*time.Second, func(context.Context) bool { return u.atMutex.TryLock() }) {
+		return false
 	}
-	in, err := command.StdinPipe()
-	if err != nil {
-		return nil, err
+	if !u.matchesNativeWFCSIM(ctx, profile) {
+		u.atMutex.Unlock()
+		return false
 	}
-	out, err := command.StdoutPipe()
-	if err != nil || command.Start() != nil {
-		_ = in.Close()
-		return nil, errors.New("could not start Wi-Fi SMS engine")
+	return true
+}
+
+func (u *webUI) matchesNativeWFCSIM(ctx context.Context, profile wfcSMSProfile) bool {
+	if ctx.Err() != nil || u.esimChanging.Load() {
+		return false
 	}
-	remove = false
-	return &wfcSMSProcess{profile: profile, in: in, out: out, cmd: command, temp: dir, onStop: closeRelay,
-		done: make(chan struct{}), pending: make(map[string]chan wfcSMSEvent)}, nil
+	sub, row, err := zteWFCActiveSIM(ctx, u.runner(), profile.slot, "icc_id")
+	return err == nil && sub == profile.subscription && zteICCID.MatchString(row["icc_id"]) &&
+		zteSIMKey(row["icc_id"]) == profile.key
+}
+
+func (u *webUI) nativeWFCIdentity(ctx context.Context, profile wfcSMSProfile) ([]string, map[string]string, error) {
+	if !u.lockNativeWFCSIM(ctx, profile) {
+		return nil, nil, errors.New("SIM 卡槽未就绪或基带忙")
+	}
+	defer u.atMutex.Unlock()
+	run := u.runner()
+	send := func(ctx context.Context, command string) (string, error) {
+		return zteAT(ctx, run, profile.slot, command)
+	}
+	raw, _ := send(ctx, "AT+CIMI")
+	imsi := parseSIMIMSI(raw)
+	operators, _ := run(ctx, getpropPath, "gsm.sim.operator.numeric")
+	fields := strings.Split(strings.TrimSpace(string(operators)), ",")
+	var plmn string
+	if profile.slot < len(fields) {
+		plmn = strings.TrimSpace(fields[profile.slot])
+	}
+	epdg := carrierEPDG(plmn)
+	if imsi == "" || epdg == "" || !strings.HasPrefix(imsi, plmn) {
+		return nil, nil, errors.New("无法确认 SIM 归属网络")
+	}
+	raw, _ = send(ctx, "AT+CGSN")
+	imei := parseSIMIMSI(strings.ReplaceAll(raw, "+CGSN:", ""))
+	if len(imei) != 15 {
+		return nil, nil, errors.New("无法读取主设备 IMEI")
+	}
+	applications, _ := readExternalAKAApplications(ctx, send)
+	if applications["usim"] == "" {
+		// B14 accepts selection by the standard USIM application prefix.
+		applications["usim"] = "A0000000871002"
+	}
+	if applications["isim"] == "" {
+		applications["isim"] = "A0000000871004"
+	}
+	realm := fmt.Sprintf("ims.mnc%03s.mcc%s.3gppnetwork.org", plmn[3:], plmn[:3])
+	privateID, publicID := imsi+"@"+realm, "sip:"+imsi+"@"+realm
+	if private, public, domain := readExternalISIMIdentity(ctx, send, applications["isim"]); private != "" {
+		privateID, publicID, realm = private, public, domain
+	} else {
+		delete(applications, "isim")
+	}
+	smsc, _ := readModemSMSCenter(ctx, send)
+	psi := readWFCSMSIdentity(ctx, send, applications)
+	epdg = nativeWFCEPDG(ctx, run, profile.slot, epdg)
+	if !u.matchesNativeWFCSIM(ctx, profile) {
+		return nil, nil, errors.New("活动 SIM 已切换")
+	}
+	return []string{imsi, plmn, imei, privateID, publicID, realm, smsc, epdg, psi}, applications, nil
+}
+
+func nativeWFCEPDG(ctx context.Context, run commandFunc, slot int, standard string) string {
+	ctx, done := context.WithTimeout(ctx, 2*time.Second)
+	defer done()
+	raw, _ := run(ctx, "/system/bin/dumpsys", "-t", "1", "carrier_config")
+	block := false
+	values := map[string]string{}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), " = ")
+		if !ok {
+			continue
+		}
+		if key == "Phone Id" {
+			block = value == strconv.Itoa(slot)
+		}
+		if block && strings.HasPrefix(key, "iwlan.epdg_") {
+			values[key] = strings.TrimSpace(value)
+		}
+	}
+	roaming, _ := run(ctx, getpropPath, "gsm.operator.isroaming")
+	flags := strings.Split(strings.TrimSpace(string(roaming)), ",")
+	host := values["iwlan.epdg_static_address_string"]
+	if slot < len(flags) && flags[slot] == "true" && values["iwlan.epdg_static_address_roaming_string"] != "" {
+		host = values["iwlan.epdg_static_address_roaming_string"]
+	}
+	ip, ipErr := netip.ParseAddr(host)
+	valid := ipErr == nil && ip.IsGlobalUnicast() && !ip.IsLinkLocalUnicast() && ip.Zone() == "" || externalIMSDomain(host)
+	for method := range strings.SplitSeq(strings.Trim(values["iwlan.epdg_address_priority_int_array"], "[]"), ",") {
+		switch strings.TrimSpace(method) {
+		case "1":
+			return standard
+		case "0":
+			if valid {
+				return host
+			}
+		}
+	}
+	return standard
+}
+
+func readWFCSMSIdentity(parent context.Context, send externalATSend, applications map[string]string) string {
+	for _, app := range []string{"isim", "usim"} {
+		aid := applications[app]
+		if aid == "" {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(parent, 1300*time.Millisecond)
+		card := esimAPDU{external: send, aid: aid}
+		card.reply(ctx, object{"func": "logic_channel_open", "param": aid})
+		identity := ""
+		if card.channel != 0 {
+			identity = readWFCSMSIdentityOnCard(ctx, &card)
+			cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			card.close(cleanup)
+			done()
+		}
+		cancel()
+		if identity != "" {
+			return identity
+		}
+	}
+	return ""
+}
+
+func readWFCSMSIdentityOnCard(ctx context.Context, card *esimAPDU) string {
+	cla := byte(card.channel)
+	if cla > 3 {
+		cla = 0x40 | (cla - 4)
+	}
+	if _, ok := readWFCAPDUData(ctx, card, []byte{cla, 0xa4, 8, 4, 2, 0x7f, 0x10, 0}); !ok {
+		return ""
+	}
+	selected, ok := readWFCAPDUData(ctx, card, []byte{cla, 0xa4, 0, 4, 2, 0x6f, 0xe5, 0})
+	if !ok {
+		return ""
+	}
+	var fcp asn1.RawValue
+	if _, err := asn1.Unmarshal(selected, &fcp); err != nil || fcp.Class != asn1.ClassApplication || fcp.Tag != 2 {
+		return ""
+	}
+	for fields := fcp.Bytes; len(fields) > 0; {
+		var field asn1.RawValue
+		var err error
+		fields, err = asn1.Unmarshal(fields, &field)
+		if err != nil {
+			return ""
+		}
+		if field.Class != asn1.ClassContextSpecific || field.Tag != 2 || len(field.Bytes) < 5 {
+			continue
+		}
+		if field.Bytes[2] != 0 || field.Bytes[3] == 0 {
+			return ""
+		}
+		identity := readExternalISIMText(ctx, card, []byte{cla, 0xb2, 1, 4, field.Bytes[3]})
+		if uri, err := url.Parse(identity); err == nil && uri.Opaque != "" &&
+			(uri.Scheme == "sip" || uri.Scheme == "sips" || uri.Scheme == "tel") {
+			return identity
+		}
+		break
+	}
+	return ""
 }
 
 func (s *zteWFCSMS) readEvents(p *wfcSMSProcess) {
@@ -449,7 +598,6 @@ func (s *zteWFCSMS) readEvents(p *wfcSMSProcess) {
 	}
 	_ = p.in.Close()
 	_ = p.cmd.Wait()
-	_ = os.RemoveAll(p.temp)
 	s.mu.Lock()
 	if s.process == p {
 		s.lastStage, s.lastFailure = p.live.stage, p.live.failure

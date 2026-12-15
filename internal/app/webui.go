@@ -67,7 +67,6 @@ type webUI struct {
 	simDataPath      string
 	lpacPath         string
 	esimReceipts     esimWriteReceipts
-	wfcTunnelPath    string
 	wfcSMS           zteWFCSMS
 	simDataMu        sync.Mutex
 	atMutex          sync.Mutex

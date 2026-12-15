@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"log/slog"
 	"net"
@@ -142,5 +144,92 @@ func TestTunnelReaderRequiresContinuouslyUnreadDatagram(t *testing.T) {
 	line.outerReads.Add(1)
 	if progress.stalled(line, now.Add(time.Minute)) || progress.stalled(line, now.Add(time.Hour)) {
 		t.Fatal("read progress ignored")
+	}
+}
+
+type testWFCProbeTransport struct {
+	request []byte
+}
+
+func (testWFCProbeTransport) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 6000}
+}
+
+func (t *testWFCProbeTransport) WritePacket(_ context.Context, packet []byte) error {
+	t.request = append([]byte(nil), packet...)
+	return nil
+}
+
+func (*testWFCProbeTransport) ReadPacket(context.Context) ([]byte, net.Addr, error) {
+	return []byte("SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n"), nil, nil
+}
+
+func (*testWFCProbeTransport) Close() error { return nil }
+
+func TestWFCIMSProbeUsesSIPOptionsOnly(t *testing.T) {
+	transport := &testWFCProbeTransport{}
+	if code := wfcOptions(t.Context(), transport, net.IPv4(192, 0, 2, 2), "udp"); code != 200 {
+		t.Fatalf("SIP response status = %d", code)
+	}
+	packet := string(transport.request)
+	if !strings.HasPrefix(packet, "OPTIONS sip:192.0.2.2 SIP/2.0\r\n") || !strings.Contains(packet, "\r\nMax-Forwards: 0\r\n") {
+		t.Fatalf("unexpected P-CSCF probe: %q", packet)
+	}
+}
+
+func TestGoAndroidInboxWritesFTS3AndDeduplicates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mmssms.db")
+	setup, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = setup.Exec(`
+PRAGMA journal_mode=WAL;
+CREATE TABLE sms (_id INTEGER PRIMARY KEY, thread_id INTEGER, address TEXT, body TEXT, sub_id INTEGER,
+    date INTEGER, date_sent INTEGER, type INTEGER, read INTEGER, seen INTEGER, status INTEGER, creator TEXT);
+CREATE TABLE canonical_addresses (_id INTEGER PRIMARY KEY, address TEXT);
+CREATE TABLE threads (_id INTEGER PRIMARY KEY, recipient_ids TEXT, date INTEGER);
+CREATE VIRTUAL TABLE words USING fts3(_id, index_text, source_id, table_to_use);
+CREATE TRIGGER sms_words AFTER UPDATE ON sms BEGIN UPDATE words SET index_text = new.body WHERE source_id=new._id; END;
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setup.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openAndroidSMSDatabase(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	row := storedSMS{ID: strings.Repeat("1", 64), Subscription: 4, Address: "+12025550123",
+		Body: "Go message index", Date: 1000, Arrived: 2000, Sent: true}
+	if inserted, err := storeAndroidWFCSMS(t.Context(), db, row); !inserted || err != nil {
+		t.Fatalf("initial store: inserted=%v error=%v", inserted, err)
+	}
+	if inserted, err := storeAndroidWFCSMS(t.Context(), db, row); inserted || err != nil {
+		t.Fatalf("duplicate store: inserted=%v error=%v", inserted, err)
+	}
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM words WHERE words MATCH 'message'").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("FTS3 rows=%d error=%v", count, err)
+	}
+	row.Report, row.Status = true, 0
+	if _, err := storeAndroidWFCSMS(t.Context(), db, row); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow("SELECT status FROM sms").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("delivery status=%d error=%v", count, err)
+	}
+	if _, err := db.Exec("DROP TABLE words"); err != nil {
+		t.Fatal(err)
+	}
+	row.ID, row.Report, row.Address = strings.Repeat("2", 64), false, "+12025550124"
+	if inserted, err := storeAndroidWFCSMS(t.Context(), db, row); inserted || err == nil {
+		t.Fatalf("index failure: inserted=%v error=%v", inserted, err)
+	}
+	if err := db.QueryRow("SELECT count(*) FROM canonical_addresses").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("failed index write left a partial transaction: addresses=%d error=%v", count, err)
 	}
 }

@@ -103,36 +103,6 @@ func TestWFCIKEProposalTransformLengths(t *testing.T) {
 	}
 }
 
-func TestWFCIMSProbeUsesSIPOptionsOnly(t *testing.T) {
-	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer socket.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	deadline, _ := ctx.Deadline()
-	_ = socket.SetDeadline(deadline)
-	seen := make(chan string, 1)
-	go func() {
-		buffer := make([]byte, 2048)
-		n, peer, err := socket.ReadFromUDP(buffer)
-		if err != nil {
-			seen <- ""
-			return
-		}
-		seen <- string(buffer[:n])
-		_, _ = socket.WriteToUDP([]byte("SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n"), peer)
-	}()
-	addr := socket.LocalAddr().(*net.UDPAddr).AddrPort()
-	if code := wfcSIPOptions(ctx, nil, addr.Addr(), addr, "udp"); code != 200 {
-		t.Fatalf("SIP response status = %d", code)
-	}
-	if packet := <-seen; !strings.HasPrefix(packet, "OPTIONS sip:127.0.0.1 SIP/2.0\r\n") || !strings.Contains(packet, "\r\nMax-Forwards: 0\r\n") {
-		t.Fatalf("unexpected P-CSCF probe: %q", packet)
-	}
-}
-
 func TestWFCProxyConfigurationsOnlyReturnPublicFields(t *testing.T) {
 	u := webUI{zteB14: true, simDataPath: filepath.Join(t.TempDir(), "sim-data.json")}
 	view, err := u.wfcTransport(t.Context(), object{"action": "save", "name": "fixture", "url": "socks5://192.0.2.2:1080",

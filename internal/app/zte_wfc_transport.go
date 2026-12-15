@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,8 +21,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -740,7 +739,7 @@ func (u *webUI) wfcTransport(ctx context.Context, input object) (object, error) 
 		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		result["services"] = zteWFCServices(probe, u.runner())
-		_, err := os.Stat(u.wfcTunnelPath)
+		_, err := os.Stat(u.wfcSMS.engine)
 		result["independentTunnel"] = err == nil && zteBindDevice != nil
 	}
 	return result, nil
@@ -909,132 +908,77 @@ func (u *webUI) testZTEWFCTunnel(ctx context.Context, rawSlot string, registrati
 	if err != nil || slot < 0 || slot > 1 || u.esimChanging.Load() {
 		return nil, fmt.Errorf("SIM 卡槽未就绪")
 	}
-	if zteBindDevice == nil || u.wfcTunnelPath == "" {
-		return nil, fmt.Errorf("独立隧道组件不可用")
-	}
-	if !u.wfcProbeMu.TryLock() {
-		return nil, fmt.Errorf("设备正在检测 Wi-Fi Calling")
+	if u.wfcSMS.engine == "" || !u.wfcProbeMu.TryLock() {
+		return nil, fmt.Errorf("独立 Wi-Fi Calling 引擎不可用或已有检测正在运行")
 	}
 	defer u.wfcProbeMu.Unlock()
-	limit := 43 * time.Second
+	if registration && u.wfcSMS.ownsRegistration(slot) {
+		return nil, fmt.Errorf("Wi-Fi 短信正在使用运营商注册")
+	}
+	mode, limit := "tunnel", 49*time.Second
 	if registration {
-		limit = 71 * time.Second
-		// Finish the registration and its matching deregistration when the
-		// browser leaves the page or cancels the request.
+		mode, limit = "registration", 82*time.Second
 		ctx = context.WithoutCancel(ctx)
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	run := u.runner()
-	subscription, err := zteWiFiCallingSubscription(ctx, run, slot)
-	if err != nil {
+	subscription, row, err := zteWFCActiveSIM(ctx, run, slot, "icc_id")
+	if err != nil || !zteICCID.MatchString(row["icc_id"]) {
 		return nil, fmt.Errorf("该卡槽的 SIM 或 Profile 未就绪")
 	}
-	profile := zteActiveICCID(ctx, run, slot)
-	if profile == "" {
-		return nil, fmt.Errorf("暂未确认活动 SIM 或 Profile")
-	}
-	helper, err := os.ReadFile(u.wfcTunnelPath)
+	key := zteSIMKey(row["icc_id"])
+	profile := wfcSMSProfile{slot: slot, subscription: subscription, key: key}
+	underlay, err := u.nativeWFCUnderlay(key, nil)
 	if err != nil {
-		return nil, fmt.Errorf("无法加载独立隧道组件")
+		return nil, err
 	}
-	// Magisk's private directory is unreadable by Android's system UID. Use a
-	// new root-owned directory readable only by root and the system group.
-	dir, err := os.MkdirTemp("/data/system", "zte-wfc-")
+	network := u.nativeWFCExternalNetwork()
+	if underlay != "external" {
+		dns, err := zteWiFiDNSServers(ctx, run)
+		if err != nil {
+			return nil, err
+		}
+		network = wfcEngineNetwork{Interface: "wlan0", DNS: dns}
+	}
+	if network.Interface == "" {
+		return nil, fmt.Errorf("所选接入网络未就绪")
+	}
+	encoded, _ := json.Marshal(network)
+	profile.network = string(encoded)
+	name, proxies, err := u.nativeWFCProxy(key, nil)
 	if err != nil {
-		return nil, fmt.Errorf("无法准备独立隧道组件")
+		return nil, err
 	}
-	defer os.RemoveAll(dir)
-	jar := filepath.Join(dir, "tunnel.jar")
-	if os.WriteFile(jar, helper, 0400) != nil || os.Chown(jar, 0, 1000) != nil || os.Chmod(jar, 0440) != nil ||
-		os.Chown(dir, 0, 1000) != nil || os.Chmod(dir, 0750) != nil {
-		return nil, fmt.Errorf("无法准备独立隧道组件权限")
+	if name != "" {
+		proxy, ok := proxies[name]
+		if !ok {
+			return nil, fmt.Errorf("已保存的代理不存在")
+		}
+		profile.proxy = proxy
 	}
-	// The slot, subscription ID and temporary path all come from validated
-	// numbers or the root-owned working directory.
-	command := "CLASSPATH=" + jar + " /system/bin/timeout " + strconv.Itoa(int(limit.Seconds())-4) +
-		" /system/bin/app_process64 /system/bin dev.zte.u30air.WfcTunnel " + strconv.Itoa(slot) + " " + subscription
-	proc := exec.CommandContext(ctx, "su", "1000", "-c", command)
-	input, err := proc.StdinPipe()
+	proc, err := u.startNativeWFC(ctx, profile, mode)
 	if err != nil {
-		return nil, fmt.Errorf("无法启动独立隧道组件")
+		return nil, err
 	}
-	defer input.Close()
-	output, err := proc.StdoutPipe()
-	if err != nil || proc.Start() != nil {
-		return nil, fmt.Errorf("无法启动独立隧道组件")
-	}
-	result := object{"state": "starting", "simReady": false, "ikeAuthenticated": false, "tunnelEstablished": false, "pcscfCount": 0}
-	var addresses, proxies []netip.Addr
-	scanner := bufio.NewScanner(output)
+	defer proc.in.Close()
+	var result object
+	scanner := bufio.NewScanner(proc.out)
 	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) == 0 {
-			continue
-		}
-		switch fields[0] {
-		case "sim-ready":
-			result["simReady"], result["state"] = true, "wifi"
-		case "wifi-ready":
-			result["state"] = "authentication"
-		case "ike-open":
-			if len(fields) == 2 {
-				count, _ := strconv.Atoi(fields[1])
-				result["ikeAuthenticated"], result["pcscfCount"], result["state"] = true, count, "child"
-			}
-		case "child-open":
-			if len(fields) == 3 {
-				count, _ := strconv.Atoi(fields[1])
-				result["tunnelEstablished"], result["state"] = count > 0, "tunnel"
-			}
-		case "local", "pcscf":
-			if len(fields) == 2 {
-				if addr, err := netip.ParseAddr(fields[1]); err == nil && addr.IsGlobalUnicast() && addr.Zone() == "" {
-					if fields[0] == "local" {
-						addresses = append(addresses, addr.Unmap())
-					} else {
-						proxies = append(proxies, addr.Unmap())
-					}
-				}
-			}
-		case "interface":
-			if len(fields) == 2 && result["tunnelEstablished"] == true {
-				before, _ := zteWiFiCallingSubscription(ctx, run, slot)
-				if before == subscription && !u.esimChanging.Load() {
-					if registration {
-						verifyZTEIMSRegistration(ctx, run, fields[1], addresses, proxies, input, scanner, result)
-					} else {
-						probe, finish := context.WithTimeout(ctx, 9*time.Second)
-						if code := testZTEIMSSIP(probe, run, fields[1], addresses, proxies); code > 0 {
-							result["state"], result["sipStatus"] = "sip", code
-						}
-						finish()
-					}
-				}
-			}
-			_ = input.Close()
-		case "ike-error", "child-error":
-			if len(fields) == 3 {
-				if notice, err := strconv.Atoi(fields[2]); err == nil && notice > 0 {
-					result["ikeNotify"] = notice
-				}
-			}
-		case "timeout":
-			result["timeout"] = true
+		var event wfcSMSEvent
+		if json.Unmarshal(scanner.Bytes(), &event) == nil && event.Kind == "probe" {
+			result = event.Probe
 		}
 	}
-	_ = input.Close()
-	_ = proc.Wait()
-	if result["state"] == "starting" {
-		return nil, fmt.Errorf("独立隧道组件未能初始化 SIM")
+	_ = proc.cmd.Wait()
+	if result == nil {
+		return nil, fmt.Errorf("独立引擎未返回验证结果")
 	}
 	identity, done := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	defer done()
-	active, err := zteWiFiCallingSubscription(identity, run, slot)
-	if err != nil || active != subscription || u.esimChanging.Load() || zteActiveICCID(identity, run, slot) != profile {
+	if !u.matchesNativeWFCSIM(identity, profile) {
 		return nil, fmt.Errorf("活动 SIM 或 Profile 无法确认，请重新检测")
 	}
-	key := zteSIMKey(profile)
 	if err := u.recordWFCVerification(slot, key, registration, result); err != nil {
 		log.Printf("无法保存 Wi-Fi Calling 验证记录：%v", err)
 		result["verificationSaveFailed"] = true
@@ -1044,164 +988,8 @@ func (u *webUI) testZTEWFCTunnel(ctx context.Context, rawSlot string, registrati
 		u.volte.wfcAt[slot] = time.Time{}
 		u.volte.mu.Unlock()
 	}
-	result["subscription"] = subscription
+	result["subscription"] = strconv.Itoa(subscription)
 	return result, nil
-}
-
-func testZTEIMSSIP(ctx context.Context, run commandFunc, iface string, addresses, proxies []netip.Addr) int {
-	return testZTEIMSProxies(ctx, run, iface, addresses, proxies, true, func(source, peer netip.Addr) int {
-		target := netip.AddrPortFrom(peer, 5060)
-		for _, transport := range []string{"udp", "tcp"} {
-			attempt, done := context.WithTimeout(ctx, 1800*time.Millisecond)
-			code := wfcSIPOptions(attempt, zteBindDevice(iface), source, target, transport)
-			done()
-			if code > 0 {
-				return code
-			}
-		}
-		return 0
-	})
-}
-
-func verifyZTEIMSRegistration(ctx context.Context, run commandFunc, iface string, addresses, proxies []netip.Addr, helper io.Writer, output *bufio.Scanner, result object) {
-	_ = testZTEIMSProxies(ctx, run, iface, addresses, proxies, false, func(_, peer netip.Addr) int {
-		if _, err := fmt.Fprintln(helper, "register", peer); err != nil {
-			return 1
-		}
-		for output.Scan() {
-			fields := strings.Fields(output.Text())
-			if len(fields) == 0 {
-				continue
-			}
-			switch fields[0] {
-			case "ims-finished":
-				return 1
-			case "ims-aka":
-				result["imsAKA"] = true
-			case "ims-aka-sync":
-				result["imsAKASync"] = true
-			case "ims-esp-tcp":
-				result["imsProtectedTCP"] = true
-			case "ims-error", "ims-timeout":
-				result["imsError"] = fields[0] == "ims-error"
-				result["timeout"] = fields[0] == "ims-timeout"
-			case "ims-initial", "ims-register", "ims-deregister":
-				if len(fields) == 2 {
-					code, err := strconv.Atoi(fields[1])
-					if err == nil && code >= 200 && code < 700 {
-						key := map[string]string{"ims-initial": "imsInitial", "ims-register": "imsRegister", "ims-deregister": "imsDeregister"}[fields[0]]
-						result[key] = code
-					}
-				}
-			case "ims-binding":
-				result["imsBinding"] = len(fields) == 2 && fields[1] == "1"
-			}
-		}
-		return 1
-	})
-}
-
-func testZTEIMSProxies(ctx context.Context, run commandFunc, iface string, addresses, proxies []netip.Addr, bindDevice bool, test func(netip.Addr, netip.Addr) int) int {
-	number, err := strconv.Atoi(strings.TrimPrefix(iface, "ipsec"))
-	if err != nil || !strings.HasPrefix(iface, "ipsec") || number < 0 || number > 16384 {
-		return 0
-	}
-	table := strconv.Itoa(37000 + number)
-	for _, peer := range proxies[:min(3, len(proxies))] {
-		for _, source := range addresses {
-			if source.Is4() != peer.Is4() {
-				continue
-			}
-			if code := withZTEIMSRoute(ctx, run, iface, table, source, peer, bindDevice, test); code > 0 {
-				return code
-			}
-			break
-		}
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	return 0
-}
-
-func withZTEIMSRoute(ctx context.Context, run commandFunc, iface, table string, source, peer netip.Addr, bindDevice bool, test func(netip.Addr, netip.Addr) int) int {
-	family := "-6"
-	if peer.Is4() {
-		family = "-4"
-	}
-	const ip = "/system/bin/ip"
-	for _, args := range [][]string{{"route", "show", "table", table}, {"rule", "show", "table", table}} {
-		if out, _ := run(ctx, ip, append([]string{family}, args...)...); len(bytes.TrimSpace(out)) != 0 {
-			return 0
-		}
-	}
-	from, to := netip.PrefixFrom(source, source.BitLen()).String(), netip.PrefixFrom(peer, peer.BitLen()).String()
-	route := []string{to, "dev", iface, "table", table}
-	rule := []string{"pref", "12991", "from", from, "to", to}
-	if bindDevice {
-		rule = append(rule, "oif", iface)
-	}
-	rule = append(rule, "lookup", table)
-	configure := func(ctx context.Context, kind, action string, args []string) error {
-		_, err := run(ctx, ip, append([]string{family, kind, action}, args...)...)
-		return err
-	}
-	remove := func(kind string, args []string) {
-		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer done()
-		_ = configure(cleanup, kind, "del", args)
-	}
-	if configure(ctx, "route", "add", route) != nil {
-		return 0
-	}
-	defer remove("route", route)
-	if configure(ctx, "rule", "add", rule) != nil {
-		return 0
-	}
-	defer remove("rule", rule)
-	return test(source, peer)
-}
-
-func wfcSIPOptions(ctx context.Context, bind func(string, string, syscall.RawConn) error, source netip.Addr, target netip.AddrPort, transport string) int {
-	dialer := net.Dialer{Control: bind}
-	if transport == "udp" {
-		dialer.LocalAddr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(source, 0))
-	} else {
-		dialer.LocalAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(source, 0))
-	}
-	conn, err := dialer.DialContext(ctx, transport, target.String())
-	if err != nil {
-		return 0
-	}
-	defer conn.Close()
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
-	var entropy [12]byte
-	if _, err := rand.Read(entropy[:]); err != nil {
-		return 0
-	}
-	tag := hex.EncodeToString(entropy[:])
-	host := target.Addr().String()
-	if target.Addr().Is6() {
-		host = "[" + host + "]"
-	}
-	uri := "sip:" + host
-	message := fmt.Sprintf("OPTIONS %s SIP/2.0\r\nVia: SIP/2.0/%s %s;branch=z9hG4bK%s;rport\r\nMax-Forwards: 0\r\nFrom: <sip:anonymous@anonymous.invalid>;tag=%s\r\nTo: <%s>\r\nCall-ID: %s@zte-u30air\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n",
-		uri, strings.ToUpper(transport), conn.LocalAddr(), tag, tag, uri, tag)
-	if _, err := io.WriteString(conn, message); err != nil {
-		return 0
-	}
-	firstLine, err := bufio.NewReaderSize(io.LimitReader(conn, 1024), 1024).ReadString('\n')
-	fields := strings.Fields(firstLine)
-	if err != nil || len(fields) < 2 || fields[0] != "SIP/2.0" {
-		return 0
-	}
-	code, _ := strconv.Atoi(fields[1])
-	if code < 200 || code >= 700 {
-		return 0
-	}
-	return code
 }
 
 func (u *webUI) probeCarrierEPDG(ctx context.Context, slot string, proxy wfcProxy) (object, error) {

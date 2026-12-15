@@ -132,7 +132,6 @@ func (n underlayNetwork) valid() bool {
 }
 
 type wifiUnderlay struct {
-	card    *platformSIM
 	network underlayNetwork
 	relay   *relayPacketConn
 	receive *imsLineLog
@@ -209,18 +208,7 @@ func (w wifiUnderlay) LookupNetIP(ctx context.Context, network, host string) ([]
 		}
 		return nil, errors.New("selected network DNS unavailable")
 	}
-	values, err := w.card.transact(ctx, "dns", host, "dns")
-	if err != nil {
-		return nil, err
-	}
-	var addresses []netip.Addr
-	for _, value := range values {
-		if addr, err := netip.ParseAddr(value); err == nil &&
-			(network == "ip" || network == "ip4" && addr.Is4() || network == "ip6" && addr.Is6()) {
-			addresses = append(addresses, addr)
-		}
-	}
-	return addresses, nil
+	return nil, errors.New("selected network DNS unavailable")
 }
 
 func (w wifiUnderlay) bind(_, _ string, socket syscall.RawConn) error {

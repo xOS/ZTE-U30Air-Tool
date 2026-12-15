@@ -5,13 +5,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	_ "embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,9 +21,22 @@ import (
 
 	ims "github.com/damonto/ims-go"
 	"github.com/damonto/ims-go/ims/sms"
+	"github.com/ncruces/go-sqlite3"
+	_ "github.com/ncruces/go-sqlite3/driver"
+	"github.com/tetratelabs/wazero"
 	pdu "github.com/warthog618/sms"
 	"github.com/warthog618/sms/encoding/tpdu"
 )
+
+//go:embed sqlite3-fts3.wasm
+var sqliteFTS3 []byte
+
+func init() {
+	sqlite3.Binary = sqliteFTS3
+	sqlite3.RuntimeConfig = wazero.NewRuntimeConfigInterpreter().WithMemoryLimitPages(512)
+}
+
+const androidSMSDatabase = "/data/user/0/com.android.providers.telephony/databases/mmssms.db"
 
 type storedSMS struct {
 	ID           string `json:"id"`
@@ -29,6 +44,7 @@ type storedSMS struct {
 	Body         string `json:"body"`
 	Subscription int    `json:"subscription"`
 	Date         int64  `json:"date"`
+	Arrived      int64  `json:"arrived,omitempty"`
 	Sent         bool   `json:"sent,omitempty"`
 	Report       bool   `json:"report,omitempty"`
 	Status       int    `json:"status"`
@@ -38,8 +54,8 @@ type storedSMS struct {
 
 type smsStore struct {
 	subscription int
-	jar          string
-	external     *platformSIM
+	card         *platformSIM
+	native       *sql.DB
 	directory    string
 	mu           sync.Mutex
 	runID        int64
@@ -232,7 +248,18 @@ func (s *smsStore) accept(ctx context.Context, message sms.Incoming) error {
 
 func (s *smsStore) queue(row storedSMS) error {
 	row.Subscription = s.subscription
-	if err := saveRecord(filepath.Join(s.directory, "message-"+row.ID+".json"), row); err != nil {
+	path := filepath.Join(s.directory, "message-"+row.ID+".json")
+	if raw, err := os.ReadFile(path); err == nil {
+		var existing storedSMS
+		if json.Unmarshal(raw, &existing) == nil && existing.ID == row.ID && existing.Subscription == row.Subscription {
+			s.signalFlush()
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	row.Arrived = time.Now().UnixMilli()
+	if err := saveRecord(path, row); err != nil {
 		return err
 	}
 	s.signalFlush()
@@ -266,16 +293,31 @@ func (s *smsStore) flush(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		inserted, err := s.insert(ctx, raw)
+		// Queues from before the Go migration have no arrival field.
+		var row storedSMS
+		if json.Unmarshal(raw, &row) != nil {
+			continue
+		}
+		if row.Arrived == 0 && !row.Report {
+			info, err := file.Info()
+			if err != nil {
+				continue
+			}
+			row.Arrived = info.ModTime().UnixMilli()
+			raw, err = json.Marshal(row)
+			if err != nil {
+				continue
+			}
+		}
+		inserted, err := s.insert(ctx, raw, row)
 		if err != nil {
-			if s.external != nil && s.emit != nil {
+			if s.emit != nil {
 				s.emit(event{Kind: "sms-error", State: "archive"})
 			}
 			continue
 		}
 		if inserted && s.emit != nil {
-			var row storedSMS
-			if json.Unmarshal(raw, &row) == nil && !row.Sent && row.RunID == s.runID && row.Attempt != 0 {
+			if !row.Sent && row.RunID == s.runID && row.Attempt != 0 {
 				s.emit(event{Kind: "received", Attempt: row.Attempt})
 			}
 		}
@@ -288,31 +330,119 @@ func (s *smsStore) flush(ctx context.Context) {
 	}
 }
 
-func (s *smsStore) insert(parent context.Context, payload []byte) (bool, error) {
+func (s *smsStore) insert(parent context.Context, payload []byte, row storedSMS) (bool, error) {
 	ctx, done := context.WithTimeout(parent, 6*time.Second)
 	defer done()
-	if s.external != nil {
-		fields, err := s.external.transact(ctx, "store", base64.StdEncoding.EncodeToString(payload), "store")
-		if err == nil && len(fields) == 1 {
-			if fields[0] == "stored" || fields[0] == "duplicate" {
-				return fields[0] == "stored", nil
-			}
-		}
-		return false, errors.New("external inbox write failed")
+	if s.native != nil {
+		return storeAndroidWFCSMS(ctx, s.native, row)
 	}
-	proc := exec.CommandContext(ctx, "/system/bin/app_process64", "/system/bin", "dev.zte.u30air.WfcSmsStore")
-	proc.Env = append(os.Environ(), "CLASSPATH="+s.jar)
-	proc.Stdin = bytes.NewReader(append(payload, '\n'))
-	response, err := proc.Output()
-	if err == nil {
-		switch strings.TrimSpace(string(response)) {
+	fields, err := s.card.transact(ctx, "store", base64.StdEncoding.EncodeToString(payload), "store")
+	if err == nil && len(fields) == 1 {
+		switch fields[0] {
 		case "stored":
 			return true, nil
 		case "duplicate":
 			return false, nil
 		}
 	}
-	return false, errors.New("Android inbox write failed")
+	return false, errors.New("IMS inbox write failed")
+}
+
+func openAndroidSMSDatabase(path string) (*sql.DB, error) {
+	source := (&url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_txlock=immediate&_pragma=busy_timeout(1500)&_pragma=trusted_schema(ON)"}).String()
+	db, err := sql.Open("sqlite3", source)
+	if err == nil {
+		db.SetMaxOpenConns(1)
+		db.SetConnMaxIdleTime(45 * time.Second)
+	}
+	return db, err
+}
+
+func storeAndroidWFCSMS(ctx context.Context, db *sql.DB, row storedSMS) (bool, error) {
+	if !requestID.MatchString(row.ID) || row.Subscription < 0 || len(row.Address) > 128 || len(row.Body) > 40000 ||
+		strings.ContainsRune(row.Address, 0) || strings.ContainsRune(row.Body, 0) ||
+		!row.Report && row.Address == "" || row.Report && (!row.Sent || row.Status != 0 && row.Status != 64) {
+		return false, errors.New("invalid Android SMS record")
+	}
+	kind, read, status := 1, 0, -1
+	if row.Sent {
+		kind, read, status = 2, 1, 32
+	}
+	// Keep the marker used by prior versions so pending spools and network
+	// retransmissions are deduplicated across an upgrade.
+	creator := "dev.zte.u30air.ims/" + row.ID
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var previous int64
+	err = tx.QueryRowContext(ctx, "SELECT _id FROM sms WHERE creator=? AND sub_id=? AND type=? LIMIT 1",
+		creator, row.Subscription, kind).Scan(&previous)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if row.Report {
+		if previous == 0 {
+			return false, errors.New("sent SMS is not archived yet")
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE sms SET status=? WHERE _id=?", row.Status, previous); err != nil {
+			return false, err
+		}
+		return false, tx.Commit()
+	}
+	if previous > 0 {
+		return false, tx.Commit()
+	}
+	at := row.Arrived
+	if at <= 0 {
+		at = time.Now().UnixMilli()
+	}
+	thread, err := androidSMSThread(ctx, tx, row.Address, at)
+	if err != nil {
+		return false, err
+	}
+	added, err := tx.ExecContext(ctx, `INSERT INTO sms(thread_id,address,body,sub_id,date,date_sent,type,read,seen,status,creator)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, thread, row.Address, row.Body, row.Subscription, at, row.Date, kind, read, read, status, creator)
+	if err != nil {
+		return false, err
+	}
+	id, err := added.LastInsertId()
+	if err != nil {
+		return false, err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO words(_id,index_text,source_id,table_to_use) VALUES (?,?,?,1)", id, row.Body, id); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func androidSMSThread(ctx context.Context, tx *sql.Tx, address string, at int64) (int64, error) {
+	var contact int64
+	err := tx.QueryRowContext(ctx, "SELECT _id FROM canonical_addresses WHERE address=? COLLATE NOCASE ORDER BY _id LIMIT 1", address).Scan(&contact)
+	if errors.Is(err, sql.ErrNoRows) {
+		inserted, err := tx.ExecContext(ctx, "INSERT INTO canonical_addresses(address) VALUES (?)", address)
+		if err != nil {
+			return 0, err
+		}
+		contact, err = inserted.LastInsertId()
+		if err != nil {
+			return 0, err
+		}
+	} else if err != nil {
+		return 0, err
+	}
+	recipients := fmt.Sprint(contact)
+	var thread int64
+	err = tx.QueryRowContext(ctx, "SELECT _id FROM threads WHERE recipient_ids=? ORDER BY _id LIMIT 1", recipients).Scan(&thread)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return thread, err
+	}
+	inserted, err := tx.ExecContext(ctx, "INSERT INTO threads(recipient_ids,date) VALUES (?,?)", recipients, at)
+	if err != nil {
+		return 0, err
+	}
+	return inserted.LastInsertId()
 }
 
 func saveRecord(path string, value any) error {

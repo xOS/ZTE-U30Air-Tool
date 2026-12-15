@@ -312,8 +312,30 @@ func (u *webUI) startExternalWFC(parent context.Context, s *zteWFCSMS, modem ext
 		return nil, fmt.Errorf("无法建立外接线路短信存储")
 	}
 	command := exec.Command(s.engine, "external", filepath.Join(s.directory, profile.key))
+	session := time.Now().UnixNano()
+	process, err := startWFCProcess(parent, command, profile, link, proxy, ident, func(_ context.Context, payload []byte) string {
+		return u.storeExternalWFCSMS(modem, identity, payload)
+	}, func(ctx context.Context, action string, payload []byte) []string {
+		aid := applications["usim"]
+		if action == "aka" && applications["isim"] != "" {
+			aid = applications["isim"]
+		}
+		return u.externalAKA(ctx, modem.id, iccid, aid, payload)
+	}, func(raw json.RawMessage) {
+		if err := u.storeExternalIMSCall(modem, identity, session, raw); err != nil {
+			log.Print("扩展 IMS 来电记录保存失败")
+		}
+	})
+	if err == nil {
+		process.onStop = func() { u.finishExternalIMSCalls(session) }
+	}
+	return process, err
+}
+
+func startWFCProcess(parent context.Context, command *exec.Cmd, profile wfcSMSProfile, link externalWFCUnderlay, proxy wfcProxy,
+	ident []string, archive func(context.Context, []byte) string, authenticate func(context.Context, string, []byte) []string, incoming func(json.RawMessage)) (*wfcSMSProcess, error) {
 	network, _ := json.Marshal(link.engineNetwork())
-	command.Env = append(os.Environ(), "ZTE_WFC_UNDERLAY="+string(network))
+	command.Env = append(append(os.Environ(), command.Env...), "ZTE_WFC_UNDERLAY="+string(network))
 	if profile.sipTransport == "udp" {
 		command.Env = append(command.Env, "ZTE_WFC_SIP_TRANSPORT=udp")
 	}
@@ -351,7 +373,7 @@ func (u *webUI) startExternalWFC(parent context.Context, s *zteWFCSMS, modem ext
 		if finishRelay != nil {
 			finishRelay()
 		}
-		return nil, fmt.Errorf("无法创建扩展 IMS 控制通道")
+		return nil, fmt.Errorf("无法创建 IMS 控制通道")
 	}
 	out, err := command.StdoutPipe()
 	if err != nil || command.Start() != nil {
@@ -360,54 +382,49 @@ func (u *webUI) startExternalWFC(parent context.Context, s *zteWFCSMS, modem ext
 		if finishRelay != nil {
 			finishRelay()
 		}
-		return nil, fmt.Errorf("扩展 IMS 客户端启动失败")
+		return nil, fmt.Errorf("IMS 客户端启动失败")
 	}
-	p := &wfcSMSProcess{profile: profile, in: in, out: out, cmd: command, done: make(chan struct{}), pending: make(map[string]chan wfcSMSEvent)}
-	session := time.Now().UnixNano()
+	p := &wfcSMSProcess{profile: profile, in: in, out: out, cmd: command, onCall: incoming,
+		done: make(chan struct{}), pending: make(map[string]chan wfcSMSEvent)}
 	go func() {
 		defer cleanup()
-		defer u.finishExternalIMSCalls(session)
 		if finishRelay != nil {
 			defer finishRelay()
 		}
-		writeExternalWFCReply(simReply, "sim", ident)
+		if writeWFCReply(simReply, "sim", ident) != nil {
+			return
+		}
 		scanner := bufio.NewScanner(simRequests)
-		scanner.Buffer(make([]byte, 4096), 65536)
+		scanner.Buffer(make([]byte, 4096), 384<<10)
 		for scanner.Scan() && parent.Err() == nil {
 			action, arg, ok := strings.Cut(scanner.Text(), " ")
 			if !ok {
-				_ = writeExternalWFCReply(simReply, "reject", nil)
+				_ = writeWFCReply(simReply, "reject", nil)
 				continue
 			}
 			payload, err := base64.StdEncoding.DecodeString(arg)
 			if err != nil {
-				_ = writeExternalWFCReply(simReply, "reject", nil)
+				_ = writeWFCReply(simReply, "reject", nil)
 				continue
 			}
 			switch action {
 			case "eap", "aka":
-				aid := applications["usim"]
-				if action == "aka" && applications["isim"] != "" {
-					aid = applications["isim"]
-				}
-				response := u.externalAKA(parent, modem.id, iccid, aid, payload)
+				response := authenticate(parent, action, payload)
 				if response == nil {
-					err = writeExternalWFCReply(simReply, "reject", nil)
+					err = writeWFCReply(simReply, "reject", nil)
 				} else {
-					err = writeExternalWFCReply(simReply, "aka", response)
+					err = writeWFCReply(simReply, "aka", response)
 				}
 			case "store":
-				stored := u.storeExternalWFCSMS(modem, identity, payload)
-				err = writeExternalWFCReply(simReply, "store", []string{stored})
-			case "call":
-				result := "stored"
-				if err := u.storeExternalIMSCall(modem, identity, session, payload); err != nil {
-					result = "failed"
-					log.Print("扩展 IMS 来电记录保存失败")
+				result := "failed"
+				if archive != nil {
+					ctx, cancel := context.WithTimeout(parent, 6*time.Second)
+					result = archive(ctx, payload)
+					cancel()
 				}
-				err = writeExternalWFCReply(simReply, "call", []string{result})
+				err = writeWFCReply(simReply, "store", []string{result})
 			default:
-				err = writeExternalWFCReply(simReply, "reject", nil)
+				err = writeWFCReply(simReply, "reject", nil)
 			}
 			clear(payload)
 			if err != nil {
@@ -418,7 +435,7 @@ func (u *webUI) startExternalWFC(parent context.Context, s *zteWFCSMS, modem ext
 	return p, nil
 }
 
-func writeExternalWFCReply(w io.Writer, kind string, values []string) error {
+func writeWFCReply(w io.Writer, kind string, values []string) error {
 	line := []byte(kind)
 	for _, value := range values {
 		line = append(line, ' ')
@@ -483,12 +500,31 @@ func externalIMSDomain(domain string) bool {
 }
 
 func readExternalISIMText(ctx context.Context, card *esimAPDU, command []byte) string {
+	data, ok := readWFCAPDUData(ctx, card, command)
+	if !ok {
+		return ""
+	}
+	return wfcSIMText(data)
+}
+
+func wfcSIMText(data []byte) string {
+	var field asn1.RawValue
+	if _, err := asn1.Unmarshal(data, &field); err == nil && field.Class == asn1.ClassContextSpecific && field.Tag == 0 && !field.IsCompound && utf8.Valid(field.Bytes) {
+		value := string(field.Bytes)
+		if !strings.ContainsFunc(value, func(ch rune) bool { return unicode.IsSpace(ch) || unicode.IsControl(ch) }) {
+			return value
+		}
+	}
+	return ""
+}
+
+func readWFCAPDUData(ctx context.Context, card *esimAPDU, command []byte) ([]byte, bool) {
 	var data []byte
 	for range 4 {
 		result := card.reply(ctx, object{"func": "transmit", "param": hex.EncodeToString(command)})
 		block, err := hex.DecodeString(stockText(result, "data"))
 		if err != nil || len(block) < 2 {
-			return ""
+			return nil, false
 		}
 		sw1, sw2 := block[len(block)-2], block[len(block)-1]
 		if sw1 == 0x6c {
@@ -501,17 +537,11 @@ func readExternalISIMText(ctx context.Context, card *esimAPDU, command []byte) s
 			continue
 		}
 		if sw1 == 0x90 && sw2 == 0 || sw1 == 0x62 && sw2 == 0x82 {
-			var field asn1.RawValue
-			if _, err := asn1.Unmarshal(data, &field); err == nil && field.Class == asn1.ClassContextSpecific && field.Tag == 0 && !field.IsCompound && utf8.Valid(field.Bytes) {
-				value := string(field.Bytes)
-				if !strings.ContainsFunc(value, func(ch rune) bool { return unicode.IsSpace(ch) || unicode.IsControl(ch) }) {
-					return value
-				}
-			}
+			return data, true
 		}
 		break
 	}
-	return ""
+	return nil, false
 }
 
 func (u *webUI) externalAKA(ctx context.Context, device, iccid, aid string, challenge []byte) []string {
@@ -523,44 +553,53 @@ func (u *webUI) externalAKA(ctx context.Context, device, iccid, aid string, chal
 		if !externalWFCSIMMatches(ctx, send, iccid) {
 			return nil, nil
 		}
-		card := esimAPDU{external: send, aid: aid}
-		card.reply(ctx, object{"func": "logic_channel_open", "param": aid})
-		if card.channel == 0 {
-			return nil, nil
-		}
-		defer func() {
-			cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-			defer done()
-			card.close(cleanup)
-		}()
-		cla := byte(card.channel)
-		if cla > 3 {
-			cla = 0x40 | (cla - 4)
-		}
-		command := append([]byte{cla, 0x88, 0, 0x81, 34, 16}, challenge[:16]...)
-		command = append(append(command, 16), challenge[16:]...)
-		defer clear(command)
-		var response []byte
-		for range 3 {
-			raw := card.reply(ctx, object{"func": "transmit", "param": hex.EncodeToString(command)})
-			data, err := hex.DecodeString(stockText(raw, "data"))
-			if err != nil || len(data) < 2 {
-				break
-			}
-			sw := data[len(data)-2:]
-			response = append(response, data[:len(data)-2]...)
-			if sw[0] == 0x61 || sw[0] == 0x9f {
-				command = []byte{cla, 0xc0, 0, 0, sw[1]}
-				continue
-			}
-			if sw[0] == 0x90 && sw[1] == 0 {
-				result = parseExternalAKA(response)
-			}
-			break
-		}
-		clear(response)
+		result = wfcCardAKA(ctx, send, aid, challenge)
 		return nil, nil
 	})
+	return result
+}
+
+func wfcCardAKA(ctx context.Context, send externalATSend, aid string, challenge []byte) []string {
+	if len(challenge) != 32 || aid == "" {
+		return nil
+	}
+	card := esimAPDU{external: send, aid: aid}
+	card.reply(ctx, object{"func": "logic_channel_open", "param": aid})
+	if card.channel == 0 {
+		return nil
+	}
+	defer func() {
+		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer done()
+		card.close(cleanup)
+	}()
+	cla := byte(card.channel)
+	if cla > 3 {
+		cla = 0x40 | (cla - 4)
+	}
+	command := append([]byte{cla, 0x88, 0, 0x81, 34, 16}, challenge[:16]...)
+	command = append(append(command, 16), challenge[16:]...)
+	defer clear(command)
+	var response []byte
+	var result []string
+	for range 3 {
+		raw := card.reply(ctx, object{"func": "transmit", "param": hex.EncodeToString(command)})
+		data, err := hex.DecodeString(stockText(raw, "data"))
+		if err != nil || len(data) < 2 {
+			break
+		}
+		sw := data[len(data)-2:]
+		response = append(response, data[:len(data)-2]...)
+		if sw[0] == 0x61 || sw[0] == 0x9f {
+			command = []byte{cla, 0xc0, 0, 0, sw[1]}
+			continue
+		}
+		if sw[0] == 0x90 && sw[1] == 0 {
+			result = parseExternalAKA(response)
+		}
+		break
+	}
+	clear(response)
 	return result
 }
 

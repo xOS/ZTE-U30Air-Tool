@@ -410,3 +410,37 @@
  		select {
  		case target.accept <- conn:
  			if target.onDownlink != nil {
+
+--- /dev/null
++++ b/android_reference_probe.go
+@@ -0,0 +1,30 @@
++package ims
++
++import (
++	"context"
++
++	ipsectransport "github.com/damonto/ims-go/ipsec/transport"
++	swutunnel "github.com/damonto/ims-go/swu/tunnel"
++)
++
++// ProbeAndroidReferenceTunnel uses the production SWu setup without opening
++// a SIP registration or touching the current line's registration.
++func (c *Client) ProbeAndroidReferenceTunnel(ctx context.Context, inspect func(swutunnel.Info, *ipsectransport.Netstack)) error {
++	attempt := c.beginConnectionProgress(stageEPDGResolve)
++	tunnelCfg := c.cfg.Access.VoWiFi.Tunnel
++	tunnelCfg.RemoteAddr = c.cfg.Access.VoWiFi.EPDG
++	setup := &connectSetup{tunnelCfg: tunnelCfg, imsCfg: c.cfg.IMS, progressAttempt: attempt}
++	info, err := c.openTunnel(ctx, setup)
++	if err != nil {
++		c.finishConnectionProgress(attempt, err)
++		return err
++	}
++	defer setup.tunnel.Close()
++	stack, err := ipsectransport.NewNetstack(setup.tunnel)
++	if err == nil {
++		defer stack.Close()
++	}
++	inspect(info, stack)
++	c.finishConnectionProgress(attempt, err)
++	return err
++}

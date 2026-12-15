@@ -171,7 +171,6 @@ func Run() {
 	ui.wiredADBPath = filepath.Join(*dir, "wired-adb.json")
 	ui.simDataPath = filepath.Join(*dir, "sim-data.json")
 	ui.lpacPath = filepath.Join(filepath.Dir(executable), "lpac")
-	ui.wfcTunnelPath = filepath.Join(filepath.Dir(executable), "zte-wfc-tunnel.jar")
 	ui.wfcSMS.engine = filepath.Join(filepath.Dir(executable), "zte-ims-sms")
 	ui.wfcSMS.directory = filepath.Join(*dir, "wfc-sms")
 	ui.wfcSMS.wake = make(chan struct{}, 1)
