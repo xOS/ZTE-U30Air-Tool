@@ -338,9 +338,14 @@ func (s *Server) Route(input map[string]any) (map[string]any, error) {
 		s.message = ""
 	}
 	cfg := s.access.settings
-	result := map[string]any{"running": s.active != nil, "port": cfg.Port, "username": sshUser,
-		"autoStart": cfg.AutoStart, "passwordSet": len(cfg.PasswordHash) > 0,
-		"authorizedKeys": cfg.AuthorizedKeys, "trustedCA": cfg.TrustedCA, "message": s.message}
+	result := map[string]any{"running": s.active != nil, "port": cfg.Port, "username": sshUser, "message": s.message}
+	if input["action"] == nil || input["action"] == "" {
+		if input["statusOnly"] == true {
+			return result, nil
+		}
+	}
+	result["autoStart"], result["passwordSet"] = cfg.AutoStart, len(cfg.PasswordHash) > 0
+	result["authorizedKeys"], result["trustedCA"] = cfg.AuthorizedKeys, cfg.TrustedCA
 	result["configured"] = s.access.configured()
 	if s.host != nil {
 		result["fingerprint"] = ssh.FingerprintSHA256(s.host.PublicKey())

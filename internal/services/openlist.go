@@ -542,11 +542,14 @@ func (o *OpenList) Restore() {
 func (o *OpenList) Route(ctx context.Context, input map[string]any) (map[string]any, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	action := jsonvalue.Text(input["action"])
+	if action == "" && input["statusOnly"] == true {
+		return o.runtimeStatus(ctx), nil
+	}
 	cfg, err := o.settings()
 	if err != nil {
 		return nil, err
 	}
-	action := jsonvalue.Text(input["action"])
 	message := ""
 	switch action {
 	case "":
@@ -610,11 +613,17 @@ func (o *OpenList) Route(ctx context.Context, input map[string]any) (map[string]
 	if action != "" {
 		o.message = message
 	}
+	view := o.runtimeStatus(ctx)
+	view["port"], view["autoStart"] = cfg.Port, cfg.AutoStart
+	return view, nil
+}
+
+func (o *OpenList) runtimeStatus(ctx context.Context) map[string]any {
 	p := o.process()
 	_, version := o.core()
 	config, configErr := os.Stat(filepath.Join(o.dir, "data", "config.json"))
 	return map[string]any{"running": p.PID != 0 && openListReady(ctx, p.Port), "processActive": p.PID != 0,
-		"port": cfg.Port, "runningPort": p.Port, "version": version, "runningVersion": p.Version,
+		"runningPort": p.Port, "version": version, "runningVersion": p.Version,
 		"canManageLogin": configErr == nil && config.Mode().IsRegular(),
-		"autoStart":      cfg.AutoStart, "powerSaving": o.powerSaving && p.PID == 0, "update": o.updateStatus(), "message": o.message}, nil
+		"powerSaving":    o.powerSaving && p.PID == 0, "update": o.updateStatus(), "message": o.message}
 }

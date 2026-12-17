@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -374,18 +375,75 @@ func TestExternalWFCSettingsKeepProxiesPerModemAndSIM(t *testing.T) {
 func TestNativeWFCNetworkChoiceBelongsToProfile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sim-data.json")
 	u := webUI{simDataPath: path}
-	if _, err := u.nativeWFCUnderlay("first", object{"underlay": "external"}); err != nil {
+	for profile, mode := range map[string]string{"first": "external", "third": "wifi", "fourth": "auto"} {
+		if _, err := u.nativeWFCUnderlay(profile, object{"underlay": mode}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := u.nativeWFCSIPTransport("first", object{"sipTransport": "udp"}); err != nil {
 		t.Fatal(err)
 	}
 	reloaded := webUI{simDataPath: path}
-	first, err := reloaded.nativeWFCUnderlay("first", nil)
-	if err != nil || first != "external" {
-		t.Fatalf("network after reload = %s, %v", first, err)
+	for profile, want := range map[string]string{"first": "external", "second": "auto", "third": "wifi", "fourth": "auto"} {
+		got, err := reloaded.nativeWFCUnderlay(profile, nil)
+		if err != nil || got != want {
+			t.Fatalf("%s: got network %q, want %q, err %v", profile, got, want, err)
+		}
 	}
-	second, err := reloaded.nativeWFCUnderlay("second", nil)
-	if err != nil || second != "wifi" {
-		t.Fatalf("another Profile inherited the network choice: %s, %v", second, err)
+	for profile, want := range map[string]string{"first": "udp", "second": "tcp"} {
+		got, err := reloaded.nativeWFCSIPTransport(profile, nil)
+		if err != nil || got != want {
+			t.Fatalf("%s: got SIP transport %q, want %q, err %v", profile, got, want, err)
+		}
 	}
+	if _, err := reloaded.nativeWFCUnderlay("first", object{"underlay": "cellular"}); err == nil {
+		t.Fatal("the built-in line cannot route its Wi-Fi Calling over its own cellular data")
+	}
+}
+
+func TestNativeWFCAutoPrefersValidatedWiFiThenExtension(t *testing.T) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	loopback := slices.IndexFunc(interfaces, func(iface net.Interface) bool { return iface.Flags&net.FlagLoopback != 0 })
+	if loopback < 0 {
+		t.Skip("no loopback interface for the extension fixture")
+	}
+	iface := interfaces[loopback]
+	wifi := "NetworkAgentInfo{network{104} InterfaceName: wlan0 DnsAddresses: [ /192.0.2.4 ] Transports: WIFI Capabilities: INTERNET&VALIDATED }"
+	status := "Wifi is connected to example"
+	ui := &webUI{
+		externalUSBLink: &externalUSBLink{iface: iface.Name, index: iface.Index,
+			address: netip.MustParsePrefix("192.0.2.30/24"), gateway: netip.MustParseAddr("192.0.2.1")},
+		command: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			switch {
+			case name == "/system/bin/dumpsys" && slices.Contains(args, "connectivity"):
+				return []byte(wifi), nil
+			case name == "/system/bin/cmd" && slices.Equal(args, []string{"wifi", "status"}):
+				return []byte(status), nil
+			default:
+				return nil, fmt.Errorf("unexpected command %s %v", name, args)
+			}
+		},
+	}
+	check := func(preference, source, device string) {
+		t.Helper()
+		got, network := ui.resolveNativeWFCNetwork(t.Context(), preference)
+		if got != source || network.Interface != device {
+			t.Fatalf("%s: source %q, network %+v, want %s/%s", preference, got, network, source, device)
+		}
+	}
+	check("auto", "wifi", "wlan0")
+	check("external", "external", iface.Name)
+	wifi = strings.Replace(wifi, "INTERNET&VALIDATED", "INTERNET", 1)
+	check("auto", "external", iface.Name)
+	check("wifi", "wifi", "wlan0")
+	ui.externalUSBLink = nil
+	check("external", "", "")
+	check("auto", "wifi", "wlan0")
+	status, wifi = "Wifi is disabled", ""
+	check("auto", "", "")
 }
 
 func TestExternalIMSSMSStaysInSelectedLineInbox(t *testing.T) {
@@ -1347,5 +1405,28 @@ func TestExternalRegistrationDiagnosisRespectsSupportedModes(t *testing.T) {
 	if err != nil || result["registration"] != "5" || result["apnAuthMode"] != "1" ||
 		result["lastError"] != "6,259 · LTE 附着失败（基带本地原因）" || strings.Contains(fmt.Sprint(result), "fixture-password") {
 		t.Fatalf("unexpected diagnostic result: %v, %v", result, err)
+	}
+}
+
+func TestExternalRadioSampleOnlyReadsDynamicFields(t *testing.T) {
+	var commands []string
+	status, err := readExternalRadioSample(t.Context(), func(_ context.Context, command string) (string, error) {
+		commands = append(commands, command)
+		switch command {
+		case "AT+CPIN?":
+			return "+CPIN: READY\r\nOK", nil
+		case "AT+CSQ":
+			return "+CSQ: 18,99\r\nOK", nil
+		default:
+			return "", errExternalATRejected
+		}
+	})
+	if err != nil || status["sim"] != "READY" || status["signalDbm"] != -77 {
+		t.Fatalf("dynamic fields were not parsed: %v, %v", status, err)
+	}
+	want := []string{"AT+CPIN?", "AT+CEREG?", "AT+QNWINFO", "AT+COPS?", "AT+CSQ",
+		`AT+QENG="servingcell"`, `AT+QENG="neighbourcell"`}
+	if !slices.Equal(commands, want) {
+		t.Fatalf("status sampling requested other data: %v", commands)
 	}
 }

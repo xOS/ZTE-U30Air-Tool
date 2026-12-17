@@ -198,6 +198,17 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 			if modem.id != stockText(input, "device") {
 				continue
 			}
+			if action == "radio-sample" {
+				unlock, ok := u.lockExternalAT(ctx, modem, 0)
+				if !ok {
+					return nil, fmt.Errorf("扩展设备正忙")
+				}
+				defer unlock()
+				return withExternalATLimit(ctx, modem, openExternalAT, 4*time.Second,
+					func(ctx context.Context, send externalATSend, _ uint8) (object, error) {
+						return readExternalRadioSample(ctx, send)
+					})
+			}
 			if action == "query" && input["fresh"] != true {
 				if cached, at := u.cachedExternalReadings(modem.id); cached != nil && cached["stale"] != true && time.Since(at) < 7*time.Second {
 					cached["observedAt"] = at.UnixMilli()
@@ -261,7 +272,11 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 							})
 						if eids != nil {
 							info["eids"] = eids["eids"]
+						} else if stockText(prev, "iccid") == iccid {
+							info["eids"] = prev["eids"]
 						}
+					} else {
+						info["eids"] = prev["eids"]
 					}
 				}
 				return u.rememberExternalReadings(modem.id, info), nil
@@ -335,6 +350,12 @@ func (u *webUI) externalUSB(ctx context.Context, input object) (object, error) {
 		}
 		row := object{"id": modem.id, "port": modem.port(), "label": label, "name": name, "deviceKey": deviceKey, "product": modem.product, "usbID": modem.usbID,
 			"at": availability, "networks": modem.networks}
+		if line, ok := u.externalCellular.Load(modem.id); ok {
+			sample := line.(externalCellularSample)
+			if at, valid := sample.status["sampledAt"].(int64); valid && time.Now().UnixMilli()-at < 45000 {
+				row["profileKey"] = sample.profileKey
+			}
+		}
 		if linkChecked {
 			row["dataConnected"] = modem.id == linkedDevice
 			row["hotspotShared"] = modem.id == sharedDevice
@@ -840,6 +861,31 @@ func externalNetwork(path, name, driver string) object {
 	}
 	carrier := statefile.ReadText(filepath.Join(path, "net", name, "carrier"))
 	return object{"name": name, "driver": driver, "carrier": carrier, "addresses": addresses}
+}
+
+// A background UI sample reads current radio facts only. Card identification,
+// eSIM enumeration, APNs and modem settings remain with the full query.
+func readExternalRadioSample(ctx context.Context, send externalATSend) (object, error) {
+	data := object{}
+	for _, command := range []string{"AT+CPIN?", "AT+CEREG?", "AT+QNWINFO", "AT+COPS?", "AT+CSQ",
+		`AT+QENG="servingcell"`, `AT+QENG="neighbourcell"`} {
+		reply, err := send(ctx, command)
+		if errors.Is(err, errExternalATRejected) {
+			continue
+		}
+		if err != nil {
+			if len(data) == 0 {
+				return nil, err
+			}
+			data["partial"] = true
+			break
+		}
+		addExternalATReading(data, command, reply)
+	}
+	if data["plmn"] != nil || data["operator"] != nil {
+		data["operatorName"] = servingOperator(stockText(data, "plmn"), stockText(data, "operator"))
+	}
+	return data, nil
 }
 
 func queryExternalModem(ctx context.Context, modem externalUSBModem,

@@ -3,6 +3,19 @@ const templates = new WeakMap();
 const liveNodes = new WeakMap();
 const baselines = new WeakMap();
 
+const earlyEdits = new WeakSet();
+const editable = 'input:not([type="button"], [type="submit"], [type="reset"], [type="hidden"]), textarea, select, [contenteditable="true"]';
+
+document.addEventListener('input', event => {
+  if (event.target.matches?.(editable) && !baselines.has(event.target)) earlyEdits.add(event.target);
+}, true);
+
+export function editorActive(scope) {
+  const active = scope.ownerDocument.activeElement;
+  return scope.contains(active) && active.matches(editable) ||
+    Boolean(scope.querySelector('.select-trigger[aria-expanded="true"]'));
+}
+
 export function setText(node, text) {
   text = String(text ?? '');
   if (node.textContent !== text) node.textContent = text;
@@ -13,8 +26,13 @@ export function syncValue(control, value, force = false) {
   const property = control.type === 'checkbox' || control.type === 'radio' ? 'checked' : 'value';
   const next = property === 'checked' ? Boolean(value) : String(value ?? '');
   const previous = baselines.get(control);
-  if (!force && previous !== undefined && control[property] !== previous && control[property] !== next) return false;
+  const dirty = previous === undefined ? earlyEdits.has(control) : control[property] !== previous;
+  if (!force && dirty && control[property] !== next) {
+    if (previous === undefined) baselines.set(control, next);
+    return false;
+  }
   if (control[property] !== next) control[property] = next;
+  earlyEdits.delete(control);
   baselines.set(control, control[property]);
   return true;
 }
@@ -72,6 +90,7 @@ function identity(node) {
     if (mac) return 'client:' + mac[0].toLowerCase();
   }
   if (node.tagName === 'OPTION') return 'option:' + node.value;
+  if (node.matches(editable) && node.name) return 'field:' + node.name + ':' + node.type;
   if (node.dataset.submit) return 'form:' + node.dataset.submit;
   if (/^(nav:|adv:group:|sms:filter:)/.test(node.dataset.action || '')) return 'action:' + node.dataset.action;
   return '';
@@ -97,7 +116,7 @@ function recordChildren(template, live) {
 }
 
 function patchAttributes(live, before, after) {
-  const dirty = live.dataset.dirty === 'true' || live.ownerDocument.activeElement === live;
+  const dirty = live.dataset.dirty === 'true' || earlyEdits.has(live) || live.ownerDocument.activeElement === live;
   const changedValue = ('value' in before) && before.value !== live.value;
   const changedCheck = ('checked' in before) && before.checked !== live.checked;
   const keepOpen = before.tagName === 'DETAILS' && live.open !== before.open;
@@ -133,7 +152,7 @@ function patchNode(live, before, after) {
   }
   if (live.nodeType !== Node.ELEMENT_NODE) return;
   patchAttributes(live, before, after);
-  if (live.dataset.refreshContent === 'custom') return;
+  if (live.dataset.refreshContent === 'custom' || live.matches('button[data-busy-html]')) return;
   const isSelect = live.tagName === 'SELECT';
   const isTextarea = live.tagName === 'TEXTAREA';
   const preserve = (isSelect || isTextarea) &&
@@ -182,7 +201,10 @@ function patchChildren(parent, before, after) {
     else if (next && tracked.has(next)) {
       let following = node.nextSibling;
       while (following && !tracked.has(following)) following = following.nextSibling;
-      if (following !== next) parent.insertBefore(node, next);
+      if (following !== next) {
+        if (parent.moveBefore) parent.moveBefore(node, next);
+        else parent.insertBefore(node, next);
+      }
     }
     next = node;
   }

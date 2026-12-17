@@ -445,6 +445,9 @@ func (t *Tailscale) Route(ctx context.Context, action string, input map[string]a
 		t.queueUpdate()
 		return t.updateStatus(), nil
 	}
+	if action == "update-status" {
+		return t.updateStatus(), nil
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if action == "logout" || action == "reset-login" {
@@ -455,7 +458,9 @@ func (t *Tailscale) Route(ctx context.Context, action string, input map[string]a
 	switch action {
 	case "":
 		state := t.status(ctx)
-		state["settings"] = t.settings()
+		if input["statusOnly"] != true {
+			state["settings"] = t.settings()
+		}
 		state["update"] = t.updateStatus()
 		return state, nil
 	case "settings":

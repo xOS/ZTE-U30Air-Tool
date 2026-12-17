@@ -104,10 +104,7 @@ func (a *app) commitSettingsLocked(config settings) error {
 	} else {
 		a.status = "已停止转发"
 	}
-	select {
-	case a.wake <- struct{}{}:
-	default:
-	}
+	a.wakeForwarding()
 	a.wakeBattery()
 	a.calls.signal()
 	if clientAlertsChanged {
@@ -200,8 +197,16 @@ func (a *app) process() (bool, bool, error) {
 	return true, len(messages) != 0, nil
 }
 
+func (a *app) wakeForwarding() {
+	select {
+	case a.wake <- struct{}{}:
+	default:
+	}
+}
+
 func (a *app) worker(ctx context.Context, changes <-chan struct{}) {
 	var retryDelay time.Duration
+	var commitChecks int
 	for {
 		if ctx.Err() != nil {
 			return
@@ -213,6 +218,7 @@ func (a *app) worker(ctx context.Context, changes <-chan struct{}) {
 				return
 			case <-a.wake:
 				retryDelay = 0
+				commitChecks = 0
 			}
 			continue
 		}
@@ -220,12 +226,15 @@ func (a *app) worker(ctx context.Context, changes <-chan struct{}) {
 		events := changes
 		switch {
 		case err != nil:
-			retryDelay = min(max(2*retryDelay, 15*time.Second), 5*time.Minute)
+			retryDelay = min(max(2*retryDelay, 2*time.Second), 5*time.Minute)
 			delay = retryDelay
 			events = nil
 		case more:
 			retryDelay = 0
-			delay = time.Second
+			continue
+		case commitChecks > 0:
+			commitChecks--
+			delay = 700 * time.Millisecond
 		default:
 			retryDelay = 0
 			a.mu.Lock()
@@ -241,8 +250,9 @@ func (a *app) worker(ctx context.Context, changes <-chan struct{}) {
 		case <-a.wake:
 			retryDelay = 0
 		case <-events:
-			// SQLite can emit write events before the transaction commits.
-			timer.Reset(180 * time.Millisecond)
+			// A database write can become visible after the first wake-up.
+			commitChecks = 2
+			timer.Reset(120 * time.Millisecond)
 			select {
 			case <-ctx.Done():
 				timer.Stop()

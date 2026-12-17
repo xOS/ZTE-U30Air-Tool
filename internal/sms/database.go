@@ -68,7 +68,7 @@ func (db DB) Latest() (Position, error) {
 
 func (db DB) After(offset Position) ([]Message, error) {
 	sql := fmt.Sprintf("SELECT date,_id,hex(address),hex(body) FROM sms WHERE type=1 AND date>=0 AND "+
-		"(date>%d OR (date=%d AND _id>%d)) ORDER BY date,_id LIMIT 1;", offset.Date, offset.Date, offset.ID)
+		"(date>%d OR (date=%d AND _id>%d)) ORDER BY date,_id LIMIT 8;", offset.Date, offset.Date, offset.ID)
 	data, err := db.Query(sql)
 	if err != nil || data == "" {
 		return nil, err

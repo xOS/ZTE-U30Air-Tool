@@ -35,7 +35,7 @@ func (u *webUI) zteLiveStatus(ctx context.Context, password string) object {
 	m.mu.Lock()
 	u.refreshOverviewIfDue(ctx, password, m)
 	now := time.Now()
-	m.refreshProcesses(now)
+	m.refreshOverviewCounters(now)
 	if m.last == nil || now.Sub(m.at) >= 400*time.Millisecond {
 		current := cpuTimes()
 		previous := m.cpu
@@ -43,8 +43,13 @@ func (u *webUI) zteLiveStatus(ctx context.Context, password string) object {
 		m.last = u.liveHostStatus(m, current, previous, now)
 	}
 	view := maps.Clone(m.last)
-	if m.processes != nil {
-		view["processes"] = m.processes
+	if m.connections != nil {
+		view["connections"] = m.connections
+	}
+	if m.processCount != nil {
+		view["processCount"] = *m.processCount
+	} else if m.countersBusy {
+		view["countersRefreshing"] = true
 	}
 	maps.Copy(view, m.network)
 	raw := m.factory

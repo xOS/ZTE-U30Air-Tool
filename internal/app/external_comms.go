@@ -61,10 +61,11 @@ type externalCommunicationsState struct {
 }
 
 type externalCommunications struct {
-	mu     sync.Mutex
-	state  externalCommunicationsState
-	loaded bool
-	wake   chan struct{}
+	mu       sync.Mutex
+	state    externalCommunicationsState
+	loaded   bool
+	callWake chan struct{}
+	smsWake  chan struct{}
 }
 
 func (s *externalCommunicationsState) nextID() int64 {
@@ -106,9 +107,11 @@ func (u *webUI) externalState(change func(*externalCommunicationsState) bool) er
 		return fmt.Errorf("无法保存外接线路记录")
 	}
 	store.state = next
-	select {
-	case store.wake <- struct{}{}:
-	default:
+	for _, wake := range []chan struct{}{store.callWake, store.smsWake} {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
 	}
 	return nil
 }
@@ -629,7 +632,11 @@ func (u *webUI) pollExternalModem(ctx context.Context, modem externalUSBModem) {
 					}
 				}
 				if time.Now().After(nextSMS) {
-					nextSMS = time.Now().Add(7 * time.Second)
+					interval := 7 * time.Second
+					if config.Enabled && config.Key != "" {
+						interval = 2500 * time.Millisecond
+					}
+					nextSMS = time.Now().Add(interval)
 					if err := u.collectExternalSMS(ctx, modem, send, config, &simInboxChecked); err != nil {
 						return nil, err
 					}
@@ -790,48 +797,54 @@ func (u *webUI) collectExternalSMS(ctx context.Context, modem externalUSBModem, 
 	return nil
 }
 
-func (u *webUI) externalNoticeWorker(ctx context.Context) {
-	var callRetry, smsRetry time.Time
+func (u *webUI) externalNoticeWorker(ctx context.Context, smsQueue bool) {
+	wake := u.externalComms.callWake
+	if smsQueue {
+		wake = u.externalComms.smsWake
+	}
+	var retry time.Time
+	var backoff time.Duration
 	for ctx.Err() == nil {
 		var call callNotice
 		var msg externalMessage
 		_ = u.externalState(func(s *externalCommunicationsState) bool {
-			if len(s.Notices) > 0 {
-				call = s.Notices[0]
-			}
-			for _, row := range s.Messages {
-				if row.Notify {
-					msg = row
-					break
+			if smsQueue {
+				for _, row := range s.Messages {
+					if row.Notify {
+						msg = row
+						break
+					}
 				}
+			} else if len(s.Notices) > 0 {
+				call = s.Notices[0]
 			}
 			return false
 		})
 		delay := 30 * time.Second
-		if call.At != 0 {
-			if !time.Now().Before(callRetry) {
-				err := u.pushExternalCallNotice(ctx, call)
-				if err != nil {
-					callRetry = time.Now().Add(10 * time.Second)
+		if msg.ID != 0 || call.At != 0 {
+			if !time.Now().Before(retry) {
+				var err error
+				if smsQueue {
+					err = u.pushExternalSMSNotice(ctx, msg)
+				} else {
+					err = u.pushExternalCallNotice(ctx, call)
 				}
-			}
-			delay = min(delay, max(time.Until(callRetry), time.Second))
-		}
-		if msg.ID != 0 {
-			if !time.Now().Before(smsRetry) {
-				err := u.pushExternalSMSNotice(ctx, msg)
-				if err != nil {
-					smsRetry = time.Now().Add(10 * time.Second)
+				if err == nil {
+					retry = time.Time{}
+					backoff = 0
+					continue
 				}
+				backoff = min(max(2*backoff, 2*time.Second), 30*time.Second)
+				retry = time.Now().Add(backoff)
 			}
-			delay = min(delay, max(time.Until(smsRetry), time.Second))
+			delay = max(time.Until(retry), time.Millisecond)
 		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
-		case <-u.externalComms.wake:
+		case <-wake:
 			timer.Stop()
 		case <-timer.C:
 		}

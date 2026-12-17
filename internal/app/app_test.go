@@ -260,3 +260,43 @@ INSERT INTO sms VALUES (5,100,'fixture','sms',1);`).CombinedOutput(); err != nil
 		t.Fatal("settings were blocked by the pending Bark response")
 	}
 }
+
+func TestForwardingRechecksSMSCommittedAfterOnlyWriteEvent(t *testing.T) {
+	sqlite, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 unavailable")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sms.db")
+	run := func(sql string) {
+		t.Helper()
+		if output, err := exec.Command(sqlite, path, sql).CombinedOutput(); err != nil {
+			t.Fatalf("prepare SMS fixture: %v: %s", err, output)
+		}
+	}
+	run("CREATE TABLE sms (_id INTEGER PRIMARY KEY,date INTEGER,address TEXT,body TEXT,type INTEGER);")
+	notified := make(chan time.Time, 1)
+	bark := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, object{"code": 200})
+		notified <- time.Now()
+	}))
+	defer bark.Close()
+	a := &app{dir: dir, db: sms.DB{Tool: sqlite, Path: path}, client: bark.Client(),
+		config:   settings{Enabled: true, Server: bark.URL, Key: "fixture", Interval: 60},
+		delivery: deliveryState{Initialized: true}, wake: make(chan struct{}, 1)}
+	changes := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go a.worker(ctx, changes)
+	changes <- struct{}{}
+	// A pre-commit event may be the only event when the app keeps the WAL open.
+	time.Sleep(350 * time.Millisecond)
+	now := time.Now()
+	run("INSERT INTO sms VALUES (1,100,'fixture','fixture',1);")
+	select {
+	case received := <-notified:
+		t.Logf("Bark fixture reached in %v after commit", received.Sub(now).Round(time.Millisecond))
+	case <-time.After(2 * time.Second):
+		t.Fatal("committed SMS waited for the 60-second fallback scan")
+	}
+}

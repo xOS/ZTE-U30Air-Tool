@@ -308,7 +308,8 @@ func (u *webUI) zteWiFiCallingState(ctx context.Context, slot int, input object,
 	if profileKey != "" {
 		_, setLink := input["underlay"]
 		_, setProxy := input["proxyName"]
-		if (setLink || setProxy) && stockText(input, "subscription") != sub {
+		_, setTransport := input["sipTransport"]
+		if (setLink || setProxy || setTransport) && stockText(input, "subscription") != sub {
 			return nil, errors.New("活动 SIM 已切换，请刷新后再试")
 		}
 		underlay, err := u.nativeWFCUnderlay(profileKey, input)
@@ -316,6 +317,11 @@ func (u *webUI) zteWiFiCallingState(ctx context.Context, slot int, input object,
 			return nil, err
 		}
 		result["underlay"] = underlay
+		transport, err := u.nativeWFCSIPTransport(profileKey, input)
+		if err != nil {
+			return nil, err
+		}
+		result["sipTransport"] = transport
 		selected, profiles, err := u.nativeWFCProxy(profileKey, input)
 		if err != nil {
 			return nil, err
@@ -400,14 +406,36 @@ func (u *webUI) zteWiFiCallingState(ctx context.Context, slot int, input object,
 }
 
 func (u *webUI) withLiveWFCSMS(result object) object {
-	if result["enabled"] == true && result["active"] == true && (result["wifiConnected"] == true || result["underlay"] == "external") {
-		if live := u.wfcSMS.liveStatus(stockInt(result, "slot"), stockText(result, "subscription")); live != nil {
-			copy := maps.Clone(result)
-			copy["wifiSMS"] = live
-			return copy
-		}
+	if result["enabled"] != true || result["active"] != true {
+		return result
 	}
-	return result
+	live := u.wfcSMS.liveStatus(stockInt(result, "slot"), stockText(result, "subscription"))
+	if live == nil {
+		return result
+	}
+	preference, active := stockText(result, "underlay"), stockText(live, "underlay")
+	if active != "" && preference != "" && preference != "auto" && preference != active {
+		return result
+	}
+	if result["wifiConnected"] == false && active != "external" && live["state"] != "waiting-network" {
+		return result
+	}
+	if active == "external" && preference == "external" && result["underlayAvailable"] == false {
+		return result
+	}
+	copy := maps.Clone(result)
+	copy["wifiSMS"] = live
+	if active != "" {
+		copy["activeUnderlay"] = active
+		copy["underlayAvailable"] = true
+		if active == "external" || live["registered"] == true {
+			copy["state"] = live["state"]
+		}
+	} else if live["state"] == "waiting-network" {
+		copy["underlayAvailable"] = false
+		copy["state"] = "waiting-network"
+	}
+	return copy
 }
 
 func (u *webUI) loadWiFiCallingPolicies(ctx context.Context, run commandFunc) (map[string]bool, error) {

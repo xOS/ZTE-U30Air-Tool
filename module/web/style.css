@@ -111,7 +111,24 @@ button { cursor: pointer; color: inherit; font: inherit; -webkit-tap-highlight-c
 .battery.low .battery-shell, .battery.low .battery-cap { fill: var(--red); }
 .battery.low > .battery-svg { filter: drop-shadow(rgb(255 0 0 / .45) 0px 0px 6px); }
 .unread-badge[hidden] { display: none; }
-.unread-badge:not([hidden]) { position: absolute; top: -2px; right: -2px; min-width: 16px; height: 16px; padding: 0px 3px; border-radius: 9999px; background: var(--orange); color: rgb(255, 255, 255); box-sizing: border-box; box-shadow: rgb(var(--orange-rgb) / .35) 0px 1px 4px; display: flex; align-items: center; justify-content: center; text-align: center; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 9.5px; font-weight: 850; line-height: 1; z-index: 2; border: 2px solid var(--card); }
+.unread-badge:not([hidden]) {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: -1px;
+  min-inline-size: 12px;
+  block-size: 12px;
+  padding-inline: 2px;
+  border-radius: 999px;
+  border: 0;
+  box-shadow: none;
+  background: var(--error);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  font: 750 8px / 1 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  z-index: 2;
+}
 .sms-state.is-unread { color: var(--primary); font-weight: 700; display: inline-flex; align-items: center; gap: 5px; }
 .sms-state.is-unread::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--orange); display: inline-block; flex: 0 0 auto; box-shadow: rgb(var(--orange-rgb) / .50) 0px 0px 6px; }
 .sms-total .pill { background: rgb(var(--orange-rgb) / .12); color: var(--orange-ink); font-weight: 650; }
@@ -429,7 +446,6 @@ details[open] > summary > .disclosure-chevron, .sms-card details[open] .sms-expa
 .button.queue-clear { display: flex; align-items: center; justify-content: center; gap: 8px; width: min(100%, 260px); max-width: 100%; min-height: 44px; height: 40px; padding: 10px 18px; margin-top: 20px; border-radius: 9999px; color: var(--on-error); font-size: 13px; line-height: 1.5; text-align: center; background: var(--error); margin-inline: auto; }
 .queue-explanation { margin-top: 12px; max-width: 48ch; }
 .header-actions .icon-button { width: 36px; height: 36px; min-width: 36px; min-height: 36px; border-radius: 50%; display: grid; place-items: center; position: relative; padding: 0px; background: rgba(0, 0, 0, 0.04); border: 0; color: var(--ink); transition: 0.15s; overflow: visible; }
-.unread-badge { position: absolute; top: -4px; right: -5px; padding: 0px 4px; min-width: 18px; height: 18px; line-height: 1; font-size: 10px; font-weight: 700; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; width: auto; z-index: 1; }
 svg.material-symbol { fill: currentcolor; stroke: none; stroke-width: 0; display: block; flex: 0 0 auto; }
 .select-trigger > svg.material-symbol, .choice-option > svg.material-symbol, .choice-heading > button > svg.material-symbol, .close-button > svg.material-symbol { fill: currentcolor; stroke: none; stroke-width: 0; }
 .sms-avatar > svg.material-symbol { width: 20px; height: 20px; background: transparent; color: inherit; box-shadow: none; }
@@ -772,17 +788,6 @@ html[data-ios16] .sms-actions > .button { position: relative; flex: 1 1 0%; min-
 .battery.charging:not([data-charge]) :is(.battery-shell, .battery-cap),
 .battery[data-charge="Charging"] :is(.battery-shell, .battery-cap) { fill: var(--green); }
 .battery.charging > .battery-svg, .battery.low > .battery-svg { filter: none; }
-.header-actions .zte-unread:not([hidden]) {
-  min-width: 16px;
-  height: 16px;
-  top: -4px;
-  right: -5px;
-  padding-inline: 3px;
-  background: #be2942;
-  box-shadow: none;
-  font-variant-numeric: tabular-nums;
-  font-size: 10px;
-}
 .zte-nav-label {
   margin: 0;
   padding: 4px 10px;
@@ -918,7 +923,6 @@ html[data-ios16] .sms-actions > .button { position: relative; flex: 1 1 0%; min-
 .signal-bars-svg .bar.on { fill: var(--glyph-teal); }
 .sms-state.is-unread::before { background: var(--glyph-blue); box-shadow: none; }
 .sms-card.unread { border-color: #cbdff8; background: #f9fbff; }
-.header-actions .zte-unread:not([hidden]) { background: var(--error); }
 
 .zte-live-dashboard {
   --overview-gap: 12px;
@@ -968,9 +972,9 @@ html[data-ios16] .sms-actions > .button { position: relative; flex: 1 1 0%; min-
 .zte-overview-connectivity > .zte-live-card, .zte-overview-primary > [data-live-card="cpu"] { justify-content: space-between; }
 .zte-overview-quick .zte-live-title { gap: 5px; font-size: 13px; }
 .zte-overview-quick .zte-live-icon { width: 20px; height: 20px; }
-.zte-overview-quick .zte-live-icon .icon { width: 18px; height: 18px; }
+.zte-overview-quick .zte-live-icon .icon { width: 21px; height: 21px; }
 .zte-overview-quick .zte-card-arrow { width: auto; min-width: 12px; height: 20px; }
-.zte-overview-quick > [data-live-card="uptime"] {
+.zte-overview-quick [data-live-card="uptime"] {
   container-type: inline-size;
   gap: 4px;
   padding-block: 7px;
@@ -982,31 +986,31 @@ html[data-ios16] .sms-actions > .button { position: relative; flex: 1 1 0%; min-
   line-height: 1.25;
 }
 .zte-uptime-main {
-  container-type: size;
+  container-type: inline-size;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-content: center;
   flex: 1 0 auto;
-  min-block-size: clamp(44px, 25cqi, 84px);
+  min-block-size: clamp(40px, 23cqi, 54px);
   text-align: center;
 }
 .zte-uptime-days {
   display: block;
-  margin-block-end: clamp(2px, 5cqb, 6px);
+  margin-block-end: 2px;
   color: var(--muted);
-  font-size: clamp(11px, min(8cqi, 26cqb), 25px);
+  font-size: clamp(11px, 6cqi, 13px);
   font-weight: 630;
   line-height: 1.2;
 }
 .zte-uptime-days:empty { display: none; }
 .zte-overview-power {
-  --uptime-action-gap: clamp(3px, 3cqi, 12px);
-  /* Leave room for the eight clock characters, both square buttons and their gaps. */
-  --uptime-readout-size: clamp(13px,
-    min(calc((100cqi - 2 * var(--uptime-action-gap) - 8px) * .16), 53cqb), 46px);
-  --uptime-action-size: max(22px, calc(var(--uptime-readout-size) + 4px));
+  --uptime-action-gap: clamp(5px, 3cqi, 12px);
+  --uptime-icon-size: clamp(28px, 15cqi, 38px);
+  --uptime-action-size: max(40px, calc(var(--uptime-icon-size) + 6px));
+  --uptime-clock-space: calc(100cqi - 2 * (var(--uptime-action-size) + var(--uptime-action-gap)));
   display: grid;
   grid-template-columns: auto minmax(0, max-content) auto;
+  grid-template-areas: "restart clock shutdown";
   justify-content: center;
   align-items: center;
   gap: var(--uptime-action-gap);
@@ -1021,11 +1025,13 @@ html[data-ios16] .sms-actions > .button { position: relative; flex: 1 1 0%; min-
   cursor: pointer;
 }
 .zte-uptime-link {
+  grid-area: clock;
   grid-template-columns: minmax(0, 1fr);
   min-inline-size: 0;
 }
 .zte-overview-quick .zte-uptime-link > .zte-uptime {
-  font-size: var(--uptime-readout-size);
+  font-size: clamp(18px, var(--uptime-clock-space) * .22, 38px);
+  font-variant-numeric: tabular-nums;
   letter-spacing: -.04em;
   line-height: 1.14;
   white-space: nowrap;
@@ -1036,9 +1042,20 @@ html[data-ios16] .sms-actions > .button { position: relative; flex: 1 1 0%; min-
   border-radius: 50%;
 }
 .zte-overview-power > [data-overview-power]:disabled { opacity: .55; cursor: default; }
-.zte-overview-power > [data-overview-power="reboot"] { --glyph-foreground: var(--orange); }
-.zte-overview-power > [data-overview-power="shutdown"] { --glyph-foreground: var(--red); }
-.zte-overview-power .icon { inline-size: var(--uptime-readout-size); block-size: var(--uptime-readout-size); }
+.zte-overview-power > [data-overview-power="reboot"] { grid-area: restart; --glyph-foreground: var(--orange); }
+.zte-overview-power > [data-overview-power="shutdown"] { grid-area: shutdown; --glyph-foreground: var(--red); }
+.zte-overview-power .icon { inline-size: var(--uptime-icon-size); block-size: var(--uptime-icon-size); }
+@container (width < 174px) {
+  .zte-overview-power {
+    --uptime-clock-space: 100cqi;
+    --uptime-icon-size: clamp(28px, 22.5cqi, 36px);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-areas: "clock clock" "restart shutdown";
+    gap: 2px clamp(12px, 9cqi, 18px);
+  }
+  .zte-overview-power > [data-overview-power="reboot"] { justify-self: end; }
+  .zte-overview-power > [data-overview-power="shutdown"] { justify-self: start; }
+}
 .zte-overview-power > button:focus-visible {
   outline: 2px solid var(--glyph-foreground, var(--primary));
   outline-offset: 1px;
@@ -1051,10 +1068,25 @@ html[data-ios16] .sms-actions > .button { position: relative; flex: 1 1 0%; min-
   overflow-wrap: anywhere;
 }
 .zte-overview-power-status:empty { display: none; }
-.zte-load-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.zte-load-summary .zte-chart-metric { gap: 2px; }
-.zte-load-summary .zte-gauge { width: 45px; }
-.zte-load-summary .zte-gauge strong { font-size: 10px; white-space: nowrap; }
+.zte-load-summary {
+  --load-gap: clamp(3px, 2cqi, 10px);
+  --load-ring-size: min(calc((100cqi - 2 * var(--load-gap)) / 3), 68px);
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: center;
+  flex: 1;
+  gap: var(--load-gap);
+}
+[data-live-card="load"] { container-type: inline-size; }
+.zte-load-summary .zte-chart-metric { gap: 3px; min-width: 0; }
+.zte-load-summary .zte-chart-metric > small { white-space: nowrap; }
+.zte-load-summary .zte-gauge { width: var(--load-ring-size); }
+.zte-load-summary .zte-gauge circle { stroke-width: 12; }
+.zte-load-summary .zte-gauge strong {
+  font-variant-numeric: tabular-nums;
+  font-size: clamp(8px, var(--load-ring-size) * .235, 16px);
+  white-space: nowrap;
+}
 .zte-overview-interfaces { display: grid; gap: 5px; }
 .zte-overview-interfaces .list-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; padding: 0; font-size: 12px; }
 .zte-overview-interfaces .list-row > strong { font-size: 11px; text-align: end; overflow-wrap: anywhere; }
@@ -1095,65 +1127,6 @@ html[data-ios16] .sms-actions > .button { position: relative; flex: 1 1 0%; min-
   border-block-start: 1px solid var(--outline-variant);
 }
 .zte-cpu-readings { display: grid; gap: 9px; }
-.zte-process-heading {
-  display: grid;
-  gap: 5px;
-  min-width: 0;
-}
-.zte-process-count {
-  font-size: 18px;
-  line-height: 1.2;
-  white-space: nowrap;
-}
-.zte-process-ranking {
-  min-width: 0;
-  padding: 3px 6px;
-  border-radius: 8px;
-  background: var(--surface-low);
-}
-.zte-process-list {
-  margin: 0;
-  padding: 0;
-  list-style: decimal;
-  font-size: clamp(12px, 1.05vw, 14px);
-  line-height: 1.15;
-}
-.zte-process-list > li {
-  position: relative;
-  padding: 1px 0 1px 21px;
-}
-.zte-process-list > li + li { border-block-start: 1px solid var(--outline-variant); }
-.zte-process-list > li::marker { color: transparent; }
-.zte-process-list > li::before {
-  content: counter(list-item) / "";
-  position: absolute;
-  inset-inline-start: 0;
-  inset-block-start: 50%;
-  display: grid;
-  place-items: center;
-  inline-size: 14px;
-  block-size: 14px;
-  border-radius: 50%;
-  background: rgba(15, 23, 42, .06);
-  color: var(--muted);
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-  transform: translateY(-50%);
-}
-.zte-process-list > li:first-child::before {
-  background: var(--glyph-blue-bg);
-  color: #08658e;
-}
-.zte-process-list > li > span {
-  display: block;
-  overflow: hidden;
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.zte-process-list > li:first-child > span { font-weight: 650; }
 .zte-rate { display: grid; gap: 2px; min-width: 0; font-size: 12px; font-weight: 600; }
 .zte-rate-label { display: flex; justify-content: center; align-items: center; gap: 3px; white-space: nowrap; }
 .zte-rate-label .icon { inline-size: 1em; block-size: 1em; flex: none; }
@@ -2196,7 +2169,6 @@ aside > #zte-wifi-qr {
   -webkit-tap-highlight-color: transparent;
 }
 #app .zte-dialog-close > svg { inline-size: 19px; block-size: 19px; color: inherit; }
-#app .zte-phone-dialog .zte-dialog-close:focus-visible { outline: 1px solid currentColor; outline-offset: -2px; }
 .zte-phone-dialog > form:not([hidden]), .zte-call-session:not([hidden]) { display: grid; gap: 10px; margin-top: 12px; }
 .zte-phone-dialog .field { margin: 0; min-width: 0; }
 #app .zte-phone-dialog :is(input, .select-trigger) { inline-size: 100%; }
@@ -2923,7 +2895,11 @@ aside > #zte-wifi-qr {
 }
 .zte-confirm-actions .button.quiet { background: var(--action-neutral); color: var(--ink); }
 .zte-confirm-actions .button.primary { background: var(--action-accent); color: #fff; }
-.zte-confirm-actions .button:focus-visible { outline: 2px solid var(--action-accent); outline-offset: 2px; }
+.zte-confirm-actions .button:focus-visible {
+  outline: none;
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
 .zte-euicc-directory {
   container-type: inline-size;
   min-inline-size: 0;
@@ -2974,7 +2950,6 @@ aside > #zte-wifi-qr {
 [data-monitor-rows="external-sim"] > .zte-euicc-directory { margin-block-start: 24px; }
 
 .zte-sim-wfc { display: grid; gap: 12px; }
-[data-monitor-rows="external-sim"] > .zte-sim-wfc { padding: 14px; }
 .zte-wfc-settings > .zte-switch-row, .zte-wfc-diagnostics > .zte-switch-row {
   padding-inline: 8px;
   min-block-size: 38px;
@@ -4132,24 +4107,100 @@ html:has(.zte-more-menu[open]) { overflow: hidden; }
 .zte-device-workspace:has(.zte-device-list-toggle[aria-expanded="false"]) {
   grid-template-columns: minmax(0, 1fr);
 }
-#app .zte-overview-quick { gap: 12px; }
-#app .zte-overview-quick:has(> [data-live-card="processes"]) {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+#app .zte-overview-quick { gap: var(--overview-gap); }
+#app .zte-overview-quick .zte-live-card { grid-column: auto; padding: 9px 13px; gap: 5px; }
+#app .zte-overview-summary {
+  grid-template-columns: minmax(0, .95fr) minmax(0, 1.1fr) minmax(0, 1.65fr);
 }
-#app .zte-overview-quick > .zte-live-card { grid-column: auto; padding: 13px 14px; min-height: 91px; }
-#app .zte-overview-quick .zte-live-title { padding-inline-end: 34px; color: var(--admin-muted); font-size: 12px; font-weight: 700; }
+#app .zte-overview-summary > .zte-live-card { padding: 10px 13px; gap: 7px; }
+#app .zte-overview-summary > .zte-uptime-card { min-block-size: 121px; }
+#app .zte-overview-quick .zte-live-title {
+  padding-inline-end: 26px;
+  color: var(--admin-muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+#app .zte-overview-summary .zte-live-title { color: var(--ink); }
 #app .zte-overview-quick .zte-live-icon {
   position: absolute;
-  top: 12px;
-  right: 12px;
+  inset-block-start: 7px;
+  inset-inline-end: 11px;
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
-  border: 1px solid rgba(255, 255, 255, .66);
-  border-radius: 9px;
-  background: rgba(255, 255, 255, .54);
-  box-shadow: 0 2px 8px rgba(15, 23, 42, .04);
+  inline-size: 24px;
+  block-size: 24px;
+}
+[data-live-card="connections"] { container-type: inline-size; }
+.zte-connection-metrics {
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  flex: 1;
+}
+.zte-connection-metric {
+  --activity-icon-size: clamp(18px, 6.8cqi, 27px);
+  display: grid;
+  grid-template-columns: var(--activity-icon-size) minmax(0, max-content);
+  align-content: center;
+  align-items: center;
+  gap: 2px clamp(4px, 2cqi, 9px);
+  padding: 4px clamp(4px, 2.8cqi, 13px);
+  min-width: 0;
+}
+.zte-connection-metric > span { color: var(--admin-muted); font-size: 11px; white-space: nowrap; }
+.zte-connection-metric .icon {
+  grid-row: span 2;
+  inline-size: var(--activity-icon-size);
+  block-size: var(--activity-icon-size);
+}
+.zte-connection-metric[data-metric="clients"] { --glyph-foreground: var(--glyph-pink); }
+.zte-connection-metric[data-metric="connections"] { --glyph-foreground: var(--admin-blue); }
+.zte-connection-metric[data-metric="processCount"] { --glyph-foreground: var(--glyph-indigo); }
+.zte-connection-metric[data-metric="tcpConnections"] { --glyph-foreground: var(--admin-green); }
+.zte-connection-metric[data-metric="udpConnections"] { --glyph-foreground: var(--admin-orange); }
+.zte-connection-metric > strong {
+  font-size: clamp(14px, 5.3cqi, 22px);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.12;
+  overflow-wrap: anywhere;
+}
+.zte-connection-metric[data-metric="clients"] {
+  --activity-icon-size: clamp(22px, 7.6cqi, 30px);
+  grid-template-columns: minmax(0, 1fr);
+  grid-row: span 2;
+  justify-items: center;
+  gap: 3px;
+  border-inline-end: 1px solid var(--outline-variant);
+  text-align: center;
+}
+.zte-connection-metric[data-metric="clients"] .icon { grid-row: auto; }
+.zte-connection-metric[data-metric="clients"] > strong {
+  grid-row: 2;
+  font-size: clamp(21px, 7.8cqi, 34px);
+}
+@container (width < 800px) {
+  #app .zte-overview-summary { grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr); }
+  #app .zte-overview-summary > [data-live-card="connections"] { grid-column: 1 / -1; }
+}
+@container (480px <= width < 800px) {
+  .zte-overview-summary .zte-connection-metrics {
+    grid-template-columns: minmax(0, 1.25fr) repeat(4, minmax(0, 1fr));
+    grid-template-rows: auto;
+  }
+  .zte-overview-summary .zte-connection-metric {
+    --activity-icon-size: 24px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 24px 33px auto;
+    grid-row: auto;
+    justify-items: center;
+    text-align: center;
+  }
+  .zte-overview-summary .zte-connection-metric .icon { grid-row: 1; }
+  .zte-overview-summary .zte-connection-metric > strong { grid-row: 2; }
+}
+@container (width < 400px) {
+  #app .zte-overview-summary > .zte-live-card { padding-inline: 9px; }
+  .zte-load-summary .zte-chart-metric > small { font-size: 10px; }
 }
 #app .zte-overview-quick .zte-card-arrow { display: none; }
 .zte-tail-addresses {
@@ -4271,13 +4322,8 @@ html:has(.zte-more-menu[open]) { overflow: hidden; }
 }
 
 @media (max-width: 1024px) {
-  #app .zte-overview-quick,
-  #app .zte-overview-quick:has(> [data-live-card="processes"]) {
+  #app .zte-overview-quick:not(.zte-overview-summary) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  #app .zte-overview-quick > [data-live-card="processes"] {
-    grid-row: 1;
-    grid-column: 2;
   }
   #app .zte-overview-quick > [data-live-card="load"]:nth-child(3):last-child { grid-column: 1 / -1; }
   #app .zte-overview-primary > [data-live-card="cpu"] { grid-column: 1 / -1; }
@@ -4333,30 +4379,21 @@ html:has(.zte-more-menu[open]) { overflow: hidden; }
   #app .zte-overview-details { padding: 10px; }
 }
 @media (max-width: 650px) {
-  #app .zte-overview-quick > .zte-live-card { min-height: 83px; padding: 9px; }
-  #app .zte-overview-quick .zte-live-icon { top: 8px; right: 8px; width: 24px; height: 24px; }
+  #app .zte-overview-quick .zte-live-card { padding: 7px 8px; gap: 4px; }
+  #app .zte-overview-quick .zte-live-icon { top: 5px; right: 6px; width: 21px; height: 21px; }
   #app .zte-overview-quick .zte-live-title { padding-inline-end: 23px; }
 }
-#app .zte-overview-quick > [data-live-card="processes"] {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  column-gap: clamp(8px, 1.2vw, 18px);
-}
-#app .zte-process-heading .zte-live-title { padding: 0; }
-#app .zte-process-heading .zte-live-icon {
-  position: static;
-  width: 20px;
-  height: 20px;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-}
-
 @media (min-width: 768px) {
   /* Reserve space for labels and let the readouts use the height assigned by the row. */
-  #app .zte-live-dashboard { --overview-ring-base: 68px; }
-  #app .zte-live-dashboard :is(.zte-chart-row, .zte-quota-grid, .zte-load-summary) {
+  #app .zte-live-dashboard { --overview-gap: 10px; --overview-ring-base: 60px; --overview-ring-max: 92px; }
+  #app .zte-overview-details { padding: 11px; }
+  #app .zte-overview-details .zte-live-card { padding: 9px 12px; gap: 6px; }
+  .zte-live-dashboard .zte-battery-readings { row-gap: 5px; }
+  .zte-live-dashboard .zte-live-reading { gap: 1px; }
+  .zte-live-dashboard .zte-resource-usage { row-gap: 2px; }
+  .zte-live-dashboard .zte-cpu-readings, .zte-live-dashboard .zte-core-grid { row-gap: 5px; }
+  .zte-live-dashboard .zte-overview-divider { padding-block-start: 6px; }
+  #app .zte-live-dashboard :is(.zte-chart-row, .zte-quota-grid) {
     --overview-ring-size: min(var(--overview-ring-column), max(var(--overview-ring-base), 100cqb - var(--overview-ring-labels)), var(--overview-ring-max, 116px));
     container-type: size;
     flex: 1 0 calc(var(--overview-ring-base) + var(--overview-ring-labels));
@@ -4370,22 +4407,13 @@ html:has(.zte-more-menu[open]) { overflow: hidden; }
     --overview-ring-labels: 72px;
     --overview-ring-column: calc((100cqi - 14px) / 2);
   }
-  #app .zte-live-dashboard .zte-load-summary {
-    --load-gap: clamp(4px, 1.3vw, 8px);
-    --overview-ring-base: 45px;
-    --overview-ring-labels: 18px;
-    --overview-ring-column: calc((100cqi - 2 * var(--load-gap)) / 3);
-    --overview-ring-max: 72px;
-    gap: var(--load-gap);
-  }
-  #app .zte-live-dashboard :is(.zte-chart-row, .zte-quota-grid, .zte-load-summary) .zte-gauge {
+  #app .zte-live-dashboard :is(.zte-chart-row, .zte-quota-grid) .zte-gauge {
     width: var(--overview-ring-size);
   }
   #app .zte-live-dashboard .zte-chart-row .zte-gauge > strong { font-size: clamp(14px, var(--overview-ring-size) * .25, 28px); }
   #app .zte-live-dashboard .zte-chart-row .zte-gauge[data-ring$="-temperature"] > strong {
     font-size: clamp(11px, var(--overview-ring-size) * .19, 22px);
   }
-  #app .zte-live-dashboard .zte-load-summary .zte-gauge > strong { font-size: clamp(9px, var(--overview-ring-size) * .24, 17px); }
   #app .zte-live-dashboard .zte-quota .zte-gauge > strong { font-size: clamp(12px, var(--overview-ring-size) * .20, 23px); }
   #app .zte-live-dashboard .zte-quota .zte-gauge[data-unlimited] > strong {
     font-size: clamp(20px, var(--overview-ring-size) * .4, 42px);
@@ -4432,11 +4460,6 @@ html:has(.zte-more-menu[open]) { overflow: hidden; }
     line-height: 1.3;
   }
   #app .zte-overview-quick [data-live-card="clients"] .zte-metric > strong { font-size: 26px; }
-  #app .zte-overview-quick .zte-load-summary { gap: 4px; }
-  #app .zte-overview-quick .zte-load-summary .zte-chart-metric { min-width: 0; }
-  #app .zte-overview-quick .zte-load-summary .zte-chart-metric > small { font-size: 10px; white-space: nowrap; }
-  #app .zte-overview-quick .zte-load-summary .zte-gauge { width: min(44px, 100%); }
-  #app .zte-overview-quick .zte-load-summary .zte-gauge > strong { font-size: 9px; }
 }
 @media (max-width: 420px) {
   #app .zte-console-header .brand { grid-template-columns: var(--brand-icon-size) minmax(0, auto); grid-template-areas: "logo name"; }
@@ -4544,3 +4567,36 @@ form > .zte-save-feedback { grid-column: 1 / -1; }
 .zte-sms-line-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
 .zte-sms-line-controls .zte-line-tabs { margin: 0; }
 .zte-external-device pre { max-inline-size: 100%; max-block-size: 22rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+#app :is(.icon-button, .close-button, .zte-dialog-close, .password-eye, .choice-heading > button,
+         [data-sms-reply], [data-overview-power], .page-heading .refresh, .page-heading .zte-page-more):focus-visible {
+  outline: none;
+}
+#app :is(.icon-button, .close-button, .zte-dialog-close, .password-eye, .choice-heading > button,
+         [data-sms-reply], [data-overview-power], .page-heading .refresh, .page-heading .zte-page-more):focus-visible > svg {
+  transform: scale(1.18);
+}
+
+#app .zte-wfc-card > .zte-sim-wfc {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  margin: 0;
+  background: transparent;
+}
+.zte-wfc-stages > section { container-type: inline-size; }
+@container (max-width: 255px) {
+  .zte-wfc-stages .zte-wfc-progress li { font-size: 11px; padding-inline: 1px; }
+  .zte-wfc-stages .zte-wfc-progress small { font-size: 11px; }
+}
+
+.zte-wfc-e911:not([hidden]) {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--surface-low);
+}
+.zte-wfc-e911[hidden], .zte-wfc-e911 a[hidden] { display: none; }
+.zte-wfc-e911 > .field-note { margin: 0; }
+.zte-wfc-e911 .advanced-actions { align-items: end; }

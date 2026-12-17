@@ -933,16 +933,14 @@ func (u *webUI) testZTEWFCTunnel(ctx context.Context, rawSlot string, registrati
 	if err != nil {
 		return nil, err
 	}
-	network := u.nativeWFCExternalNetwork()
-	if underlay != "external" {
-		dns, err := zteWiFiDNSServers(ctx, run)
-		if err != nil {
-			return nil, err
-		}
-		network = wfcEngineNetwork{Interface: "wlan0", DNS: dns}
-	}
+	source, network := u.resolveNativeWFCNetwork(ctx, underlay)
 	if network.Interface == "" {
 		return nil, fmt.Errorf("所选接入网络未就绪")
+	}
+	profile.underlay = source
+	profile.sipTransport, err = u.nativeWFCSIPTransport(key, nil)
+	if err != nil {
+		return nil, err
 	}
 	encoded, _ := json.Marshal(network)
 	profile.network = string(encoded)
@@ -989,6 +987,7 @@ func (u *webUI) testZTEWFCTunnel(ctx context.Context, rawSlot string, registrati
 		u.volte.mu.Unlock()
 	}
 	result["subscription"] = strconv.Itoa(subscription)
+	result["underlay"] = source
 	return result, nil
 }
 
@@ -1004,25 +1003,30 @@ func (u *webUI) probeCarrierEPDG(ctx context.Context, slot string, proxy wfcProx
 	ctx, cancel := context.WithTimeout(ctx, 27*time.Second)
 	defer cancel()
 	run := u.runner()
-	status, err := run(ctx, "/system/bin/cmd", "wifi", "status")
-	if err != nil || !strings.Contains(string(status), "Wifi is connected to ") || zteBindWiFi == nil {
-		return nil, fmt.Errorf("请先连接上联 Wi-Fi")
-	}
-	if _, err := zteWiFiCallingSubscription(ctx, run, current); err != nil {
+	_, row, err := zteWFCActiveSIM(ctx, run, current, "icc_id")
+	if err != nil || !zteICCID.MatchString(row["icc_id"]) {
 		return nil, fmt.Errorf("该卡槽的 SIM 或 Profile 未就绪")
+	}
+	preference, err := u.nativeWFCUnderlay(zteSIMKey(row["icc_id"]), nil)
+	if err != nil {
+		return nil, err
+	}
+	source, network := u.resolveNativeWFCNetwork(ctx, preference)
+	if network.Interface == "" || zteBindDevice == nil {
+		return nil, fmt.Errorf("所选接入网络未就绪")
 	}
 	operators, err := run(ctx, getpropPath, "gsm.sim.operator.numeric")
 	fields := strings.Split(strings.TrimSpace(string(operators)), ",")
 	if err != nil || len(fields) <= current || carrierEPDG(fields[current]) == "" {
 		return nil, fmt.Errorf("无法确认该 SIM 的运营商 ePDG")
 	}
-	host := carrierEPDG(fields[current])
-	servers, err := zteWiFiDNSServers(ctx, run)
+	dialer := zteNewWFCUnderlayDialer(network.DNS, network.Interface, zteBindDevice(network.Interface))
+	result, err := probeWFCEPDG(ctx, dialer, carrierEPDG(fields[current]), proxy)
 	if err != nil {
 		return nil, err
 	}
-	dialer := zteNewWiFiDialer(servers)
-	return probeWFCEPDG(ctx, dialer, host, proxy)
+	result["underlay"], result["interface"] = source, network.Interface
+	return result, nil
 }
 
 func probeWFCEPDG(ctx context.Context, dialer *net.Dialer, host string, proxy wfcProxy) (object, error) {

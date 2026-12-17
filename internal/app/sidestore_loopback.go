@@ -348,9 +348,12 @@ func (u *webUI) sideStoreRoute(ctx context.Context, input object) (object, error
 	if s.tunnel != nil {
 		packets, bytes = s.tunnel.packets.Load(), s.tunnel.bytes.Load()
 	}
-	return object{"enabled": s.enabled, "active": s.initialized && s.applied.iface != "" && s.fault == "",
-		"autoStart": s.config.AutoStart, "ip": s.config.IP.String(), "interface": s.applied.iface, "error": s.fault,
-		"packets": packets, "bytes": bytes}, nil
+	view := object{"enabled": s.enabled, "active": s.initialized && s.applied.iface != "" && s.fault == "",
+		"interface": s.applied.iface, "error": s.fault, "packets": packets, "bytes": bytes}
+	if stockText(input, "action") != "" || input["statusOnly"] != true {
+		view["autoStart"], view["ip"] = s.config.AutoStart, s.config.IP.String()
+	}
+	return view, nil
 }
 
 func (u *webUI) maintainSideStoreLoopback(ctx context.Context) {

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -24,42 +23,29 @@ func TestMissingWiFiCallingSampleDoesNotEraseCellularStatus(t *testing.T) {
 	}
 }
 
-func TestSampleProcessesRanksRSSAndUsesOnlyProcessNames(t *testing.T) {
+func TestOverviewCountsTrackedConnections(t *testing.T) {
 	root := t.TempDir()
-	for _, process := range []struct {
-		pid     int
-		statm   string
-		cmdline string
-	}{
-		{4, "9000 4 1", "/usr/bin/low\x00"},
-		{5, "40 2 1", "/usr/bin/lower\x00"},
-		{21, "400 250 10", "/system/bin/first\x00--secret=not-a-name\x00"},
-		{22, "400 250 10", "com.example.android:secondary\x00--hidden\x00"},
-		{101, "300 40 10", ""},
-		{200, "1200 30 10", "/system/bin/fourth\x00"},
-		{201, "200 25 10", "/system/bin/fifth\x00"},
-		{202, "0 0 0", ""},
-		{203, "", ""},
-	} {
-		dir := filepath.Join(root, fmt.Sprint(process.pid))
-		if err := os.Mkdir(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		for name, data := range map[string]string{"statm": process.statm, "cmdline": process.cmdline, "comm": "fallback\n"} {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if err := os.Mkdir(filepath.Join(root, "sys"), 0700); err != nil {
+	path := filepath.Join(root, "nf_conntrack")
+	data := "ipv4     2 tcp      6 128 ESTABLISHED src=192.0.2.1\n" +
+		"ipv6    10 tcp      6 16 TIME_WAIT src=2001:db8::1\n" +
+		"ipv6    10 udp     17 75 src=2001:db8::2\n" +
+		"ipv4     2 icmp     1 16 src=192.0.2.3\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	const page = 16 << 10
-	want := []processUsage{{21, "first", 250 * page}, {22, "android", 250 * page},
-		{101, "fallback", 40 * page}, {200, "fourth", 30 * page}, {201, "fifth", 25 * page}}
-	got := sampleProcesses(root, page)
-	if got == nil || got.Count != 9 || !slices.Equal(got.Top, want) {
-		t.Fatalf("unexpected process snapshot: %+v", got)
+	if got := readConnectionCounts(path); got == nil || *got != (connectionCounts{Total: 4, TCP: 2, UDP: 1, IPv6: 2}) {
+		t.Fatalf("unexpected connections: %+v", got)
+	}
+	if got := readConnectionCounts(filepath.Join(root, "missing")); got != nil {
+		t.Fatalf("unavailable counts reported as known: %+v", got)
+	}
+	for _, dir := range []string{"11", "52", "sys"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if count := readProcessCount(root); count == nil || *count != 2 {
+		t.Fatalf("unexpected process count: %v", count)
 	}
 }
 
@@ -236,8 +222,8 @@ func TestZTEOverviewReturnsQoSAsSoonAsModemResponds(t *testing.T) {
 		networkRates:    networkRateMonitor{lastSample: now},
 		mobileRadioData: mobileRadioCache{qosBusy: true, qosKey: "NR/0"},
 	}
-	if view := u.zteLiveStatus(t.Context(), ""); view["qosRefreshing"] != true || view["refreshing"] != false {
-		t.Fatalf("overview did not distinguish the pending modem sample: %v", view)
+	if view := u.zteLiveStatus(t.Context(), ""); view["qosRefreshing"] != true || view["countersRefreshing"] != true || view["refreshing"] != false {
+		t.Fatalf("overview did not distinguish the pending modem and counter samples: %v", view)
 	}
 	u.mobileRadioData.qos = []object{{"kind": "5QI", "value": 9, "apn": "internet", "ambrDownKbps": uint64(4000000)}}
 	u.mobileRadioData.qosAt, u.mobileRadioData.qosNext, u.mobileRadioData.qosBusy = now, now.Add(time.Minute), false

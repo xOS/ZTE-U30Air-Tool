@@ -391,3 +391,19 @@ func TestZTEESIMRecoveryTracksOnlyManagedSlots(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeWFCAutoReportsTheActualExtensionRoute(t *testing.T) {
+	profile := wfcSMSProfile{slot: 0, subscription: 7, key: "active", underlay: "external"}
+	u := webUI{wfcSMS: zteWFCSMS{profile: profile, state: "ready", underlay: "external",
+		process: &wfcSMSProcess{profile: profile, live: wfcSMSLive{heartbeat: time.Now(), tunnel: true}}}}
+	state := object{"slot": 0, "subscription": "7", "active": true, "enabled": true, "underlay": "auto", "wifiConnected": false}
+	got := u.withLiveWFCSMS(state)
+	if got["underlay"] != "auto" || got["activeUnderlay"] != "external" ||
+		got["underlayAvailable"] != true || got["state"] != "ready" || nested(got, "wifiSMS.registered") != true {
+		t.Fatalf("the extension was masked by the inactive Wi-Fi link: %+v", got)
+	}
+	state["underlay"] = "wifi"
+	if got := u.withLiveWFCSMS(state); got["activeUnderlay"] != nil || got["wifiSMS"] != nil {
+		t.Fatalf("the old extension session leaked into a new explicit Wi-Fi choice: %+v", got)
+	}
+}

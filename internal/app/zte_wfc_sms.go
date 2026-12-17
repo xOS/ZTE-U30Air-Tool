@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,6 +60,7 @@ type wfcSMSLive struct {
 
 type wfcSMSProcess struct {
 	onCall  func(json.RawMessage)
+	onSMS   func()
 	onStop  func()
 	profile wfcSMSProfile
 	in      io.WriteCloser
@@ -122,29 +124,39 @@ func (u *webUI) runWFCSMS(ctx context.Context) {
 }
 
 func (u *webUI) nativeWFCUnderlay(profile string, input object) (string, error) {
-	path := u.simDataPath + ".wfc-underlays"
+	return u.nativeWFCChoice(profile, ".wfc-underlays", "underlay", "接入网络", input, "auto", "wifi", "external")
+}
+
+func (u *webUI) nativeWFCSIPTransport(profile string, input object) (string, error) {
+	return u.nativeWFCChoice(profile, ".wfc-sip-transports", "sipTransport", "IMS 信令协议", input, "tcp", "udp")
+}
+
+func (u *webUI) nativeWFCChoice(profile, suffix, field, label string, input object, values ...string) (string, error) {
+	path := u.simDataPath + suffix
 	settings := map[string]string{}
 	if err := statefile.ReadJSON(path, &settings); err != nil {
-		return "", fmt.Errorf("无法读取主设备的接入网络设置")
+		return "", fmt.Errorf("无法读取主设备的%s设置", label)
 	}
 	if settings == nil {
 		settings = map[string]string{}
 	}
 	value := settings[profile]
-	if v, exists := input["underlay"]; exists {
-		requested, ok := v.(string)
-		if !ok || (requested != "wifi" && requested != "external") {
-			return "", fmt.Errorf("无效的接入网络")
+	if raw, exists := input[field]; exists {
+		requested, ok := raw.(string)
+		if !ok || !slices.Contains(values, requested) {
+			return "", fmt.Errorf("无效的%s", label)
 		}
-		settings[profile] = requested
-		if err := statefile.SaveJSON(path, settings); err != nil {
-			return "", fmt.Errorf("无法保存主设备的接入网络设置")
+		if requested != value {
+			settings[profile] = requested
+			if err := statefile.SaveJSON(path, settings); err != nil {
+				return "", fmt.Errorf("无法保存主设备的%s设置", label)
+			}
+			u.wfcSMS.refresh()
 		}
 		value = requested
-		u.wfcSMS.refresh()
 	}
-	if value != "external" {
-		value = "wifi"
+	if !slices.Contains(values, value) {
+		value = values[0]
 	}
 	return value, nil
 }
@@ -161,6 +173,33 @@ func (u *webUI) nativeWFCExternalNetwork() wfcEngineNetwork {
 		dns = []string{link.gateway.String()}
 	}
 	return wfcEngineNetwork{Interface: link.iface, LocalIP: link.address.Addr().String(), DNS: dns}
+}
+
+// Auto uses the same Wi-Fi preference as the extension. The other route
+// available to the built-in SIM is a connected extension, not its own data.
+func (u *webUI) resolveNativeWFCNetwork(ctx context.Context, preference string) (string, wfcEngineNetwork) {
+	run := u.runner()
+	if preference == "auto" {
+		if links, err := readExternalWFCUnderlays(ctx, run); err == nil && links["wifi"].iface != "" {
+			return "wifi", links["wifi"].engineNetwork()
+		}
+	}
+	if preference == "auto" || preference == "external" {
+		if network := u.nativeWFCExternalNetwork(); network.Interface != "" {
+			return "external", network
+		}
+		if preference == "external" {
+			return "", wfcEngineNetwork{}
+		}
+	}
+	// Leave Wi-Fi usable on networks where Android's Internet check is blocked.
+	if status, err := run(ctx, "/system/bin/cmd", "wifi", "status"); err == nil &&
+		strings.Contains(string(status), "Wifi is connected to ") {
+		if dns, err := zteWiFiDNSServers(ctx, run); err == nil {
+			return "wifi", wfcEngineNetwork{Interface: "wlan0", DNS: dns}
+		}
+	}
+	return "", wfcEngineNetwork{}
 }
 
 func (u *webUI) readWFCSMSProfile(ctx context.Context, policy map[string]bool) (wfcSMSProfile, string) {
@@ -181,7 +220,11 @@ func (u *webUI) readWFCSMSProfile(ctx context.Context, policy map[string]bool) (
 		return wfcSMSProfile{}, "off"
 	}
 	profile := wfcSMSProfile{slot: slot, subscription: subscription, key: key, country: row["iso_country_code"]}
-	underlay, err := u.nativeWFCUnderlay(key, object{})
+	underlay, err := u.nativeWFCUnderlay(key, nil)
+	if err != nil {
+		return profile, "unavailable"
+	}
+	profile.sipTransport, err = u.nativeWFCSIPTransport(key, nil)
 	if err != nil {
 		return profile, "unavailable"
 	}
@@ -200,25 +243,12 @@ func (u *webUI) readWFCSMSProfile(ctx context.Context, policy map[string]bool) (
 		}
 		profile.proxy = proxy
 	}
-	profile.underlay = underlay
-	if underlay == "external" {
-		network := u.nativeWFCExternalNetwork()
-		if network.Interface == "" {
-			return profile, "waiting-network"
-		}
-		raw, _ := json.Marshal(network)
-		profile.network = string(raw)
-		return profile, "connecting"
+	source, network := u.resolveNativeWFCNetwork(ctx, underlay)
+	if network.Interface == "" {
+		return profile, "waiting-network"
 	}
-	wifi, err := run(ctx, "/system/bin/cmd", "wifi", "status")
-	if err != nil || !strings.Contains(string(wifi), "Wifi is connected to ") {
-		return profile, "wifi-required"
-	}
-	dns, err := zteWiFiDNSServers(ctx, run)
-	if err != nil {
-		return profile, "wifi-required"
-	}
-	raw, _ := json.Marshal(wfcEngineNetwork{Interface: "wlan0", DNS: dns})
+	profile.underlay = source
+	raw, _ := json.Marshal(network)
 	profile.network = string(raw)
 	return profile, "connecting"
 }
@@ -320,6 +350,7 @@ func (s *zteWFCSMS) reconcile(parent context.Context, u *webUI) bool {
 	}
 	s.mu.Lock()
 	session := time.Now().UnixNano()
+	process.onSMS = u.app.wakeForwarding
 	process.onCall = func(raw json.RawMessage) {
 		if err := u.storeLineIMSCall("internal", "internal", "U30 Air", "internal", profile.key, session, raw); err != nil {
 			log.Print("本机 IMS 通话记录保存失败")
@@ -565,6 +596,9 @@ func (s *zteWFCSMS) readEvents(p *wfcSMSProcess) {
 		if event.Kind == "native-call" && p.onCall != nil {
 			p.onCall(event.Call)
 			continue
+		}
+		if event.Kind == "received" && p.onSMS != nil {
+			p.onSMS()
 		}
 		s.mu.Lock()
 		if s.process == p {

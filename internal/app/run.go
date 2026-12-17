@@ -226,10 +226,12 @@ func Run() {
 	go a.worker(smsCtx, dbwatch.Watch(smsCtx, a.db.Path))
 	var externalWorkers sync.WaitGroup
 	if zteB14 {
-		ui.externalComms.wake = make(chan struct{}, 1)
+		ui.externalComms.callWake = make(chan struct{}, 1)
+		ui.externalComms.smsWake = make(chan struct{}, 1)
 		ui.finishExternalIMSCalls(0)
 		externalWorkers.Go(func() { ui.externalCommunicationWorker(smsCtx) })
-		externalWorkers.Go(func() { ui.externalNoticeWorker(smsCtx) })
+		externalWorkers.Go(func() { ui.externalNoticeWorker(smsCtx, false) })
+		externalWorkers.Go(func() { ui.externalNoticeWorker(smsCtx, true) })
 	}
 	var powerWorker sync.WaitGroup
 	if runtime.GOOS == "android" {
