@@ -995,12 +995,12 @@ html[data-ios16] .sms-actions > .button { position: relative; flex: 1 1 0%; min-
   text-align: center;
 }
 .zte-uptime-days {
-  display: block;
-  margin-block-end: 2px;
   color: var(--muted);
   font-size: clamp(11px, 6cqi, 13px);
   font-weight: 630;
   line-height: 1.2;
+  text-align: center;
+  white-space: nowrap;
 }
 .zte-uptime-days:empty { display: none; }
 .zte-overview-power {
@@ -4121,6 +4121,12 @@ html:has(.zte-more-menu[open]) { overflow: hidden; }
   font-weight: 700;
 }
 #app .zte-overview-summary .zte-live-title { color: var(--ink); }
+#app .zte-overview-summary .zte-uptime-card > .zte-live-title {
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr) auto minmax(0, 1fr);
+  gap: 0;
+  padding-inline-end: 0;
+}
 #app .zte-overview-quick .zte-live-icon {
   position: absolute;
   inset-block-start: 7px;

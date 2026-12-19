@@ -1411,8 +1411,9 @@ function uptimeCard() {
   const duration = '<strong class="zte-uptime" data-reading="uptime">—</strong>';
   if (!zte) return liveCard('hardware', 'uptime', '设备运行', duration);
   return '<section class="panel zte-live-card zte-uptime-card" data-live-card="uptime">' +
-    '<span class="zte-live-title">' + liveCardTitle('uptime', '设备运行') + '</span>' +
-    '<div class="zte-uptime-main"><span class="zte-uptime-days" data-reading="uptimeDays"></span>' +
+    '<span class="zte-live-title">' + liveCardTitle('uptime', '<span>设备运行</span>') +
+    '<span class="zte-uptime-days" data-reading="uptimeDays"></span></span>' +
+    '<div class="zte-uptime-main">' +
     '<div class="zte-overview-power" role="group" aria-label="设备电源">' +
     '<button type="button" class="zte-uptime-link" data-jump="hardware" title="查看设备运行详情">' + duration + '</button>' +
     '<button type="button" data-overview-power="reboot" aria-label="重启设备" title="重启设备">' + glyph('device-restart') + '</button>' +
