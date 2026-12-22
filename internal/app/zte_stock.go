@@ -41,6 +41,7 @@ type zteAPI struct {
 	dailyQuotaPath string
 	aclLabelsPath  string
 	settingsDB     string
+	standby        *zteStandbyControl
 	prepareHotspot func(context.Context) error
 	hotspotSaved   func(zteRelayCredentials)
 }

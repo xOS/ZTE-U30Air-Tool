@@ -381,11 +381,17 @@ func (z *zteAPI) readWiFiDetails(ctx context.Context) (object, error) {
 			view["isolate"] = isolated
 		}
 	}
-	if settings, err := z.read(ctx, "sleep_sysIdleTimeToSleep"); err == nil {
-		if period := stockText(settings, "sleep_sysIdleTimeToSleep"); period == "-1" {
+	if s := z.standby; s != nil && s.resume != nil {
+		view["standby"] = s.resume.minutes()
+		view["standbyPaused"] = s.applied
+	} else if settings, err := z.read(ctx, zteStandbyField); err == nil {
+		if period := stockText(settings, zteStandbyField); period == "-1" {
 			view["standby"] = "0"
 		} else if period != "" {
 			view["standby"] = period
+		}
+		if z.standby != nil {
+			view["standbyPaused"] = z.standby.applied
 		}
 	}
 	return view, nil

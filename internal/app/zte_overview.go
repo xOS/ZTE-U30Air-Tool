@@ -207,6 +207,16 @@ func (u *webUI) refreshZTEOverview(ctx context.Context, password string) {
 				for _, key := range []string{"serving", "cells", "band", "bandwidth", "mode", "nativeNeighbors"} {
 					radio[key] = current[key]
 				}
+				if cellular := asObject(network["cellular"]); cellular["state"] == "connected" {
+					switch rat := stockText(asObject(current["serving"]), "rat"); {
+					case current["mode"] == "5G NSA":
+						cellular["network"] = "5G NSA"
+					case rat == "NR":
+						cellular["network"] = "5G SA"
+					case rat == "LTE":
+						cellular["network"] = "4G"
+					}
+				}
 				network["signal"] = zteOverviewSignal(registered, factoryRadio)
 			}
 		}

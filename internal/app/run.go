@@ -120,6 +120,12 @@ func Run() {
 	a.client.Transport = externalHTTPRouter{ui: ui, defaultTransport: a.client.Transport}
 	if zteB14 && stockURL == "http://127.0.0.1:8080" {
 		ui.stock.zte.settingsDB = "/data/user/0/com.zte.web/databases/web_settings.db"
+		standby := &zteStandbyControl{path: filepath.Join(*dir, "hotspot-standby.json"), run: ui.runner()}
+		if err := statefile.ReadJSON(standby.path, &standby.resume); err != nil {
+			log.Printf("无法载入热点休眠策略: %v", err)
+		} else {
+			ui.stock.zte.standby = standby
+		}
 		ui.stock.zte.localGateway = hotspotGateway
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if err := allowZTEStockLocal(ctx, ui.runner()); err != nil {
@@ -212,6 +218,7 @@ func Run() {
 		wfcSMSWorker.Go(func() { ui.runWFCSMS(smsCtx) })
 		go ui.recoverZTEESIMAtBoot(smsCtx)
 		go ui.keepZTEWiredADB(smsCtx)
+		go ui.observeRadioFallback(smsCtx)
 		// The vendor's late boot services can restore their own TCP defaults.
 		go func() {
 			timer := time.NewTimer(12 * time.Second)
@@ -240,6 +247,9 @@ func Run() {
 		go ui.ota.run(smsCtx, ui.runner())
 		go ui.rebootSchedule.run(smsCtx, ui.runner())
 		powerWorker.Go(func() { ui.powerSaving.run(smsCtx) })
+		if ui.stock.zte.standby != nil {
+			powerWorker.Go(func() { ui.stock.zte.keepExternalPowerAwake(smsCtx) })
+		}
 		go ui.preloadInternetAPNs(smsCtx)
 		go ui.runQuotaGuard(smsCtx)
 		go ui.keepZTESIMData(smsCtx, filepath.Join(*dir, "quota-alert.json"))

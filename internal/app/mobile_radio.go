@@ -2,6 +2,10 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"log"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -186,17 +190,13 @@ func (u *webUI) liveInternetQoS(ctx context.Context, raw, cellular, radio object
 		return nil, false
 	}
 	rat := stockText(asObject(radio["serving"]), "rat")
-	switch stockText(cellular, "network") {
-	case "5G SA":
-		rat = "NR"
-	case "5G", "5G NSA":
-		if rat != "LTE" {
+	if rat == "" {
+		switch stockText(cellular, "network") {
+		case "5G SA", "5G":
 			rat = "NR"
+		case "4G", "5G NSA":
+			rat = "LTE"
 		}
-	case "4G":
-		rat = "LTE"
-	default:
-		return nil, false
 	}
 	slot := stockText(raw, "simselect")
 	if slot != "0" && slot != "1" {
@@ -205,6 +205,91 @@ func (u *webUI) liveInternetQoS(ctx context.Context, raw, cellular, radio object
 	qos, busy := u.cachedMobileQoS(ctx, rat, slot)
 	internet := internetQoS(raw, qos, rat)
 	return internet, busy && (internet == nil || (internet["ambrDownKbps"] == nil && internet["ambrUpKbps"] == nil))
+}
+
+var androidMobileAPN = regexp.MustCompile(`\bMOBILE\[[^\]]+\] CONNECTED extra: ([a-zA-Z0-9._-]+)\b`)
+
+func activeAndroidInternetAPN(dump string) string {
+	var apn string
+	for line := range strings.SplitSeq(dump, "\n") {
+		if !strings.Contains(line, "NetworkAgentInfo{") ||
+			!strings.Contains(line, "Transports: CELLULAR") {
+			continue
+		}
+		_, caps, _ := strings.Cut(line, "Capabilities: ")
+		caps, _, _ = strings.Cut(caps, " ")
+		if !slices.Contains(strings.Split(caps, "&"), "INTERNET") {
+			continue
+		}
+		match := androidMobileAPN.FindStringSubmatch(line)
+		if len(match) != 2 {
+			continue
+		}
+		if apn != "" && !strings.EqualFold(apn, match[1]) {
+			return ""
+		}
+		apn = match[1]
+	}
+	return apn
+}
+
+// Capture the modem state before a reboot can discard Android's radio log.
+// Observe only, and log only changes so prolonged use does not grow the log.
+func (u *webUI) observeRadioFallback(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	run := u.runner()
+	var lastType, lastObservation string
+	var next time.Time
+	for ctx.Err() == nil {
+		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		raw, err := run(probe, getpropPath, "gsm.network.type")
+		mode := strings.TrimSpace(string(raw))
+		if err == nil && mode != "" && !u.esimChanging.Load() && (mode != lastType || time.Now().After(next)) {
+			slot := strconv.Itoa(int(u.stock.zte.slot.Load()))
+			dataSetting := "未知"
+			if data, err := readQuotaMobileData(probe, run); err == nil {
+				dataSetting = strconv.FormatBool(data.enabled)
+				output, err := run(probe, "/system/bin/content", "query", "--uri", "content://telephony/siminfo",
+					"--projection", "sim_id", "--where", "_id="+strconv.Itoa(data.subID))
+				if rows := contentRows(string(output), []string{"sim_id"}); err == nil && len(rows) == 1 &&
+					(rows[0]["sim_id"] == "0" || rows[0]["sim_id"] == "1") {
+					slot = rows[0]["sim_id"]
+				}
+			}
+			registry := u.registry.sample(probe, slot)
+			cell := asObject(registry["serving"])
+			rat := stockText(cell, "rat")
+			apn := ""
+			var qos object
+			if rat == "LTE" || rat == "NR" {
+				if dump, err := run(probe, "/system/bin/dumpsys", "connectivity"); err == nil {
+					apn = activeAndroidInternetAPN(string(dump))
+				}
+				if apn != "" {
+					qos = internetQoS(object{"c_apn": apn}, u.zteModemQoS(probe, rat, slot), rat)
+				}
+			}
+			observation := fmt.Sprintf("卡槽=%s 移动数据=%s 制式=%s 驻网=%s %s 频段=%v PCI=%v ARFCN=%v APN=%q QoS=%v AMBR下行=%v 上行=%v kbps %s",
+				slot, dataSetting, mode, rat, stockText(registry, "mode"), cell["band"], cell["pci"], cell["channel"],
+				apn, qos["value"], qos["ambrDownKbps"], qos["ambrUpKbps"], stockText(registry, "registrationError"))
+			if observation != lastObservation {
+				signal := zteOverviewSignal(registry, nil)
+				log.Printf("蜂窝诊断 %s RSRP=%v SINR=%v", observation, signal["rsrp"], signal["sinr"])
+				lastObservation = observation
+			}
+			lastType = mode
+			next = time.Now().Add(time.Minute)
+			if apn != "" && qos == nil {
+				next = time.Now().Add(15 * time.Second)
+			}
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
 }
 
 func (u *webUI) refreshMobileRadio(ctx context.Context, password string) {

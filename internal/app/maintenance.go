@@ -153,7 +153,9 @@ func (z *zteAPI) deviceSettings(ctx context.Context, password string, input obje
 		return nil, err
 	}
 	standby := stockText(raw, "sleep_sysIdleTimeToSleep")
-	if standby == "-1" {
+	if z.standby != nil && z.standby.resume != nil {
+		standby = z.standby.resume.minutes()
+	} else if standby == "-1" {
 		standby = "0"
 	}
 	return object{"model": "ZTE U30 Air", "performance": stockText(raw, "performance_mode"),

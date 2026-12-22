@@ -188,7 +188,18 @@ func (z *zteAPI) setStandby(ctx context.Context, period string) (object, error) 
 	if !slices.Contains([]string{"-1", "5", "10", "20", "30", "60", "120"}, period) {
 		return nil, fmt.Errorf("B14 热点休眠可选 0、5、10、20、30、60 或 120 分钟")
 	}
-	const field = "sleep_sysIdleTimeToSleep"
+	if z.standby != nil {
+		minutes, _ := strconv.ParseInt(period, 10, 64)
+		powered, known := batteryStatus()["powerConnected"].(bool)
+		if !known {
+			powered = z.standby.applied || z.standby.resume != nil
+		}
+		if err := z.standby.apply(ctx, powered, &zteHotspotTimeout{Enabled: minutes > 0, Millis: max(0, minutes) * 60000}); err != nil {
+			return nil, err
+		}
+		return object{"code": 200, "standbyPaused": powered}, nil
+	}
+	const field = zteStandbyField
 	reply, err := z.write(ctx, "SET_WIFI_SLEEP_INFO", url.Values{field: {period}})
 	if err != nil {
 		return nil, err

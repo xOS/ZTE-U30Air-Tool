@@ -1980,6 +1980,7 @@ function tip(parent, text) {
   paragraph.className = 'hint';
   paragraph.textContent = text;
   parent.append(paragraph);
+  return paragraph;
 }
 
 function bindControls(details, group) {
@@ -5462,14 +5463,21 @@ function mountZTEWiFiDetails(page, state) {
     standby.append(...[0,5,10,20,30,60,120].map(value => new Option(value === 0 ? '始终开启' : value + ' 分钟', value)));
     const {feedback} = controls(content, [field('无设备连接时休眠', themedSelect(standby,'选择休眠时间'))], async () => {
       if (!standby.value) throw new Error('未能读取原厂休眠时间');
-      await post('stock/set', {cmd:107,no_conn_dormancy:standby.value});
+      const saved = await (await post('stock/set', {cmd:107,no_conn_dormancy:standby.value})).json();
+      updatePowerHint(saved);
     });
     content.append(feedback);
-    tip(content, 'B14 未提供独立的信号功率设置。');
+    const powerHint = tip(content, '外部供电时暂停热点休眠，恢复电池供电后按此设置执行。');
+    function updatePowerHint(data) {
+      setText(powerHint, data.standbyPaused === true
+        ? '外部供电中，热点休眠已暂停。'
+        : '外部供电时暂停热点休眠，恢复电池供电后按此设置执行。');
+    }
     return data => {
       syncValue(standby, data.standby);
       standby.disabled = data.standby == null || data.standby === '';
       syncPickers.get(standby)?.();
+      updatePowerHint(data);
     };
   });
 }
