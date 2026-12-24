@@ -39,32 +39,38 @@ mkdir -p "$package/bin"
 for path in META-INF web licenses system module.prop device.sh customize.sh service.sh post-fs-data.sh uninstall.sh README.md; do
   cp -pR "$root/module/$path" "$package/$path"
 done
-if [ "${ZTE_OFFLINE:-0}" = 1 ]; then
-  for binary in openlist tailscale tailscaled; do
-    if [ ! -s "$root/module/bin/$binary" ]; then
-      printf 'Offline build requires module/bin/%s\n' "$binary" >&2
-      exit 1
-    fi
-    cp -p "$root/module/bin/$binary" "$package/bin/$binary"
-  done
-  if [ -f "$root/module/bin/core-bundle.json" ]; then
-    cp -p "$root/module/bin/core-bundle.json" "$package/bin/core-bundle.json"
-  fi
+if [ -n "${ZTE_REFERENCE_ZIP:-}" ]; then
+  : "${ZTE_REFERENCE_SHA256:?Set ZTE_REFERENCE_SHA256 to the published archive SHA-256}"
+  python3 "$root/scripts/release-module.py" --reuse-release-cores \
+    "$ZTE_REFERENCE_ZIP" "$ZTE_REFERENCE_SHA256" "$package"
 else
-  # Always resolve the official stable versions for this build.
-  (cd "$root" && go run ./cmd/zte-core-assets "$package/bin")
-fi
-if [ -f "$root/module/bin/lpac" ]; then
-  cp -p "$root/module/bin/lpac" "$package/bin/lpac"
-fi
-if [ ! -s "$package/bin/lpac" ]; then
-  printf '%s\n' 'Build the LPAC core first with sh scripts/build-lpac.sh' >&2
-  exit 1
-fi
+  if [ "${ZTE_OFFLINE:-0}" = 1 ]; then
+    for binary in openlist tailscale tailscaled; do
+      if [ ! -s "$root/module/bin/$binary" ]; then
+        printf 'Offline build requires module/bin/%s\n' "$binary" >&2
+        exit 1
+      fi
+      cp -p "$root/module/bin/$binary" "$package/bin/$binary"
+    done
+    if [ -f "$root/module/bin/core-bundle.json" ]; then
+      cp -p "$root/module/bin/core-bundle.json" "$package/bin/core-bundle.json"
+    fi
+  else
+    # Always resolve the official stable versions for this build.
+    (cd "$root" && go run ./cmd/zte-core-assets "$package/bin")
+  fi
+  if [ -f "$root/module/bin/lpac" ]; then
+    cp -p "$root/module/bin/lpac" "$package/bin/lpac"
+  fi
+  if [ ! -s "$package/bin/lpac" ]; then
+    printf '%s\n' 'Build the LPAC core first with sh scripts/build-lpac.sh' >&2
+    exit 1
+  fi
 
-cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/zte-u30air-tool
-mkdir -p "$cache"
-sh "$root/scripts/build-ims-sms.sh" "$root/internal/app/platform/zte-wfc/engine" "$work" "$package" "$cache"
+  cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/zte-u30air-tool
+  mkdir -p "$cache"
+  sh "$root/scripts/build-ims-sms.sh" "$root/internal/app/platform/zte-wfc/engine" "$work" "$package" "$cache"
+fi
 
 cd "$root"
 version_flags="-X local/zte-u30air-tool/internal/app.compiledModuleVersion=$version -X local/zte-u30air-tool/internal/app.compiledModuleVersionCode=$version_code"

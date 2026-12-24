@@ -4,14 +4,59 @@
 import hashlib
 import json
 import re
+import shutil
+import stat
 import sys
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+
+def module_properties(data: bytes) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in data.decode().splitlines())
+
+
+def reuse_release_cores(archive: Path, digest: str, package: Path) -> None:
+    """Copy the exact dependency inputs for a same-version local rebuild."""
+    core_files = {
+        "bin/core-bundle.json", "bin/lpac", "bin/openlist",
+        "bin/tailscale", "bin/tailscaled", "bin/zte-ims-sms",
+    }
+    ims_sources = "licenses/ims-sms-source/"
+    with archive.open("rb") as payload, zipfile.ZipFile(payload) as source:
+        payload.seek(0)
+        if hashlib.file_digest(payload, "sha256").hexdigest() != digest.lower():
+            raise ValueError("Reference release SHA-256 does not match")
+
+        props = module_properties(source.read("module.prop"))
+        local = module_properties((package / "module.prop").read_bytes())
+        if any(props.get(key) != local.get(key) for key in ("id", "version", "versionCode")):
+            raise ValueError("Reference release must match this checkout's module ID and version")
+        files = [info for info in source.infolist() if not info.is_dir() and (
+            info.filename in core_files or info.filename.startswith(ims_sources)
+        )]
+        names = {info.filename for info in files}
+        if len(names) != len(files) or not core_files.issubset(names) or ims_sources + "ims-go.tar.gz" not in names:
+            raise ValueError("Missing or duplicate core files in reference release")
+        if sum(info.file_size for info in files) > 512 * 1024**2:
+            raise ValueError("Reference cores exceed the unpacked size limit")
+        for info in files:
+            name = PurePosixPath(info.filename)
+            mode = info.external_attr >> 16
+            if (
+                name.is_absolute() or ".." in name.parts or name.as_posix() != info.filename
+                or "\\" in info.filename or not stat.S_ISREG(mode) or info.file_size == 0
+            ):
+                raise ValueError(f"Invalid reference file {info.filename!r}")
+            destination = package / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with source.open(info) as content, destination.open("xb") as output:
+                shutil.copyfileobj(content, output, length=1024**2)
+            destination.chmod(mode & 0o777)
 
 
 def prepare_release(archive: Path, tag: str):
     with zipfile.ZipFile(archive) as package:
-        props = dict(line.split("=", 1) for line in package.read("module.prop").decode().splitlines())
+        props = module_properties(package.read("module.prop"))
 
     version = props["version"]
     module = props["id"]
@@ -52,4 +97,7 @@ def prepare_release(archive: Path, tag: str):
 
 
 if __name__ == "__main__":
-    prepare_release(Path(sys.argv[1]), sys.argv[2])
+    if sys.argv[1] == "--reuse-release-cores":
+        reuse_release_cores(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))
+    else:
+        prepare_release(Path(sys.argv[1]), sys.argv[2])

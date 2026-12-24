@@ -403,18 +403,9 @@ h3 { font-size: 13px; font-weight: 650; }
 #app .sms-full { -webkit-tap-highlight-color: transparent; }
 #app details > summary:focus,
 #app .sms-full:focus { outline: none; }
-#app details > summary:focus-visible {
-  outline: 2px solid var(--action-accent);
-  outline-offset: -2px;
-  border-radius: inherit;
-}
-#app .sms-card > details > summary:focus-visible { outline: none; }
-#app .sms-card > details > summary:focus-visible .sms-expand {
-  color: var(--primary);
-  text-decoration: underline;
-  text-underline-offset: .2em;
-}
-.sms-card > details > .sms-full:focus-visible { box-shadow: inset 2px 0 var(--action-accent); }
+#app details > summary:focus-visible,
+#app .sms-card > details > summary:focus-visible .sms-expand,
+#app .sms-full:focus-visible { color: var(--primary); }
 .button, .pill, .segment { border-radius: 999px; }
 .button, .text-button { min-height: 44px; }
 .sms-total { display: flex; align-items: center; gap: 6px 8px; font-size: 12px; margin: 0px; flex-wrap: wrap; }
@@ -2481,6 +2472,39 @@ aside > #zte-wifi-qr {
 .zte-compact-controls > .field-note { flex: 1 1 116px; }
 .zte-compact-controls > output { max-inline-size: 100%; }
 .zte-compact-controls + .hint { margin-block-start: 5px; }
+#app #zte-module-update .zte-module-update-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-block: 8px;
+}
+#app #zte-module-update .zte-module-update-controls > .field {
+  display: flex;
+  flex: 0 1 11rem;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+  margin: 0;
+}
+#app #zte-module-update .zte-module-update-controls > .field > span {
+  flex: none;
+  margin: 0;
+  white-space: nowrap;
+}
+#app #zte-module-update .zte-module-update-controls .zte-picker { flex: 1; min-inline-size: 0; }
+#app #zte-module-update .zte-module-update-controls .select-trigger { inline-size: 100%; }
+#app #zte-module-update .zte-module-update-controls > .advanced-actions { gap: 8px; margin: 0; }
+#app #zte-module-update .zte-module-update-controls .advanced-actions > .button {
+  block-size: var(--control-height);
+  min-block-size: var(--control-height);
+  min-inline-size: 0;
+  white-space: nowrap;
+}
+#app #zte-module-update .advanced-content > output:not(:empty) {
+  display: block;
+  margin-block-end: 8px;
+}
 .zte-inline-picker > span {
   position: absolute;
   inline-size: 1px;
@@ -2877,6 +2901,7 @@ aside > #zte-wifi-qr {
 .zte-confirm-dialog::backdrop { background: rgb(26 32 40 / .16); }
 .zte-confirm-dialog header { margin: 0; padding: 0; }
 .zte-confirm-dialog header h2 { margin: 0; font-size: 14px; font-weight: 650; line-height: 1.4; color: inherit; }
+.zte-confirm-dialog header h2:focus { outline: none; }
 .zte-confirm-dialog header h2::before {
   content: "";
   display: inline-block;
@@ -2897,8 +2922,7 @@ aside > #zte-wifi-qr {
 .zte-confirm-actions .button.primary { background: var(--action-accent); color: #fff; }
 .zte-confirm-actions .button:focus-visible {
   outline: none;
-  text-decoration: underline;
-  text-underline-offset: .2em;
+  filter: brightness(.78);
 }
 .zte-euicc-directory {
   container-type: inline-size;

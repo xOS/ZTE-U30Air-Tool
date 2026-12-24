@@ -1767,6 +1767,8 @@ function confirmAction(message, facts = []) {
   dialog.setAttribute('aria-describedby','zte-confirm-detail');
   const header=document.createElement('header'), title=document.createElement('h2'), detail=document.createElement('p');
   title.id='zte-confirm-title';
+  title.tabIndex=-1;
+  title.autofocus=true;
   title.textContent='确认操作';
   header.append(title);
   detail.id='zte-confirm-detail';
@@ -1777,7 +1779,6 @@ function confirmAction(message, facts = []) {
   confirm.className='button primary';
   confirm.dataset.actionTone = actionTone(message.replace(/^(?:确认|确定|是否)(?:要)?/, '')) ||
     document.activeElement?.dataset.actionTone || 'blue';
-  cancel.autofocus=true;
   buttons.append(cancel,confirm);
   dialog.append(header,detail);
   if (facts.length) {
@@ -1813,6 +1814,7 @@ function confirmAction(message, facts = []) {
       queueMicrotask(resumeDeferredRefreshes);
     },{once:true});
     dialog.showModal();
+    if (document.activeElement!==title) title.focus({preventScroll:true});
   });
 }
 
@@ -7608,8 +7610,13 @@ function moduleUpdatePanel() {
   const status = document.createElement('output');
   status.setAttribute('aria-live', 'polite');
   const controls = document.createElement('div');
-  controls.className = 'advanced-actions';
-  controls.append(field('更新源', themedSelect(select, '选择更新源')), check, install);
+  controls.className = 'zte-module-update-controls';
+  const picker = themedSelect(select, '选择更新源');
+  picker.querySelector('button').setAttribute('aria-label', '更新源');
+  const actions = document.createElement('div');
+  actions.className = 'advanced-actions';
+  actions.append(check, install);
+  controls.append(field('更新源', picker), actions);
   rows.append(versions, controls, status);
   tip(rows, '安装后在下次设备重启时启用新版。');
   let state, timer, requesting = false, operation = '';
