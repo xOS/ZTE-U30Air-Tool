@@ -45,6 +45,8 @@ jobs:
           tar -xf "$RUNNER_TEMP/zig.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/zig"
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
       - name: Build Android ARM64 package
+        env:
+          WFC_IMS_TESTS: '1'
         shell: bash
         run: |
           sh scripts/build-lpac.sh

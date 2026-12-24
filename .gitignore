@@ -2,4 +2,5 @@
 /dist/
 /module/bin/
 !/go.mod
+!/internal/app/platform/zte-wfc/engine/go.mod
 !/internal/sshserver/server_test.go

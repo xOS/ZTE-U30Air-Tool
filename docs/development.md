@@ -9,6 +9,8 @@
 
 运行 `go test ./...`、`go vet ./...` 和 `sh scripts/build-module.sh`。需要本地回环监听权限以运行 HTTP 和 SSH 测试。
 
+IMS 引擎源码通过嵌套的 `go.mod` 与控制台包分开。构建脚本将源码复制到固定版本的 ims-go，生成 SQLite FTS3 WASM 后编译。GitHub Actions 使用 `WFC_IMS_TESTS=1` 在同一构建目录运行 IMS 测试。
+
 B14 实机验证使用 USB ADB。模块安装、读取 Android 私有消息库及写入 sysfs 需要设备 Magisk 允许 Shell。普通 Shell 可验证原厂公开 Goform、AT 查询和 Android arm64 可执行文件。
 
 ## SideStore 热点回环
