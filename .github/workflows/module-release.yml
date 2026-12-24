@@ -3,9 +3,21 @@ name: Build and release Magisk module
 on:
   push:
     branches: [master]
-    tags: ['v*']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    paths: &build_paths
+      - '*.go'
+      - go.mod
+      - go.sum
+      - 'cmd/**'
+      - 'internal/**'
+      - 'module/**'
+      - '!module/licenses/**'
+      - '!**/README.md'
+      - 'scripts/build-*.sh'
+      - scripts/release-module.py
   pull_request:
     branches: [master]
+    paths: *build_paths
   workflow_dispatch:
 
 permissions:
