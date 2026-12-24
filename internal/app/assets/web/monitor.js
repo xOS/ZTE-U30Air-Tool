@@ -1884,7 +1884,7 @@ function dialogCloseButton(dialog, label) {
 }
 
 function showSaveResult(output, state, detail = '', operation = '保存') {
-  const label = {pending:'正在' + operation, success:operation + '成功', error:operation + '失败'}[state];
+  const label = {pending:'正在' + operation, success:operation + '成功', error:operation + '失败', warning:''}[state];
   const message = detail instanceof Error ?
     (['TimeoutError','AbortError'].includes(detail.name) ? '设备响应超时，请刷新核对结果后再试' : detail.message) : detail;
   const result = output.firstElementChild?.classList.contains('zte-save-result') ?
@@ -1893,7 +1893,7 @@ function showSaveResult(output, state, detail = '', operation = '保存') {
   result.dataset.state = state;
   output.setAttribute('aria-live', 'polite');
   output.setAttribute('aria-atomic', 'true');
-  setText(result, typeof message === 'string' && message && message !== label ? label + ' · ' + message : label);
+  setText(result, typeof message === 'string' && message && message !== label ? [label,message].filter(Boolean).join(' · ') : label);
   if (result.parentElement !== output) output.replaceChildren(result);
   if (state !== 'pending' && deferredRefreshes.size) queueMicrotask(resumeDeferredRefreshes);
 }
@@ -4699,10 +4699,12 @@ function externalUSBPanel() {
         return;
       }
       if (mountedSIM === device.id) {
-        if (simProfile && device.profileKey && simProfile !== device.profileKey) {
-          void simView.firstElementChild?.refreshSIM?.();
+        if (device.profileKey && simProfile !== device.profileKey) {
+          simProfile = device.profileKey;
+          const card = simView.firstElementChild;
+          if (card && refreshBlocked(card)) deferRefresh(card);
+          else void card?.refreshSIM?.();
         }
-        if (device.profileKey) simProfile = device.profileKey;
         return;
       }
       mountedSIM = device.id;
@@ -6404,17 +6406,30 @@ function externalSIMPanel(device) {
     const result = await request('esim', {action:'list'}).finally(()=>wfcProxyPanel.setSIM(state.iccid || ''));
     simStatus = state;
     const previousEID=eid.value;
-    cards = result.partial ? [...new Map([...cards,...result.cards].map(chip=>[chip.eid,chip])).values()] : result.cards || [];
-    inventory = {...result, cards, iccid:result.iccid || state.iccid};
+    const iccid = result.iccid || state.iccid;
+    const previous = iccid && inventory?.iccid === iccid ? cards : [];
+    const current = result.cards || [];
+    cards = result.partial ? [...new Map([...previous,...current].map(chip=>[chip.eid,chip])).values()] : current;
+    inventory = {...result, cards, iccid};
     choose(eid, esimEIDOptions(cards), previousEID || inventory.activeEid);
     pickProfile();
     settings.hidden = cards.length === 0;
-    const incomplete = inventory.partial || cards.some(chip=>chip.error);
-    return cards.length ? cards.length + ' 个扩展 EID'+(incomplete?' · 正在读取其余 Profile':'') :
-      incomplete?'eUICC 查询未完成':'正在读取 EID';
+    if (!current.length) {
+      const reason = {
+        'SIM PIN':'SIM 已锁定，请输入 PIN 后重新读取',
+        'SIM PUK':'SIM 需要 PUK 解锁',
+        'NOT INSERTED':'扩展设备未检测到 SIM',
+      }[state.sim];
+      if (reason) return {warning:reason};
+      if (result.partial) return {warning:cards.length ? 'eSIM 查询未完成 · 显示本卡上次读取结果' : 'eSIM 查询未完成，请重试', retry:true};
+      return {warning:state.sim === 'READY' ? 'SIM 已就绪 · 未检测到可管理的 eSIM' : '未检测到可管理的 eSIM'};
+    }
+    if (current.every(chip=>chip.readOnly)) return {warning:'已读取 EID · 当前 Profile 管理通道不可用'};
+    if (result.partial || current.some(chip=>chip.error)) return {warning:current.length + ' 个扩展 EID · 部分资料读取未完成', retry:true};
+    return current.length + ' 个扩展 EID';
   }
   async function run(callback, label, feedback=output) {
-    if (busy) return;
+    if (busy) return false;
     busy = true;
     const buttons = [...content.querySelectorAll('button:not(.select-trigger)'), wfc];
     for (const button of buttons) button.disabled = true;
@@ -6422,9 +6437,12 @@ function externalSIMPanel(device) {
     try {
       const detail = await callback();
       if (typeof detail==='string') showSaveResult(feedback, 'success', detail, label);
+      else if (detail?.warning) showSaveResult(feedback, 'warning', detail.warning, label);
       else if (detail?.pending) setText(feedback, detail.pending);
+      return !detail?.retry;
     } catch (error) {
       showSaveResult(feedback, 'error', error, label);
+      return false;
     } finally {
       for (const button of buttons) button.disabled = false;
       busy = false;
@@ -6924,9 +6942,9 @@ function mountZTEMobileSettings(page) {
         setText(profileCount, cards.reduce((total, card) => total + (card.profiles?.length || 0), 0) + ' 个 Profile');
       }
       const message = !data ? '' : data.simLocked ? '已识别 SIM，请输入 SIM PIN 解锁' :
-        !cards.length ? (simMissing(data) ? '基带暂未识别 SIM' : '已完成卡槽扫描，未识别 eSIM') :
+        !cards.length ? (simMissing(data) ? '基带暂未识别 SIM' : data.partial ? 'eSIM 查询未完成' : '已完成卡槽扫描，未识别 eSIM') :
         cards.some(card => card.error) ? '部分读取未完成' : '';
-      showSIMStatus(inventoryNotice, message, data?.simLocked || simMissing(data) || cards.some(card => card.error) ? 'warning' : 'neutral');
+      showSIMStatus(inventoryNotice, message, data?.simLocked || simMissing(data) || data?.partial || cards.some(card => card.error) ? 'warning' : 'neutral');
       syncOptions(eid, esimEIDOptions(cards));
       let remembered;
       try { remembered = localStorage.getItem(aidKey()); } catch {}

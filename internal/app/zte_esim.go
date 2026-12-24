@@ -169,6 +169,23 @@ func (a *esimAPDU) close(ctx context.Context) {
 	}
 }
 
+func (a *esimAPDU) open(ctx context.Context) error {
+	raw, err := a.send(ctx, `AT+CCHO="`+a.aid+`"`)
+	if err != nil {
+		return err
+	}
+	match := esimChannelReply.FindStringSubmatch(raw)
+	if len(match) != 2 || !strings.HasSuffix(strings.TrimSpace(raw), "OK") {
+		return errors.New("未收到有效的 eUICC 逻辑通道响应")
+	}
+	id, err := strconv.Atoi(match[1])
+	if err != nil || id < 1 || id > 19 {
+		return errors.New("eUICC 逻辑通道编号无效")
+	}
+	a.channel = id
+	return nil
+}
+
 func (a *esimAPDU) reply(ctx context.Context, request object) object {
 	param := stockText(request, "param")
 	fail := object{"ecode": -1}
@@ -179,20 +196,10 @@ func (a *esimAPDU) reply(ctx context.Context, request object) object {
 		a.close(ctx)
 		return object{"ecode": 0}
 	case "logic_channel_open":
-		if a.channel != 0 || !strings.EqualFold(param, a.aid) {
+		if a.channel != 0 || !strings.EqualFold(param, a.aid) || a.open(ctx) != nil {
 			return fail
 		}
-		raw, err := a.send(ctx, `AT+CCHO="`+a.aid+`"`)
-		match := esimChannelReply.FindStringSubmatch(raw)
-		if err != nil || len(match) != 2 || !strings.HasSuffix(strings.TrimSpace(raw), "OK") {
-			return fail
-		}
-		id, err := strconv.Atoi(match[1])
-		if err != nil || id < 1 || id > 19 {
-			return fail
-		}
-		a.channel = id
-		return object{"ecode": id}
+		return object{"ecode": a.channel}
 	case "transmit":
 		if a.channel == 0 || len(param) < 8 || len(param) > 520 {
 			return fail
@@ -363,7 +370,8 @@ func (u *webUI) runESIMAction(ctx context.Context, bridge esimAPDU, eid, host st
 		return u.runESIMOnModem(ctx, bridge, host, args)
 	}
 	read := func(ctx context.Context) ([]object, error) {
-		if u.readESIMEIDOnModem(ctx, bridge) != eid {
+		currentEID, _ := u.readESIMEIDOnModem(ctx, bridge)
+		if currentEID != eid {
 			return nil, fmt.Errorf("暂时无法核对所选 EID")
 		}
 		data, err := u.runESIMOnModem(ctx, bridge, "", []string{"profile", "list"})
@@ -907,24 +915,24 @@ func zteReloadESIMRadio(ctx context.Context, run commandFunc, slot int) error {
 }
 
 func (u *webUI) readESIMEID(ctx context.Context, slot int, aid string) string {
-	return u.readESIMEIDOnModem(ctx, esimAPDU{run: u.runner(), slot: slot, aid: aid})
+	eid, _ := u.readESIMEIDOnModem(ctx, esimAPDU{run: u.runner(), slot: slot, aid: aid})
+	return eid
 }
 
-func (u *webUI) readESIMEIDOnModem(ctx context.Context, channel esimAPDU) string {
-	channel.reply(ctx, object{"func": "logic_channel_open", "param": channel.aid})
-	if channel.channel == 0 {
-		return ""
+func (u *webUI) readESIMEIDOnModem(ctx context.Context, channel esimAPDU) (string, error) {
+	if err := channel.open(ctx); err != nil {
+		return "", err
 	}
 	eid := channel.readEID(ctx)
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	channel.close(cleanup)
 	cancel()
 	if eid != "" {
-		return eid
+		return eid, nil
 	}
 	// Retain the LPA path for cards that use a different response layout.
-	data, _ := u.runESIMOnModem(ctx, channel, "", []string{"chip", "info"})
-	return stockText(data, "eid")
+	data, err := u.runESIMOnModem(ctx, channel, "", []string{"chip", "info"})
+	return stockText(data, "eid"), err
 }
 
 func (a *esimAPDU) readEID(ctx context.Context) string {
@@ -1184,8 +1192,9 @@ func (u *webUI) esimInventory(ctx context.Context, slot int) object {
 		seen[eid] = true
 		cards = append(cards, card)
 	}
-	u.addESIMChipDetails(ctx, cards, esimAPDU{run: run, slot: slot})
 	result["cards"] = cards
+	result["partial"] = ctx.Err() != nil
+	u.addESIMChipDetails(ctx, cards, esimAPDU{run: run, slot: slot})
 	result["activeEid"] = selected
 	if selected == "" && len(cards) != 0 {
 		selected = stockText(cards[0], "eid")
@@ -1251,12 +1260,17 @@ func (u *webUI) externalESIM(ctx context.Context, input object, action, host str
 		cards := []object{}
 		seenEID := map[string]bool{}
 		activeEID := ""
+		partial := false
 		for i, aid := range aids {
 			if ctx.Err() != nil || reading && i >= len(zteESIMAIDs) && len(cards) > 0 {
 				break
 			}
 			bridge := esimAPDU{aid: aid, external: send}
-			eid := u.readESIMEIDOnModem(ctx, bridge)
+			eid, err := u.readESIMEIDOnModem(ctx, bridge)
+			if err != nil {
+				partial = partial || !errors.Is(err, errExternalATRejected)
+				continue
+			}
 			if eid == "" || seenEID[eid] {
 				continue
 			}
@@ -1297,6 +1311,7 @@ func (u *webUI) externalESIM(ctx context.Context, input object, action, host str
 				}
 			} else {
 				card["error"] = err.Error()
+				partial = true
 			}
 			cards = append(cards, card)
 		}
@@ -1311,8 +1326,9 @@ func (u *webUI) externalESIM(ctx context.Context, input object, action, host str
 				cards = append(cards, object{"eid": eid, "readOnly": true, "error": "已读取 EID，未取得 Profile 管理通道"})
 			}
 		}
+		partial = partial || ctx.Err() != nil
 		u.addESIMChipDetails(ctx, cards, esimAPDU{external: send})
-		return object{"cards": cards, "activeEid": activeEID, "iccid": activeICCID, "partial": ctx.Err() != nil}, nil
+		return object{"cards": cards, "activeEid": activeEID, "iccid": activeICCID, "partial": partial}, nil
 	})
 }
 

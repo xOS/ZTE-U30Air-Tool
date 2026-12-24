@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -71,13 +72,19 @@ func TestExternalESIMEIDWithUSBResponseFraming(t *testing.T) {
 		if !ok {
 			t.Fatalf("unexpected command %q", command)
 		}
+		delete(replies, command)
 		return reply, nil
 	}}
 	ctx := context.Background()
-	card.reply(ctx, object{"func": "logic_channel_open", "param": zteISDR})
-	defer card.close(ctx)
-	if card.channel != 2 || card.readEID(ctx) != eid {
-		t.Fatal("could not read EID from the newline-terminated USB AT reply")
+	ui := &webUI{}
+	if got, err := ui.readESIMEIDOnModem(ctx, card); got != eid || err != nil || len(replies) != 0 {
+		t.Fatalf("failed to read EID and close the USB AT channel: %q, %v", got, err)
+	}
+	for _, want := range []error{errExternalATRejected, context.DeadlineExceeded} {
+		card.external = func(context.Context, string) (string, error) { return "", want }
+		if got, err := ui.readESIMEIDOnModem(ctx, card); got != "" || !errors.Is(err, want) {
+			t.Fatalf("lost eUICC probe failure %v: %q, %v", want, got, err)
+		}
 	}
 }
 
