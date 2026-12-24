@@ -13,6 +13,8 @@ IMS 引擎源码通过嵌套的 `go.mod` 与控制台包分开。构建脚本将
 
 核对已发布版本时，检出对应标签，并从 GitHub Releases 下载 ZIP 和 `checksums.txt`。将 ZIP 路径传给 `ZTE_REFERENCE_ZIP`，将清单中的 SHA-256 传给 `ZTE_REFERENCE_SHA256`，然后运行 `sh scripts/build-module.sh`。脚本核对 SHA-256、模块 ID 和版本，沿用该次发布的核心及对应源码，并从本地重新编译控制台。普通联网构建仍在每次运行时获取官方最新稳定版。
 
+国内镜像成功上传安装包和更新清单后清理 R2 存储。保留 `update.json` 指向的版本和上一完整版本，清理 `zte-u30air-tool/` 下的其他正式版本目录。发布用的 R2 凭据需要有列出和删除对象的权限。
+
 B14 实机验证使用 USB ADB。模块安装、读取 Android 私有消息库及写入 sysfs 需要设备 Magisk 允许 Shell。普通 Shell 可验证原厂公开 Goform、AT 查询和 Android arm64 可执行文件。
 
 ## SideStore 热点回环
