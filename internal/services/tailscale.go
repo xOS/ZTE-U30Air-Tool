@@ -28,17 +28,22 @@ import (
 
 // Tailscale manages the configured userspace client and its daemon.
 type Tailscale struct {
-	mu         sync.Mutex
-	binDir     string
-	dir        string
-	updateMu   sync.Mutex
-	updateText string
-	updating   bool
+	mu             sync.Mutex
+	binDir         string
+	dir            string
+	bundledVersion string
+	updateMu       sync.Mutex
+	updateText     string
+	updating       bool
 }
 
 // NewTailscale constructs the Tailscale manager for the given state and binary directories.
 func NewTailscale(dir, binDir string) Tailscale {
-	return Tailscale{dir: dir, binDir: binDir}
+	version := readCoreBundle(binDir).Tailscale.Version
+	if !tailVersion.MatchString(version) {
+		version = ""
+	}
+	return Tailscale{dir: dir, binDir: binDir, bundledVersion: version}
 }
 
 var tailAuthURL = regexp.MustCompile(`https://[^\s<>"']+`)
@@ -58,7 +63,8 @@ func (t *Tailscale) bootMarker() string {
 
 func (t *Tailscale) coreDir() string {
 	var version string
-	if statefile.ReadJSON(filepath.Join(t.dir, "core-version.json"), &version) == nil && tailVersion.MatchString(version) {
+	if statefile.ReadJSON(filepath.Join(t.dir, "core-version.json"), &version) == nil &&
+		tailVersion.MatchString(version) && newerTail(version, t.bundledVersion) {
 		selected := filepath.Join(t.dir, "cores", version)
 		cli, cliErr := os.Stat(filepath.Join(selected, "tailscale"))
 		daemon, daemonErr := os.Stat(filepath.Join(selected, "tailscaled"))

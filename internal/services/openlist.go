@@ -54,19 +54,24 @@ type openListProcess struct {
 
 // OpenList manages the bundled server and its persisted configuration.
 type OpenList struct {
-	dir         string
-	binDir      string
-	mu          sync.Mutex
-	message     string
-	updateMu    sync.Mutex
-	updating    bool
-	updateText  string
-	powerSaving bool
+	dir            string
+	binDir         string
+	bundledVersion string
+	mu             sync.Mutex
+	message        string
+	updateMu       sync.Mutex
+	updating       bool
+	updateText     string
+	powerSaving    bool
 }
 
 // NewOpenList constructs the OpenList manager for the given state and binary directories.
 func NewOpenList(dir, binDir string) OpenList {
-	return OpenList{dir: dir, binDir: binDir}
+	version := readCoreBundle(binDir).OpenList.Version
+	if !tailVersion.MatchString(version) {
+		version = openListBundled
+	}
+	return OpenList{dir: dir, binDir: binDir, bundledVersion: version}
 }
 
 // SavedOpenListPID reads the existing process record for state migration.

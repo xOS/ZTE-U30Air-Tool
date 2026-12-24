@@ -1,9 +1,16 @@
 package services
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -13,6 +20,118 @@ import (
 
 	"local/zte-u30air-tool/internal/statefile"
 )
+
+type coreTestTransport func(*http.Request) (*http.Response, error)
+
+func (rt coreTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return rt(req) }
+
+func testARM64CoreArchive(t *testing.T, files ...string) []byte {
+	t.Helper()
+	var data bytes.Buffer
+	gz := gzip.NewWriter(&data)
+	tarball := tar.NewWriter(gz)
+	elf := make([]byte, 64)
+	copy(elf, "\x7fELF\x02\x01\x01")
+	binary.LittleEndian.PutUint16(elf[18:], 183)
+	binary.LittleEndian.PutUint32(elf[20:], 1)
+	binary.LittleEndian.PutUint16(elf[52:], 64)
+	for _, name := range files {
+		if err := tarball.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Size: int64(len(elf)), Mode: 0755}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tarball.Write(elf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(tarball.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return data.Bytes()
+}
+
+func TestBundleCoresResolveLatestEachBuild(t *testing.T) {
+	for _, version := range []string{"4.4.1", "4.4.2"} {
+		t.Run(version, func(t *testing.T) {
+			openURL := openListRepo + "/releases/download/v" + version + "/" + openListAsset
+			tailAsset := "tailscale_" + version + "_arm64.tgz"
+			tailURL := officialTailStable + tailAsset
+			tailPath := strings.TrimSuffix(tailAsset, ".tgz")
+			openArchive := testARM64CoreArchive(t, "openlist")
+			tailArchive := testARM64CoreArchive(t, tailPath+"/tailscale", tailPath+"/tailscaled")
+			openHash, tailHash := sha256.Sum256(openArchive), sha256.Sum256(tailArchive)
+			responses := map[string][]byte{
+				openListLatest: []byte(fmt.Sprintf(`{"tag_name":"v%s","assets":[{"name":%q,"browser_download_url":%q,"digest":"sha256:%x","size":%d}]}`,
+					version, openListAsset, openURL, openHash, len(openArchive))),
+				officialTailStable + "?mode=json": []byte(fmt.Sprintf(`{"TarballsVersion":%q,"Tarballs":{"arm64":%q}}`, version, tailAsset)),
+				openURL:                           openArchive,
+				tailURL:                           tailArchive,
+				tailURL + ".sha256":               []byte(fmt.Sprintf("%x\n", tailHash)),
+			}
+			client := &http.Client{Transport: coreTestTransport(func(req *http.Request) (*http.Response, error) {
+				body, ok := responses[req.URL.String()]
+				if !ok {
+					t.Fatalf("unexpected request to %s", req.URL)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+			})}
+			dir := t.TempDir()
+			if err := bundleLatestCores(t.Context(), dir, client, client); err != nil {
+				t.Fatal(err)
+			}
+			manifest := readCoreBundle(dir)
+			if manifest.OpenList.Version != version || manifest.OpenList.SHA256 != fmt.Sprintf("%x", openHash) ||
+				manifest.Tailscale.Version != version || manifest.Tailscale.SHA256 != fmt.Sprintf("%x", tailHash) {
+				t.Fatalf("unexpected core manifest: %+v", manifest)
+			}
+
+			responses[tailURL+".sha256"] = []byte(strings.Repeat("0", 64))
+			failedBuild := t.TempDir()
+			if err := bundleLatestCores(t.Context(), failedBuild, client, client); err == nil {
+				t.Fatal("build accepted a mismatched archive checksum")
+			}
+			if _, err := os.Stat(filepath.Join(failedBuild, bundledCoreManifest)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("failed build produced a core manifest")
+			}
+		})
+	}
+}
+
+func TestNewerBundledCoreTakesPrecedence(t *testing.T) {
+	bin, state := t.TempDir(), t.TempDir()
+	if err := statefile.SaveJSON(filepath.Join(bin, bundledCoreManifest), coreBundle{
+		OpenList: bundledCore{Version: "4.8.0"}, Tailscale: bundledCore{Version: "1.112.0"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	open, tail := NewOpenList(state, bin), NewTailscale(state, bin)
+	for _, version := range []string{"1.110.0", "4.7.0", "4.9.0"} {
+		core := filepath.Join(state, "cores", version)
+		if err := os.MkdirAll(core, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"openlist", "tailscale", "tailscaled"} {
+			if err := os.WriteFile(filepath.Join(core, name), []byte("installed"), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := statefile.SaveJSON(filepath.Join(state, "core-version.json"), version); err != nil {
+			t.Fatal(err)
+		}
+		if version == "1.110.0" {
+			if tail.coreDir() != bin {
+				t.Fatal("older saved Tailscale hid the bundled version")
+			}
+			continue
+		}
+		want := "4.8.0"
+		if version == "4.9.0" {
+			want = version
+		}
+		if _, got := open.core(); got != want {
+			t.Fatalf("OpenList selected %s, want %s", got, want)
+		}
+	}
+}
 
 func TestTailscaleRefreshUsesLocalSocket(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "zte-tail-")

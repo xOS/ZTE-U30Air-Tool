@@ -1,6 +1,6 @@
 # Design and glass implementation notices
 
-The bundled ARM64 `tailscale` and `tailscaled` binaries are from the official Tailscale 1.104.7 static package. The BSD 3-Clause license is included as Tailscale-BSD-3-Clause.txt.
+The bundled ARM64 `tailscale` and `tailscaled` binaries are from the [official Tailscale stable static package](https://pkgs.tailscale.com/stable/). The package version, source location and archive SHA-256 are recorded in `bin/core-bundle.json` for online builds. The BSD 3-Clause license is included as Tailscale-BSD-3-Clause.txt.
 
 Color role reference: https://m3.material.io/ (Material Design 3).
 Layout reference: https://gpui.rs/examples/ . GPUI is a native framework; the browser interface remains Rust/WASM.
@@ -21,7 +21,7 @@ SFTP uses github.com/pkg/sftp v1.13.12 and its dependency github.com/kr/fs v0.1.
 
 Country calling codes and dialed number normalization use github.com/nyaruka/phonenumbers/v2 v2.0.16 and google.golang.org/protobuf v1.36.11. Their license texts are included as phonenumbers.LICENSE and protobuf.LICENSE.
 
-The bundled `openlist` is the unmodified Android ARM64 binary from the [official OpenList v4.2.10 release](https://github.com/OpenListTeam/OpenList/releases/tag/v4.2.10). The release asset `openlist-android-arm64.tar.gz` has SHA-256 `6ffd22d4628f1f85aab09586dac83a57c905e95407e0f552207b48c5cd5126e7`. OpenList is licensed under AGPL version 3. The license text is included as OpenList-AGPL-3.0.txt. The [corresponding source and build scripts](https://github.com/OpenListTeam/OpenList/archive/refs/tags/v4.2.10.tar.gz) are available from the upstream repository.
+The bundled `openlist` is the unmodified Android ARM64 binary from the [official OpenList stable releases](https://github.com/OpenListTeam/OpenList/releases). The original release asset, archive SHA-256 and corresponding source archive with build scripts are recorded in `bin/core-bundle.json` for online builds. OpenList is licensed under AGPL version 3. The license text is included as OpenList-AGPL-3.0.txt.
 
 This module uses the MIT-licensed Go SQLite bindings, the associated Go SQLite engine and julianday. Their licenses are included.
 

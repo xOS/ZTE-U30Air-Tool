@@ -33,15 +33,19 @@ const (
 var openListVersionLine = regexp.MustCompile(`(?m)^Version:\s*v?([0-9]+\.[0-9]+\.[0-9]+)\s*$`)
 
 func (o *OpenList) core() (string, string) {
+	bundled := o.bundledVersion
+	if bundled == "" {
+		bundled = openListBundled
+	}
 	var version string
 	if statefile.ReadJSON(filepath.Join(o.dir, "core-version.json"), &version) == nil &&
-		tailVersion.MatchString(version) && newerTail(version, openListBundled) {
+		tailVersion.MatchString(version) && newerTail(version, bundled) {
 		file := filepath.Join(o.dir, "cores", version, "openlist")
 		if info, err := os.Stat(file); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0100 != 0 {
 			return file, version
 		}
 	}
-	return filepath.Join(o.binDir, "openlist"), openListBundled
+	return filepath.Join(o.binDir, "openlist"), bundled
 }
 
 func openListDownload(ctx context.Context, client *http.Client, target string) (io.ReadCloser, error) {
@@ -87,7 +91,7 @@ func (o *OpenList) updateStatus() map[string]any {
 	return map[string]any{"running": o.updating, "message": o.updateText}
 }
 
-func (o *OpenList) updateOfficial(ctx context.Context) (string, error) {
+func openListReleaseClient() *http.Client {
 	client := httpclient.New()
 	client.Timeout = 5 * time.Minute
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -98,12 +102,22 @@ func (o *OpenList) updateOfficial(ctx context.Context) (string, error) {
 		}
 		return nil
 	}
+	return client
+}
+
+type openListRelease struct {
+	version, url, sha256 string
+	size                 int64
+}
+
+func latestOpenList(ctx context.Context, client *http.Client) (openListRelease, error) {
 	index, err := openListDownload(ctx, client, openListLatest)
 	if err != nil {
-		return "", err
+		return openListRelease{}, err
 	}
 	var release struct {
 		Tag        string `json:"tag_name"`
+		Draft      bool   `json:"draft"`
 		Prerelease bool   `json:"prerelease"`
 		Assets     []struct {
 			Name   string `json:"name"`
@@ -115,12 +129,8 @@ func (o *OpenList) updateOfficial(ctx context.Context) (string, error) {
 	err = json.NewDecoder(io.LimitReader(index, 2<<20)).Decode(&release)
 	index.Close()
 	version, tag := strings.CutPrefix(release.Tag, "v")
-	if err != nil || !tag || release.Prerelease || !tailVersion.MatchString(version) {
-		return "", fmt.Errorf("官方软件源未返回 OpenList 稳定版")
-	}
-	_, current := o.core()
-	if !newerTail(version, current) {
-		return "已安装官方稳定版 v" + current, nil
+	if err != nil || !tag || release.Draft || release.Prerelease || !tailVersion.MatchString(version) {
+		return openListRelease{}, fmt.Errorf("官方软件源未返回 OpenList 稳定版")
 	}
 	for _, asset := range release.Assets {
 		if asset.Name != openListAsset {
@@ -129,23 +139,37 @@ func (o *OpenList) updateOfficial(ctx context.Context) (string, error) {
 		target := openListRepo + "/releases/download/" + release.Tag + "/" + openListAsset
 		sum, prefix := strings.CutPrefix(asset.Digest, "sha256:")
 		if asset.URL != target || !prefix || len(sum) != 64 || asset.Size <= 0 || asset.Size > 128<<20 {
-			return "", fmt.Errorf("官方安装包缺少有效的 SHA-256 或大小")
+			return openListRelease{}, fmt.Errorf("官方安装包缺少有效的 SHA-256 或大小")
 		}
 		if _, err := hex.DecodeString(sum); err != nil {
-			return "", fmt.Errorf("官方 SHA-256 无效")
+			return openListRelease{}, fmt.Errorf("官方 SHA-256 无效")
 		}
-		o.updateMu.Lock()
-		o.updateText = "正在下载并校验 v" + version
-		o.updateMu.Unlock()
-		if err := o.installCore(ctx, client, target, version, sum, asset.Size); err != nil {
-			return "", err
-		}
-		return "已校验并安装 v" + version + "。已运行的服务可停止后重新启动。", nil
+		return openListRelease{version: version, url: target, sha256: sum, size: asset.Size}, nil
 	}
-	return "", fmt.Errorf("官方软件源缺少 Android ARM64 安装包")
+	return openListRelease{}, fmt.Errorf("官方软件源缺少 Android ARM64 安装包")
 }
 
-func (o *OpenList) installCore(ctx context.Context, client *http.Client, target, version, sum string, size int64) error {
+func (o *OpenList) updateOfficial(ctx context.Context) (string, error) {
+	client := openListReleaseClient()
+	release, err := latestOpenList(ctx, client)
+	if err != nil {
+		return "", err
+	}
+	version := release.version
+	_, current := o.core()
+	if !newerTail(version, current) {
+		return "已安装官方稳定版 v" + current, nil
+	}
+	o.updateMu.Lock()
+	o.updateText = "正在下载并校验 v" + version
+	o.updateMu.Unlock()
+	if err := o.installCore(ctx, client, release); err != nil {
+		return "", err
+	}
+	return "已校验并安装 v" + version + "。已运行的服务可停止后重新启动。", nil
+}
+
+func (o *OpenList) installCore(ctx context.Context, client *http.Client, release openListRelease) error {
 	cores := filepath.Join(o.dir, "cores")
 	if err := os.MkdirAll(cores, 0700); err != nil {
 		return err
@@ -155,28 +179,11 @@ func (o *OpenList) installCore(ctx context.Context, client *http.Client, target,
 		return err
 	}
 	defer os.RemoveAll(staging)
-	archive, err := os.Create(filepath.Join(staging, "archive.tgz"))
-	if err != nil {
-		return err
-	}
-	defer archive.Close()
-	body, err := openListDownload(ctx, client, target)
-	if err != nil {
-		return err
-	}
-	hash := sha256.New()
-	written, err := io.Copy(io.MultiWriter(archive, hash), io.LimitReader(body, size+1))
-	body.Close()
-	if err != nil || written != size || !strings.EqualFold(sum, hex.EncodeToString(hash.Sum(nil))) {
-		return fmt.Errorf("下载失败或 OpenList SHA-256 校验未通过")
-	}
-	if _, err := archive.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
 	binary := filepath.Join(staging, "openlist")
-	if err = extractOpenList(archive, binary); err != nil {
+	if err = downloadOpenListCore(ctx, client, release, staging); err != nil {
 		return err
 	}
+	version := release.version
 	probe, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(probe, binary, "version")
@@ -194,6 +201,29 @@ func (o *OpenList) installCore(ctx context.Context, client *http.Client, target,
 		return err
 	}
 	return statefile.SaveJSON(filepath.Join(o.dir, "core-version.json"), version)
+}
+
+func downloadOpenListCore(ctx context.Context, client *http.Client, release openListRelease, dir string) error {
+	archive, err := os.CreateTemp(dir, ".openlist-*.tgz")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(archive.Name())
+	defer archive.Close()
+	body, err := openListDownload(ctx, client, release.url)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	written, err := io.Copy(io.MultiWriter(archive, hash), io.LimitReader(body, release.size+1))
+	body.Close()
+	if err != nil || written != release.size || !strings.EqualFold(release.sha256, hex.EncodeToString(hash.Sum(nil))) {
+		return fmt.Errorf("下载失败或 OpenList SHA-256 校验未通过")
+	}
+	if _, err := archive.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	return extractOpenList(archive, filepath.Join(dir, "openlist"))
 }
 
 func extractOpenList(src io.Reader, destination string) error {

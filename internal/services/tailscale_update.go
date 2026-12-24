@@ -188,12 +188,10 @@ func newerTail(a, b string) bool {
 	return false
 }
 
-func (t *Tailscale) updateOfficial(ctx context.Context) (string, error) {
-	client := httpclient.New()
-	client.Timeout = 2 * time.Minute
+func latestTailscale(ctx context.Context, client *http.Client) (version, asset string, err error) {
 	index, err := fetchTail(ctx, client, "?mode=json")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var listing struct {
 		Tarballs        map[string]string
@@ -201,27 +199,23 @@ func (t *Tailscale) updateOfficial(ctx context.Context) (string, error) {
 	}
 	err = json.NewDecoder(io.LimitReader(index, 1<<20)).Decode(&listing)
 	index.Close()
-	version := listing.TarballsVersion
-	asset := "tailscale_" + version + "_arm64.tgz"
+	version = listing.TarballsVersion
+	asset = "tailscale_" + version + "_arm64.tgz"
 	if err != nil || !tailVersion.MatchString(version) || listing.Tarballs["arm64"] != asset {
-		return "", fmt.Errorf("官方软件源未返回 ARM64 稳定版")
+		return "", "", fmt.Errorf("官方软件源未返回 ARM64 稳定版")
 	}
-	if !newerTail(version, tailFileVersion(ctx, t.cli(), "version")) {
-		return "内置核心已是官方稳定版 " + version, nil
-	}
-	checksum, err := fetchTail(ctx, client, asset+".sha256")
+	return version, asset, nil
+}
+
+func (t *Tailscale) updateOfficial(ctx context.Context) (string, error) {
+	client := httpclient.New()
+	client.Timeout = 2 * time.Minute
+	version, asset, err := latestTailscale(ctx, client)
 	if err != nil {
 		return "", err
 	}
-	raw, err := io.ReadAll(io.LimitReader(checksum, 1024))
-	checksum.Close()
-	fields := strings.Fields(string(raw))
-	if err != nil || len(fields) == 0 || len(fields[0]) != 64 {
-		return "", fmt.Errorf("官方软件源未返回有效的 SHA-256")
-	}
-	expected, err := hex.DecodeString(fields[0])
-	if err != nil {
-		return "", fmt.Errorf("官方 SHA-256 无效")
+	if !newerTail(version, tailFileVersion(ctx, t.cli(), "version")) {
+		return "内置核心已是官方稳定版 " + version, nil
 	}
 	cores := filepath.Join(t.dir, "cores")
 	if err = os.MkdirAll(cores, 0700); err != nil {
@@ -232,29 +226,7 @@ func (t *Tailscale) updateOfficial(ctx context.Context) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(tmp)
-	bundle, err := os.Create(filepath.Join(tmp, "archive"))
-	if err != nil {
-		return "", err
-	}
-	defer bundle.Close()
-	body, err := fetchTail(ctx, client, asset)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.New()
-	n, err := io.Copy(io.MultiWriter(bundle, sum), io.LimitReader(body, 100<<20))
-	body.Close()
-	if err != nil || n == 100<<20 || !strings.EqualFold(hex.EncodeToString(sum.Sum(nil)), hex.EncodeToString(expected)) {
-		return "", fmt.Errorf("下载失败或 SHA-256 校验未通过")
-	}
-	if _, err = bundle.Seek(0, 0); err != nil {
-		return "", err
-	}
-	if err = unpackTailCore(bundle, tmp, version); err != nil {
-		return "", err
-	}
-	bundle.Close()
-	if err = os.Remove(bundle.Name()); err != nil {
+	if _, err = downloadTailscaleCore(ctx, client, version, asset, tmp); err != nil {
 		return "", err
 	}
 	if tailFileVersion(ctx, filepath.Join(tmp, "tailscale"), "version") != version || tailFileVersion(ctx, filepath.Join(tmp, "tailscaled"), "--version") != version {
@@ -271,6 +243,45 @@ func (t *Tailscale) updateOfficial(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return "已校验并安装 " + version + "，断开后重新连接以启用新核心", nil
+}
+
+func downloadTailscaleCore(ctx context.Context, client *http.Client, version, asset, dir string) (string, error) {
+	checksum, err := fetchTail(ctx, client, asset+".sha256")
+	if err != nil {
+		return "", err
+	}
+	raw, err := io.ReadAll(io.LimitReader(checksum, 1024))
+	checksum.Close()
+	fields := strings.Fields(string(raw))
+	if err != nil || len(fields) == 0 || len(fields[0]) != 64 {
+		return "", fmt.Errorf("官方软件源未返回有效的 SHA-256")
+	}
+	if _, err := hex.DecodeString(fields[0]); err != nil {
+		return "", fmt.Errorf("官方 SHA-256 无效")
+	}
+	bundle, err := os.CreateTemp(dir, ".tailscale-*.tgz")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(bundle.Name())
+	defer bundle.Close()
+	body, err := fetchTail(ctx, client, asset)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.New()
+	n, err := io.Copy(io.MultiWriter(bundle, sum), io.LimitReader(body, 100<<20))
+	body.Close()
+	if err != nil || n == 100<<20 || !strings.EqualFold(hex.EncodeToString(sum.Sum(nil)), fields[0]) {
+		return "", fmt.Errorf("下载失败或 SHA-256 校验未通过")
+	}
+	if _, err := bundle.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	if err := unpackTailCore(bundle, dir, version); err != nil {
+		return "", err
+	}
+	return strings.ToLower(fields[0]), nil
 }
 
 func unpackTailCore(bundle io.Reader, dir, version string) error {

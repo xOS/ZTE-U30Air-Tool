@@ -8,7 +8,7 @@
 
 ## 构建
 
-需要 Go 1.26.3 或更新版本、`zip`、`unzip` 和 `patch`。首次构建前运行 `sh scripts/build-lpac.sh` 生成 ARM64 `lpac`，需要 Zig、CMake 和 Python 3。若 `module/bin/` 内缺少 OpenList 或 Tailscale，联网构建会下载并校验固定版本的官方核心。离线构建需提前准备这三个核心。
+需要 Go 1.26.3 或更新版本、`zip`、`unzip` 和 `patch`。首次构建前运行 `sh scripts/build-lpac.sh` 生成 ARM64 `lpac`，需要 Zig、CMake 和 Python 3。GitHub Actions 和本地联网构建每次从官方源解析 OpenList 和 Tailscale 的最新 ARM64 稳定版，校验后打包，并将版本、下载地址与 SHA-256 写入包内的 `bin/core-bundle.json`。离线构建使用预置核心，可从已验证的安装包复制核心及对应清单。
 
 Wi‑Fi Calling 的主设备适配、扩展设备适配和独立 IMS 引擎统一使用 Go。引擎使用固定版本的 ims-go，安装包包含源码、补丁和 GPL-3.0 许可证。构建使用 WASI SDK 27 生成带 FTS3 的 SQLite 组件，运行时由 Go 加载。离线构建可用 `WFC_IMS_SOURCE`、`WFC_SQLITE_SOURCE` 和 `WFC_WASI_CLANG` 指定本地输入。[ims-go 源码](https://github.com/damonto/ims-go)
 
