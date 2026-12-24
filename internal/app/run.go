@@ -46,9 +46,19 @@ func Run() {
 	leases := flag.String("client-hosts", moduleinfo.ClientHosts, "DNSmasq static leases")
 	prepareDHCP := flag.Bool("prepare-dhcp-range", false, "prepare the hotspot DHCP range and exit")
 	prepareNativeDHCP := flag.Bool("prepare-native-dhcp", false, "prepare the staged B14 hotspot DHCP configuration and exit")
+	hotWorker := flag.Int("apply-staged-console", 0, "internal worker for a verified console update")
 	flag.Parse()
 	if *device != "u30air" || (runtime.GOOS == "android" && (runtime.GOARCH != "arm64" || !isU30Air(systemCommand))) {
 		log.Fatal("此项目仅支持中兴 U30 Air（Android 13、arm64）")
+	}
+	if *hotWorker != 0 {
+		if runtime.GOOS != "android" || os.Geteuid() != 0 || *hotWorker <= 1 {
+			log.Fatal("热更新任务运行环境无效")
+		}
+		if err := runModuleHotWorker(*hotWorker); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	if *prepareDHCP {
 		if err := prepareZTEDHCP(context.Background(), systemCommand, hotspotDHCPConfig); err != nil {
@@ -153,6 +163,10 @@ func Run() {
 				installed: installed,
 				staged:    filepath.Join("/data/adb/modules_update", moduleinfo.ID),
 				state:     filepath.Join(*dir, "module-update.json"),
+			}
+			if installed.Version == compiledModuleVersion && strconv.Itoa(installed.VersionCode) == compiledModuleVersionCode &&
+				*dir == moduleinfo.StateDir && *web == filepath.Join(moduleDir, "web") && *port == 8899 {
+				ui.moduleUpdate.hotModule = moduleDir
 			}
 		}
 	}

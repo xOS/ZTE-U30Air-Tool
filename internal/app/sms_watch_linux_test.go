@@ -3,11 +3,11 @@
 package app
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -39,10 +39,12 @@ func TestSMSDBChangesWakeBarkWithoutPolling(t *testing.T) {
 				writeJSON(w, http.StatusOK, object{"code": 200})
 				pushed <- time.Now()
 			}))
-			defer bark.Close()
+			t.Cleanup(bark.Close)
 
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
+			ctx := t.Context()
+			var worker sync.WaitGroup
+			// The worker can still be writing its delivery cursor when Bark receives the request.
+			t.Cleanup(worker.Wait)
 			changes := dbwatch.Watch(ctx, path)
 			if changes == nil {
 				t.Fatal("SMS file events unavailable")
@@ -52,7 +54,7 @@ func TestSMSDBChangesWakeBarkWithoutPolling(t *testing.T) {
 				config:   settings{Server: bark.URL, Key: "fixture", Enabled: true, Interval: 60},
 				delivery: deliveryState{Initialized: true},
 			}
-			go a.worker(ctx, changes)
+			worker.Go(func() { a.worker(ctx, changes) })
 			ready := time.NewTimer(3 * time.Second)
 			defer ready.Stop()
 		awaitWorker:

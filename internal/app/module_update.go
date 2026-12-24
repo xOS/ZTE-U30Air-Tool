@@ -55,6 +55,7 @@ type moduleUpdater struct {
 	installed moduleVersion
 	staged    string
 	state     string
+	hotModule string
 	source    string
 	latest    moduleRelease
 	phase     string
@@ -284,6 +285,7 @@ func (u *moduleUpdater) install(ctx context.Context, client *http.Client, rel mo
 	if u.pending() != rel.moduleVersion {
 		return fmt.Errorf("Magisk 未确认目标版本已暂存")
 	}
+	u.markHotCandidate(rel.moduleVersion)
 	return nil
 }
 
@@ -304,7 +306,16 @@ func (u *moduleUpdater) route(input object, run commandFunc) (object, error) {
 	}
 	action, source := stockText(input, "action"), stockText(input, "source")
 	pending := u.pending()
-	busy := u.phase == "checking" || u.phase == "downloading" || u.phase == "staging"
+	hot := u.hotStatus()
+	relevant := pending
+	if relevant.VersionCode == 0 {
+		relevant = u.installed
+	}
+	if hot.Phase != "applying" && hot.Target != relevant {
+		hot = moduleHotStatus{}
+	}
+	hotReady := hot.Phase == "ready" && hot.From == u.installed && hot.Target == pending && hot.Digest != ""
+	busy := u.phase == "checking" || u.phase == "downloading" || u.phase == "staging" || hot.Phase == "applying"
 	if action == "check" || action == "install" {
 		if busy {
 			return nil, fmt.Errorf("已有模块更新任务正在执行")
@@ -330,6 +341,24 @@ func (u *moduleUpdater) route(input object, run commandFunc) (object, error) {
 			u.failure, u.phase = "", "downloading"
 		}
 		go u.work(action, u.source, u.latest, run)
+	} else if action == "apply" {
+		code, _ := strconv.Atoi(stockText(input, "versionCode"))
+		if busy || !hotReady || code != pending.VersionCode || input["confirmed"] != true {
+			return nil, fmt.Errorf("暂存版本未通过热更新检查或尚未确认")
+		}
+		hot.Phase, hot.Boot = "applying", hotBootID()
+		hot.Began = time.Now()
+		if hot.Boot == "" {
+			return nil, fmt.Errorf("无法确认设备启动状态")
+		}
+		if err := statefile.SaveJSON(u.hotStatusPath(), hot); err != nil {
+			return nil, err
+		}
+		if err := u.launchHotWorker(); err != nil {
+			hot.Phase = "ready"
+			return nil, errors.Join(err, statefile.SaveJSON(u.hotStatusPath(), hot))
+		}
+		hotReady = false
 	} else if action != "" && action != "status" {
 		return nil, fmt.Errorf("未知的模块更新操作")
 	}
@@ -337,6 +366,7 @@ func (u *moduleUpdater) route(input object, run commandFunc) (object, error) {
 		"current": u.installed, "pending": pending, "source": u.source,
 		"latest": u.latest, "phase": u.phase, "error": u.failure,
 		"available": pending.VersionCode == 0 && u.latest.VersionCode > u.installed.VersionCode,
+		"hotReady":  hotReady, "hotPhase": hot.Phase, "hotNotice": hot.Notice,
 	}, nil
 }
 

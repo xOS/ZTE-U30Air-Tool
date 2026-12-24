@@ -124,6 +124,10 @@ func (u *webUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
+	if r.URL.Path == hotHealthPath {
+		u.serveConsoleReady(w, r)
+		return
+	}
 	if !u.allowHost(r) {
 		writeError(w, http.StatusForbidden, "请使用 U30 Air 的 IP 地址或已映射到本机的域名访问")
 		return
@@ -469,7 +473,16 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		if u.moduleUpdate == nil {
 			err = fmt.Errorf("在线更新仅支持 Magisk 安装的 ZTE-U30Air-Tool")
 		} else {
+			if stockText(input, "action") == "apply" {
+				if blocker := u.hotUpdateBlocker(); blocker != "" {
+					err = errors.New(blocker)
+					break
+				}
+			}
 			data, err = u.moduleUpdate.route(input, u.runner())
+			if err == nil && data["hotReady"] == true {
+				data["hotBlocker"] = u.hotUpdateBlocker()
+			}
 		}
 	case "/v1/device/ota":
 		if u.ota == nil {

@@ -7606,7 +7606,9 @@ function moduleUpdatePanel() {
   select.append(new Option('自动 · 国内优先', 'auto'), new Option('国内镜像', 'domestic'), new Option('GitHub', 'github'));
   const check = actionButton('检查更新');
   const install = actionButton('安装更新');
-  check.disabled = install.disabled = select.disabled = true;
+  const apply = actionButton('立即应用');
+  apply.hidden = true;
+  check.disabled = install.disabled = apply.disabled = select.disabled = true;
   const status = document.createElement('output');
   status.setAttribute('aria-live', 'polite');
   const controls = document.createElement('div');
@@ -7615,21 +7617,23 @@ function moduleUpdatePanel() {
   picker.querySelector('button').setAttribute('aria-label', '更新源');
   const actions = document.createElement('div');
   actions.className = 'advanced-actions';
-  actions.append(check, install);
+  actions.append(check, install, apply);
   controls.append(field('更新源', picker), actions);
   rows.append(versions, controls, status);
-  tip(rows, '安装后在下次设备重启时启用新版。');
-  let state, timer, requesting = false, operation = '';
+  tip(rows, '安装会先暂存新版。仅包含控制台改动的版本可立即应用。');
+  let state, timer, requesting = false, operation = '', reconnectUntil = 0;
+  const retry = () => { timer = setTimeout(() => { if (card.isConnected) void request(); }, 1500); };
   const request = async (action = '', fields = {}) => {
     if (requesting || !card.isConnected) return;
     clearTimeout(timer);
     requesting = true;
-    check.disabled = install.disabled = true;
+    check.disabled = install.disabled = apply.disabled = true;
     if (action) {
       operation = action;
       select.disabled = true;
       syncPickers.get(select)?.();
-      showSaveResult(status, 'pending', '', action === 'check' ? '检查' : '安装');
+      showSaveResult(status, 'pending', '', {check:'检查', install:'安装', apply:'应用'}[action]);
+      if (action === 'apply') reconnectUntil = Date.now() + 240000;
     }
     try {
       state = await (await post('device/module-update', {action, ...fields})).json();
@@ -7642,20 +7646,40 @@ function moduleUpdatePanel() {
         newest && '源版本 v' + newest + ' · ' + origin,
         pending && '待重启 v' + pending,
       ].filter(Boolean).join(' · '));
-      const busy = ['checking', 'downloading', 'staging'].includes(state.phase);
+      const applying = state.hotPhase === 'applying';
+      const busy = applying || ['checking', 'downloading', 'staging'].includes(state.phase);
       const change = operation === 'install' ? '安装' : '检查';
-      if (busy) {
+      if (applying) {
+        if (!reconnectUntil) reconnectUntil = Date.now() + 240000;
+        setText(status, '正在切换控制台，连接恢复后自动核对');
+        retry();
+      } else if (busy) {
         setText(status, {checking:'正在检查更新', downloading:'正在下载并校验安装包', staging:'Magisk 正在暂存更新'}[state.phase]);
-        timer = setTimeout(() => { if (card.isConnected) void request(); }, 1500);
+        retry();
       } else if (state.error) showSaveResult(status, 'error', state.error, '更新');
-      else if (pending) setText(status, '新版已暂存，设备重启后生效');
+      else if (state.hotPhase === 'applied' && !pending && (operation === 'apply' || !newest)) {
+        if (operation === 'apply') location.reload();
+        else setText(status, '新版控制台已生效');
+      } else if (state.hotPhase === 'failed' && pending) showSaveResult(status, 'error', state.hotNotice, '应用');
+      else if (state.hotReady) setText(status, state.hotBlocker || '已核对暂存文件，可立即重启控制台并应用');
+      else if (pending) setText(status, state.hotNotice || '新版已暂存，设备重启后生效');
       else if (newest) showSaveResult(status, 'success', state.available ? '有可用更新' : '当前版本无需更新', change);
       else setText(status, '');
+      if (!applying) reconnectUntil = 0;
       select.disabled = check.disabled = busy;
       install.disabled = busy || !state.available || select.value !== state.source;
+      apply.hidden = !state.hotReady && !applying;
+      apply.disabled = busy || !state.hotReady || Boolean(state.hotBlocker);
     } catch (error) {
-      showSaveResult(status, 'error', error, '更新');
-      select.disabled = check.disabled = false;
+      if (Date.now() < reconnectUntil && (!error.status || error.status >= 500)) {
+        setText(status, '正在等待控制台恢复连接');
+        retry();
+      } else {
+        reconnectUntil = 0;
+        showSaveResult(status, 'error', error, operation === 'apply' ? '应用' : '更新');
+        select.disabled = check.disabled = false;
+        apply.disabled = !state?.hotReady || Boolean(state.hotBlocker);
+      }
     } finally {
       requesting = false;
       syncPickers.get(select)?.();
@@ -7667,8 +7691,14 @@ function moduleUpdatePanel() {
   check.addEventListener('click', () => void request('check', {source:select.value}));
   install.addEventListener('click', async () => {
     const {source, latest} = state;
-    if (!await confirmAction('暂存 v' + latest.version + '？将在设备下次重启时启用。')) return;
+    if (!await confirmAction('暂存 v' + latest.version + '？安装后将检查是否可立即应用。')) return;
     void request('install', {source, versionCode:latest.versionCode});
+  });
+  apply.addEventListener('click', async () => {
+    if (!state?.hotReady || !state.pending?.versionCode) return;
+    const {version, versionCode} = state.pending;
+    if (!await confirmAction('立即应用 v' + version + '？控制台连接会短暂中断。')) return;
+    void request('apply', {confirmed:true, versionCode});
   });
   void registerRefresh(card, () => request())();
   return card;
