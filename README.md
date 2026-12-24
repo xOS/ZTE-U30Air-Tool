@@ -4,11 +4,11 @@
 
 控制台通过中兴 Goform 和设备系统接口管理 U30 Air，并支持管理大疆一代 4G 模块等受支持的 USB 外接设备。登录使用中兴原厂管理员密码。Magisk 模块 ID 为 `ZTE-U30Air-Tool`，设置保存在 `/data/adb/ZTE-U30Air-Tool`。
 
-[功能明细](#功能明细) · [扩展设备](#扩展设备) · [构建](#构建) · [开发与验证](docs/development.md)
+[功能明细](#功能明细) · [扩展设备](#扩展设备) · [在线更新](#在线更新) · [构建](#构建) · [开发与验证](docs/development.md)
 
 ## 构建
 
-需要 Go 1.26.3 或更新版本、`zip`、`unzip` 和 `patch`，并提前准备 Android ARM64 OpenList、ARM64 Tailscale 和 ARM64 `lpac` 核心，将可执行文件放在 `module/bin/`。独立 eSIM 管理所需的 ARM64 `lpac` 可通过 `sh scripts/build-lpac.sh` 构建，构建工具为 Zig、CMake 和 Python 3。
+需要 Go 1.26.3 或更新版本、`zip`、`unzip` 和 `patch`。首次构建前运行 `sh scripts/build-lpac.sh` 生成 ARM64 `lpac`，需要 Zig、CMake 和 Python 3。若 `module/bin/` 内缺少 OpenList 或 Tailscale，联网构建会下载并校验固定版本的官方核心。离线构建需提前准备这三个核心。
 
 Wi‑Fi Calling 的主设备适配、扩展设备适配和独立 IMS 引擎统一使用 Go。引擎使用固定版本的 ims-go，安装包包含源码、补丁和 GPL-3.0 许可证。构建使用 WASI SDK 27 生成带 FTS3 的 SQLite 组件，运行时由 Go 加载。离线构建可用 `WFC_IMS_SOURCE`、`WFC_SQLITE_SOURCE` 和 `WFC_WASI_CLANG` 指定本地输入。[ims-go 源码](https://github.com/damonto/ims-go)
 
@@ -18,12 +18,17 @@ Wi‑Fi Calling 的主设备适配、扩展设备适配和独立 IMS 引擎统�
 
 ```sh
 go test ./...
+sh scripts/build-lpac.sh
 sh scripts/build-module.sh
 ```
 
 安装包生成在 `dist/`，版本号取自 `module/module.prop`。在 U30 Air 上通过 Magisk 安装，管理端口为 `8899`。厂商登录接口默认使用设备本机的 `127.0.0.1:8080`。
 
 升级会沿用已有设置、通知进度和浏览器会话。更早版本的设置会迁移到当前目录。
+
+## 在线更新
+
+在「设备设置 → 模块更新」选择更新源，再点「检查更新」。默认优先尝试国内镜像，也可单独使用国内镜像或 GitHub Releases。点击「安装更新」后，设备会下载完整安装包，校验 SHA-256、模块 ID 和版本，然后交给 Magisk 暂存。控制台会显示待重启版本。用户可自行选择重启时间，配置与数据继续使用 `/data/adb/ZTE-U30Air-Tool`。
 
 ## 功能明细
 

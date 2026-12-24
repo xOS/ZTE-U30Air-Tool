@@ -42,6 +42,8 @@ type zteAPI struct {
 	aclLabelsPath  string
 	settingsDB     string
 	standby        *zteStandbyControl
+	preferenceRun  commandFunc
+	nrRecovery     *nrRecovery
 	prepareHotspot func(context.Context) error
 	hotspotSaved   func(zteRelayCredentials)
 }

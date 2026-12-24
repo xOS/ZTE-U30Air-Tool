@@ -120,6 +120,7 @@ func Run() {
 	a.client.Transport = externalHTTPRouter{ui: ui, defaultTransport: a.client.Transport}
 	if zteB14 && stockURL == "http://127.0.0.1:8080" {
 		ui.stock.zte.settingsDB = "/data/user/0/com.zte.web/databases/web_settings.db"
+		ui.stock.zte.preferenceRun = ui.runner()
 		standby := &zteStandbyControl{path: filepath.Join(*dir, "hotspot-standby.json"), run: ui.runner()}
 		if err := statefile.ReadJSON(standby.path, &standby.resume); err != nil {
 			log.Printf("无法载入热点休眠策略: %v", err)
@@ -139,6 +140,20 @@ func Run() {
 		if release, ok := strings.CutPrefix(line, "version="); ok {
 			ui.release = strings.TrimSpace(release)
 			break
+		}
+	}
+	moduleDir := filepath.Dir(filepath.Dir(executable))
+	if runtime.GOOS == "android" && moduleDir == filepath.Join("/data/adb/modules", moduleinfo.ID) {
+		if installed, err := readModuleVersion([]byte(statefile.ReadText(filepath.Join(moduleDir, "module.prop")))); err == nil {
+			if code, err := strconv.Atoi(compiledModuleVersionCode); err == nil && code > 0 && stableModuleVersion.MatchString(compiledModuleVersion) {
+				installed = moduleVersion{Version: compiledModuleVersion, VersionCode: code}
+				ui.release = installed.Version
+			}
+			ui.moduleUpdate = &moduleUpdater{
+				installed: installed,
+				staged:    filepath.Join("/data/adb/modules_update", moduleinfo.ID),
+				state:     filepath.Join(*dir, "module-update.json"),
+			}
 		}
 	}
 	ui.tailscale = services.NewTailscale(filepath.Join(*dir, "tailscale"), filepath.Dir(executable))
@@ -206,6 +221,7 @@ func Run() {
 	defer cancelSMS()
 	var repeaterWorker sync.WaitGroup
 	var wfcSMSWorker sync.WaitGroup
+	var radioWorker sync.WaitGroup
 	if ui.zteB14Station && zteRelayListen != nil {
 		repeaterWorker.Go(func() { ui.keepZTERepeater(smsCtx) })
 	}
@@ -218,7 +234,14 @@ func Run() {
 		wfcSMSWorker.Go(func() { ui.runWFCSMS(smsCtx) })
 		go ui.recoverZTEESIMAtBoot(smsCtx)
 		go ui.keepZTEWiredADB(smsCtx)
-		go ui.observeRadioFallback(smsCtx)
+		recovery := &nrRecovery{path: filepath.Join(*dir, "5g-recovery.json"), sub: -1, status: "unarmed"}
+		if err := statefile.ReadJSON(recovery.path, &recovery.log); err != nil {
+			log.Printf("无法载入 5G 回切记录: %v", err)
+		} else {
+			ui.nrRecovery = recovery
+			ui.stock.zte.nrRecovery = recovery
+		}
+		radioWorker.Go(func() { ui.observeRadioFallback(smsCtx) })
 		// The vendor's late boot services can restore their own TCP defaults.
 		go func() {
 			timer := time.NewTimer(12 * time.Second)
@@ -297,6 +320,7 @@ func Run() {
 		log.Print(err)
 	}
 	cancelSMS()
+	radioWorker.Wait()
 	externalWorkers.Wait()
 	ui.externalUSBMu.Lock()
 	if link := ui.externalUSBLink; link != nil {

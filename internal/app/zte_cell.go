@@ -18,6 +18,95 @@ var zteCellBand = regexp.MustCompile(`\bmBands\s*=\s*\[(\d+)`)
 
 const ztePreferenceFields = "network_net_select,net_select"
 
+const (
+	zteGSMMask   = 1<<0 | 1<<1 | 1<<15
+	zteWCDMAMask = 1<<2 | 1<<7 | 1<<8 | 1<<9 | 1<<14
+)
+
+var ztePreferenceMasks = map[string]uint64{
+	"0": nrMask | lteMask | zteWCDMAMask | zteGSMMask,
+	"1": lteMask | zteWCDMAMask,
+	"2": zteWCDMAMask,
+	"3": nrMask | lteMask,
+	"4": nrMask,
+	"5": lteMask,
+}
+
+func ztePreferenceMode(mask uint64) string {
+	// Android can report LTE-CA alongside LTE, and only one member of the UMTS family.
+	if mask&(1<<18) != 0 {
+		mask = mask&^(1<<18) | lteMask
+	}
+	if mask&zteWCDMAMask != 0 {
+		mask |= zteWCDMAMask
+	}
+	if mask == ztePreferenceMasks["0"] {
+		return "0"
+	}
+	mask &^= zteGSMMask
+	for mode, candidate := range ztePreferenceMasks {
+		if mask == candidate&^zteGSMMask {
+			return mode
+		}
+	}
+	return ""
+}
+
+func (z *zteAPI) systemNetworkPreference(ctx context.Context) (nrPreference, error) {
+	sub, err := activeDataSubscription(ctx, z.preferenceRun)
+	if err != nil {
+		return nrPreference{}, err
+	}
+	pref, _, err := readSubscriptionPreference(ctx, z.preferenceRun, sub)
+	return pref, err
+}
+
+func (z *zteAPI) systemPreferredMode(ctx context.Context) (string, error) {
+	pref, err := z.systemNetworkPreference(ctx)
+	if err != nil {
+		return "", err
+	}
+	if recovery := z.nrRecovery; recovery != nil && pref.Mask == nrMask {
+		recovery.mu.Lock()
+		if previous := recovery.log.Restore; previous != nil && previous.Sub == pref.Sub && previous.Slot == pref.Slot {
+			pref.Mask = previous.Mask
+		}
+		recovery.mu.Unlock()
+	}
+	mode := ztePreferenceMode(pref.Mask)
+	if mode == "" {
+		return "", fmt.Errorf("当前系统选网模式不在列表中")
+	}
+	return mode, nil
+}
+
+func (z *zteAPI) setSystemNetworkPreference(ctx context.Context, requested string) (object, error) {
+	mask := ztePreferenceMasks[requested]
+	if recovery := z.nrRecovery; recovery != nil && recovery.restoreDue() {
+		// Finish restoring the temporary probe before accepting an explicit selection.
+		if err := recovery.restore(ctx, z.preferenceRun); err != nil {
+			return nil, err
+		}
+	}
+	current, err := z.systemNetworkPreference(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if ztePreferenceMode(current.Mask) != requested {
+		if err := setNRPreference(ctx, z.preferenceRun, current.Slot, mask); err != nil {
+			return nil, err
+		}
+		z.cellAt = time.Time{}
+		if !zteWait(ctx, 4*time.Second, func(ctx context.Context) bool {
+			pref, err := z.systemNetworkPreference(ctx)
+			return err == nil && pref.Sub == current.Sub && pref.Slot == current.Slot && ztePreferenceMode(pref.Mask) == requested
+		}) {
+			return nil, fmt.Errorf("系统未确认首选网络已保存")
+		}
+	}
+	return object{"code": 200, "networkselection": requested}, nil
+}
+
 func parseZTENRNeighbors(reply string, serving object) []object {
 	if !strings.HasSuffix(strings.TrimSpace(reply), "\nOK") {
 		return nil
@@ -157,6 +246,9 @@ func (z *zteAPI) setNetworkPreference(ctx context.Context, requested string) (ob
 	mode := map[string]string{"0": "WL_AND_5G", "1": "WCDMA_AND_LTE", "2": "Only_WCDMA", "3": "LTE_AND_5G", "4": "Only_5G", "5": "Only_LTE"}[requested]
 	if mode == "" {
 		return nil, fmt.Errorf("无效的蜂窝网络模式")
+	}
+	if z.preferenceRun != nil {
+		return z.setSystemNetworkPreference(ctx, requested)
 	}
 	reply, err := z.write(ctx, "SET_BEARER_PREFERENCE", url.Values{"BearerPreference": {mode}})
 	if err != nil {

@@ -57,6 +57,7 @@ type webUI struct {
 	command          commandFunc
 	ota              *otaControl
 	rebootSchedule   *rebootControl
+	moduleUpdate     *moduleUpdater
 	powerSaving      *powerSavingControl
 	zteLogMu         sync.Mutex
 	zteLogStarted    time.Time
@@ -98,6 +99,7 @@ type webUI struct {
 	networkRates     networkRateMonitor
 	registry         radioRegistry
 	mobileRadioData  mobileRadioCache
+	nrRecovery       *nrRecovery
 	apnCache         apnCache
 	traffic          trafficMonitor
 	trafficGuard     quotaGuard
@@ -463,6 +465,12 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			data, err = requestDevicePower(r.Context(), u.runner(), input)
 			u.controlMu.Unlock()
 		}
+	case "/v1/device/module-update":
+		if u.moduleUpdate == nil {
+			err = fmt.Errorf("在线更新仅支持 Magisk 安装的 ZTE-U30Air-Tool")
+		} else {
+			data, err = u.moduleUpdate.route(input, u.runner())
+		}
 	case "/v1/device/ota":
 		if u.ota == nil {
 			err = fmt.Errorf("当前平台未提供 OTA 控制")
@@ -755,6 +763,10 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			data, err = u.externalSIMStatus(r.Context(), input)
 		} else if u.stock.zte == nil {
 			err = fmt.Errorf("当前固件未提供中兴移动网络设置")
+		} else if stockText(input, "action") == "network-preference" && u.stock.zte.preferenceRun != nil {
+			var mode string
+			mode, err = u.stock.zte.systemPreferredMode(r.Context())
+			data = object{"networkselection": mode}
 		} else if stockText(input, "action") == "sim-data" {
 			data = u.zteSIMManagement(r.Context())
 		} else if stockText(input, "action") == "apply-bands" {
@@ -956,6 +968,8 @@ func (u *webUI) stockCommand(r *http.Request, password string, input object) (ob
 			return nil, fmt.Errorf("此功能已从 U30 Air 控制台移除")
 		case method == "set" && cmd == 116:
 			return u.setZTEMobileData(r.Context(), payload)
+		case method == "set" && cmd == 115 && u.esimChanging.Load():
+			return nil, fmt.Errorf("SIM 卡正在切换，请等驻网后再保存首选网络")
 		case method == "set" && cmd == 128 && u.zteB14:
 			return u.setZTERoamingPolicy(r.Context(), payload)
 		case method == "set" && cmd == 600 && u.zteB14:

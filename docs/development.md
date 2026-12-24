@@ -5,7 +5,7 @@
 - `internal/sms/` 用只读 SQLite 查询 Android 提供商的数据库，支持包含 WAL 的在用数据库。用户发出的已读和删除操作由现有 Android 内容提供商接口处理。
 - `module/` 为独立的 Magisk 安装模板。构建时从源码生成主程序，三份可选服务核心放在 `module/bin/`，整个目录由 Git 忽略。
 
-首次在新的检出目录构建时，把 OpenList v4.2.10 官方 Android ARM64 可执行文件和 Tailscale 1.104.7 官方 ARM64 静态包中的两个可执行文件放入 `module/bin/`。[OpenList 官方发布页](https://github.com/OpenListTeam/OpenList/releases/tag/v4.2.10) · [Tailscale 官方包](https://pkgs.tailscale.com/stable/)
+首次在新的检出目录构建时，运行 `sh scripts/build-lpac.sh`。随后运行模块构建。缺少 OpenList 或 Tailscale 核心时，脚本会获取并校验固定版本。离线构建可把 OpenList v4.2.10 官方 Android ARM64 可执行文件和 Tailscale 1.104.7 官方 ARM64 静态包中的两个可执行文件预置到 `module/bin/`。[OpenList 官方发布页](https://github.com/OpenListTeam/OpenList/releases/tag/v4.2.10) · [Tailscale 官方包](https://pkgs.tailscale.com/stable/)
 
 运行 `go test ./...`、`go vet ./...` 和 `sh scripts/build-module.sh`。需要本地回环监听权限以运行 HTTP 和 SSH 测试。
 

@@ -2621,12 +2621,28 @@ function renderCellularRows() {
   const neighbors = reportedNeighbors(radio);
   const signalRows = [['LTE', [radio.rsrp, radio.rsrq, radio.sinr]],
     ['NR', [radio.ss_rsrp, radio.ss_rsrq, radio.ss_sinr]]].filter(([,values]) => values.some(value => value != null));
+  const recovery = telemetry.nrRecovery;
+  const recoveryStatus = recovery && {
+    '5g':'已连接 5G', unarmed:'等待首次观测到 5G', waiting:'等待回切',
+    trying:'正在尝试 5G', restoring:'正在恢复原选网模式', manual:'已手动关闭 5G',
+    restricted:'系统当前限制 5G', 'data-off':'移动数据关闭', unavailable:'等待蜂窝驻网',
+  }[recovery.status];
+  const recoveryResult = recovery && {
+    recovered:'已恢复 5G', 'not-recovered':'未确认恢复 5G', failed:'选网请求失败', interrupted:'验证中断',
+    verifying:'正在核对 5G 数据会话', attempting:'正在尝试', 'restore-pending':'等待恢复原选网模式',
+  }[recovery.result];
+  const nextRecovery = recovery?.nextAttempt && recovery.nextAttempt > Date.now()
+    ? new Date(recovery.nextAttempt).toLocaleTimeString('zh-CN', {hour12:false}) : '';
   rows('radio', [
     ...identifiers,
     ['运营商 / 制式', [carrier, rat].filter(Boolean).join(' · '), undefined,
       zte ? {name:carrier, suffix:rat, wfc:telemetry.wifiCalling} : undefined],
     ...(mainSIM ? [['驻网状态', mainSIM.simState === 'ABSENT' ? '未插卡' : simRegistration(mainSIM)]] : []),
     ...(radio.registrationError ? [['驻网诊断', radio.registrationError]] : []),
+    ...(recovery ? [
+      ['5G 自动回切', [recoveryStatus, nextRecovery && '下次 ' + nextRecovery].filter(Boolean).join(' · ')],
+      ['回切成效', [recovery.attempts + ' 次尝试', recovery.successes + ' 次成功', recoveryResult].filter(Boolean).join(' · ')],
+    ] : []),
     ['PLMN', cell.mcc && cell.mnc ? cell.mcc + cell.mnc : ''],
     ['小区 ID', cell.id], ['TAC / LAC', cell.area], ['PCI / 扰码', cell.pci], ['ARFCN', cell.channel],
     ['频段', radio.band], ...(radio.bandwidth == null ? [] : [['带宽', radio.bandwidth]]),
@@ -5595,6 +5611,7 @@ function applyZTEControlLimits(page) {
     page.querySelector('#advanced-' + id)?.remove();
   }
   page.querySelector('[data-action="adv:reset"]')?.remove();
+  mountZTEPreferredNetwork(page);
   const form = page.querySelector('#form-wifi-radio');
   if (form) {
     for (const el of form.querySelectorAll('input, select, textarea, button')) {
@@ -5609,6 +5626,75 @@ function applyZTEControlLimits(page) {
       form.append(note);
     }
   }
+}
+
+function mountZTEPreferredNetwork(page) {
+  const native = page.querySelector('#adv-mobile-networkselection');
+  if (!native || !password) return;
+  native.closest('label')?.setAttribute('hidden', '');
+  const form = native.form;
+  if (form.parentElement.querySelector('[data-network-preference]')) return;
+  const row = document.createElement('form');
+  row.dataset.networkPreference = '';
+  row.dataset.zteSave = '';
+  row.className = 'advanced-actions';
+  const select = document.createElement('select');
+  for (const [value, label] of [['0','自动 · 5G / 4G / 3G'],['1','4G / 3G'],['4','仅 5G'],['3','5G / 4G'],['5','仅 4G'],['2','仅 3G']]) {
+    select.add(new Option(label, value));
+  }
+  select.value = '';
+  select.disabled = true;
+  const picker = themedSelect(select, '正在读取');
+  picker.querySelector('button').setAttribute('aria-label', '首选网络');
+  const save = actionButton('保存');
+  save.type = 'submit';
+  save.className = 'button primary';
+  save.disabled = true;
+  const status = document.createElement('output');
+  row.append(document.createTextNode('首选网络'), picker, save, status);
+  form.before(row);
+  let current = '', saving = false;
+  const show = (value, force = false) => {
+    current = value;
+    syncValue(select, value, force);
+    select.disabled = saving || !current;
+    save.disabled = select.disabled || select.value === current;
+    syncPickers.get(select)?.();
+  };
+  const read = registerRefresh(row, async () => {
+    if (saving || select.value !== current) return false;
+    try {
+      const data = await (await post('mobile/settings', {action:'network-preference'})).json();
+      if (row.isConnected && !saving && select.value === current) {
+        if (!current) setText(status, '');
+        show(String(data.networkselection));
+      }
+    } catch (error) {
+      if (!current) showSaveResult(status, 'error', error, '读取');
+      return false;
+    }
+  });
+  select.addEventListener('change', () => { save.disabled = select.value === current; });
+  row.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (saving || !current || !select.value || select.value === current) return;
+    const requested = select.value;
+    saving = true;
+    show(current);
+    try {
+      if (!await confirmAction('保存首选网络？蜂窝连接可能短暂中断。')) return;
+      showSaveResult(status, 'pending');
+      const data = await (await post('stock/set', {cmd:115, networkselection:requested})).json();
+      show(String(data.networkselection), true);
+      showSaveResult(status, 'success');
+    } catch (error) {
+      showSaveResult(status, 'error', error);
+    } finally {
+      saving = false;
+      show(current);
+    }
+  });
+  void read();
 }
 
 function zteSettingsCard(page, id, title, collapsible = false) {
@@ -7442,6 +7528,9 @@ function mountZTEDeviceSettings(page) {
       page.querySelector('#zte-device-settings-device')?.prepend(usb.closest('.panel'));
     }
     if (!page.querySelector('#zte-ota-protection')) system.after(otaProtectionPanel());
+    if (!page.querySelector('#zte-module-update')) {
+      page.querySelector('#zte-ota-protection').after(moduleUpdatePanel());
+    }
     if (!page.querySelector('#zte-reboot-schedule')) {
       (page.querySelector('#zte-usb') || system).after(rebootSchedulePanel());
     }
@@ -7503,6 +7592,79 @@ function mountZTEDeviceSettings(page) {
       readCard(content, 'stock/query', state => setText(status, apply(state)), status, {cmd:403});
     }
   }
+}
+
+function moduleUpdatePanel() {
+  const card = block('模块更新', 'module-update');
+  card.id = 'zte-module-update';
+  const rows = card.querySelector('.advanced-content');
+  const versions = document.createElement('p');
+  versions.className = 'field-note';
+  const select = document.createElement('select');
+  select.append(new Option('自动 · 国内优先', 'auto'), new Option('国内镜像', 'domestic'), new Option('GitHub', 'github'));
+  const check = actionButton('检查更新');
+  const install = actionButton('安装更新');
+  check.disabled = install.disabled = select.disabled = true;
+  const status = document.createElement('output');
+  status.setAttribute('aria-live', 'polite');
+  const controls = document.createElement('div');
+  controls.className = 'advanced-actions';
+  controls.append(field('更新源', themedSelect(select, '选择更新源')), check, install);
+  rows.append(versions, controls, status);
+  tip(rows, '安装后在下次设备重启时启用新版。');
+  let state, timer, requesting = false, operation = '';
+  const request = async (action = '', fields = {}) => {
+    if (requesting || !card.isConnected) return;
+    clearTimeout(timer);
+    requesting = true;
+    check.disabled = install.disabled = true;
+    if (action) {
+      operation = action;
+      select.disabled = true;
+      syncPickers.get(select)?.();
+      showSaveResult(status, 'pending', '', action === 'check' ? '检查' : '安装');
+    }
+    try {
+      state = await (await post('device/module-update', {action, ...fields})).json();
+      syncValue(select, state.source, Boolean(action));
+      const newest = state.latest?.version;
+      const pending = state.pending?.version;
+      const origin = state.latest?.source === 'domestic' ? '国内镜像' : 'GitHub';
+      setText(versions, [
+        state.current.version && '当前 v' + state.current.version,
+        newest && '源版本 v' + newest + ' · ' + origin,
+        pending && '待重启 v' + pending,
+      ].filter(Boolean).join(' · '));
+      const busy = ['checking', 'downloading', 'staging'].includes(state.phase);
+      const change = operation === 'install' ? '安装' : '检查';
+      if (busy) {
+        setText(status, {checking:'正在检查更新', downloading:'正在下载并校验安装包', staging:'Magisk 正在暂存更新'}[state.phase]);
+        timer = setTimeout(() => { if (card.isConnected) void request(); }, 1500);
+      } else if (state.error) showSaveResult(status, 'error', state.error, '更新');
+      else if (pending) setText(status, '新版已暂存，设备重启后生效');
+      else if (newest) showSaveResult(status, 'success', state.available ? '有可用更新' : '当前版本无需更新', change);
+      else setText(status, '');
+      select.disabled = check.disabled = busy;
+      install.disabled = busy || !state.available || select.value !== state.source;
+    } catch (error) {
+      showSaveResult(status, 'error', error, '更新');
+      select.disabled = check.disabled = false;
+    } finally {
+      requesting = false;
+      syncPickers.get(select)?.();
+    }
+  };
+  select.addEventListener('change', () => {
+    install.disabled = !state?.available || select.value !== state.source;
+  });
+  check.addEventListener('click', () => void request('check', {source:select.value}));
+  install.addEventListener('click', async () => {
+    const {source, latest} = state;
+    if (!await confirmAction('暂存 v' + latest.version + '？将在设备下次重启时启用。')) return;
+    void request('install', {source, versionCode:latest.versionCode});
+  });
+  void registerRefresh(card, () => request())();
+  return card;
 }
 
 function otaProtectionPanel() {

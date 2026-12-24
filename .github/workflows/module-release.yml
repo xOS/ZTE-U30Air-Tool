@@ -1,0 +1,136 @@
+name: Build and release Magisk module
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: module-${{ github.ref_type == 'tag' && 'release' || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+      - name: Verify version and test
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version=//p' module/module.prop)
+          if [[ "$GITHUB_REF_TYPE" = tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag must match module/module.prop (v$version)"
+            exit 1
+          fi
+          go mod verify
+          go test ./...
+      - name: Set up Zig
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/zig"
+          tar -xf "$RUNNER_TEMP/zig.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/zig"
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - name: Build Android ARM64 package
+        shell: bash
+        run: |
+          sh scripts/build-lpac.sh
+          sh scripts/build-module.sh
+          version=$(sed -n 's/^version=//p' module/module.prop)
+          python3 scripts/release-module.py "dist/ZTE-U30Air-Tool-v$version.zip" "v$version"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZTE-U30Air-Tool-Magisk
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag' && github.event_name == 'push' && github.repository == 'xOS/ZTE-U30Air-Tool'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ZTE-U30Air-Tool-Magisk
+          path: dist
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag=$GITHUB_REF_NAME
+          current=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
+          if [ -n "$current" ]; then
+            if [ "$current" = "$tag" ]; then
+              echo "::error::This version has already been published; publish a new tag to replace it."
+              exit 1
+            fi
+            if gh release view "$current" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx 'update.json'; then
+              prior=$(gh release download "$current" --repo "$GITHUB_REPOSITORY" --pattern update.json --output - | jq -er '.versionCode')
+              next=$(jq -er '.versionCode' dist/update.json)
+              if [ "$next" -le "$prior" ]; then
+                echo "::error::Magisk versionCode must increase from $prior."
+                exit 1
+              fi
+            fi
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --latest --generate-notes \
+            "dist/ZTE-U30Air-Tool-$tag.zip" dist/update.json dist/checksums.txt dist/changelog.md
+
+  mirror:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ZTE-U30Air-Tool-Magisk
+          path: dist
+      - name: Publish domestic update feed to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if [[ -z "$AWS_ACCESS_KEY_ID$AWS_SECRET_ACCESS_KEY$R2_ACCOUNT_ID$R2_BUCKET" ]]; then
+            echo "::warning::R2 secrets are unset. GitHub Releases is live; the domestic feed was skipped."
+            exit 0
+          fi
+          : "${AWS_ACCESS_KEY_ID:?Missing R2_ACCESS_KEY_ID}"
+          : "${AWS_SECRET_ACCESS_KEY:?Missing R2_SECRET_ACCESS_KEY}"
+          : "${R2_ACCOUNT_ID:?Missing R2_ACCOUNT_ID}"
+          : "${R2_BUCKET:?Missing R2_BUCKET}"
+          tag=$GITHUB_REF_NAME
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [ "$tag" != "$latest" ]; then
+            echo "The domestic pointer is reserved for the current latest release."
+            exit 0
+          fi
+          endpoint="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+          prefix="s3://$R2_BUCKET/zte-u30air-tool"
+          for asset in "ZTE-U30Air-Tool-$tag.zip" checksums.txt changelog.md; do
+            aws s3 cp "dist/$asset" "$prefix/$tag/$asset" --endpoint-url "$endpoint" \
+              --no-progress --cache-control 'public, max-age=31536000, immutable'
+          done
+          aws s3 cp dist/mirror/update.json "$prefix/update.json" --endpoint-url "$endpoint" \
+            --no-progress --content-type application/json --cache-control 'no-store, max-age=0'

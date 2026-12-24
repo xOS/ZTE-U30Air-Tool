@@ -67,6 +67,9 @@ func (u *webUI) mobileRadio(ctx context.Context, password string) object {
 		radio["qosContexts"] = qos
 	}
 	result := object{"radio": radio, "refreshing": factoryBusy || qosBusy, "wifiCalling": u.withLiveWFCSMS(wfc)}
+	if u.nrRecovery != nil {
+		result["nrRecovery"] = u.nrRecovery.view()
+	}
 	if u.zteB14 {
 		m := &u.live
 		m.mu.Lock()
@@ -234,20 +237,30 @@ func activeAndroidInternetAPN(dump string) string {
 }
 
 // Capture the modem state before a reboot can discard Android's radio log.
-// Observe only, and log only changes so prolonged use does not grow the log.
+// Reuse these samples to trigger recovery after a sustained fallback.
 func (u *webUI) observeRadioFallback(ctx context.Context) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	run := u.runner()
 	var lastType, lastObservation string
-	var next time.Time
+	var next, restoreRetryAt time.Time
 	for ctx.Err() == nil {
 		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if recovery := u.nrRecovery; recovery != nil && !time.Now().Before(restoreRetryAt) &&
+			recovery.restoreDue() && u.stock.zte.mu.TryLock() {
+			if recovery.restore(probe, run) != nil {
+				restoreRetryAt = time.Now().Add(nrRestoreRetry)
+			}
+			u.stock.zte.mu.Unlock()
+		}
+		var recoverySample nrObservation
+		var recoveryDue bool
 		raw, err := run(probe, getpropPath, "gsm.network.type")
 		mode := strings.TrimSpace(string(raw))
 		if err == nil && mode != "" && !u.esimChanging.Load() && (mode != lastType || time.Now().After(next)) {
 			slot := strconv.Itoa(int(u.stock.zte.slot.Load()))
 			dataSetting := "未知"
+			recoverySample.sub = -1
 			if data, err := readQuotaMobileData(probe, run); err == nil {
 				dataSetting = strconv.FormatBool(data.enabled)
 				output, err := run(probe, "/system/bin/content", "query", "--uri", "content://telephony/siminfo",
@@ -255,6 +268,7 @@ func (u *webUI) observeRadioFallback(ctx context.Context) {
 				if rows := contentRows(string(output), []string{"sim_id"}); err == nil && len(rows) == 1 &&
 					(rows[0]["sim_id"] == "0" || rows[0]["sim_id"] == "1") {
 					slot = rows[0]["sim_id"]
+					recoverySample.sub, recoverySample.slot, recoverySample.data = data.subID, slot, data.enabled
 				}
 			}
 			registry := u.registry.sample(probe, slot)
@@ -269,6 +283,12 @@ func (u *webUI) observeRadioFallback(ctx context.Context) {
 				if apn != "" {
 					qos = internetQoS(object{"c_apn": apn}, u.zteModemQoS(probe, rat, slot), rat)
 				}
+			}
+			if recovery := u.nrRecovery; recovery != nil {
+				recoverySample.fiveG = rat == "NR" || registry["mode"] == "5G NSA"
+				recoverySample.lte = rat == "LTE" && !recoverySample.fiveG
+				recoverySample.hasInternet = apn != ""
+				recoveryDue = recovery.observe(time.Now(), recoverySample)
 			}
 			observation := fmt.Sprintf("卡槽=%s 移动数据=%s 制式=%s 驻网=%s %s 频段=%v PCI=%v ARFCN=%v APN=%q QoS=%v AMBR下行=%v 上行=%v kbps %s",
 				slot, dataSetting, mode, rat, stockText(registry, "mode"), cell["band"], cell["pci"], cell["channel"],
@@ -285,6 +305,9 @@ func (u *webUI) observeRadioFallback(ctx context.Context) {
 			}
 		}
 		cancel()
+		if recoveryDue {
+			u.nrRecovery.attempt(ctx, u, recoverySample)
+		}
 		select {
 		case <-ctx.Done():
 		case <-ticker.C:

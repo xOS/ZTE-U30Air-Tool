@@ -147,13 +147,21 @@ type quotaMobileData struct {
 	enabled bool
 }
 
-func readQuotaMobileData(ctx context.Context, run commandFunc) (quotaMobileData, error) {
+func activeDataSubscription(ctx context.Context, run commandFunc) (int, error) {
 	raw, err := run(ctx, settingsPath, "get", "global", "multi_sim_data_call")
 	sub, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
 	if err != nil || parseErr != nil || sub < 0 || sub >= 2147483646 {
-		return quotaMobileData{}, fmt.Errorf("暂时无法确认活动数据 SIM 卡")
+		return 0, fmt.Errorf("暂时无法确认活动数据 SIM 卡")
 	}
-	raw, err = run(ctx, settingsPath, "get", "global", "mobile_data"+strconv.Itoa(sub))
+	return sub, nil
+}
+
+func readQuotaMobileData(ctx context.Context, run commandFunc) (quotaMobileData, error) {
+	sub, err := activeDataSubscription(ctx, run)
+	if err != nil {
+		return quotaMobileData{}, err
+	}
+	raw, err := run(ctx, settingsPath, "get", "global", "mobile_data"+strconv.Itoa(sub))
 	if err == nil && strings.TrimSpace(string(raw)) == "null" {
 		raw, err = run(ctx, settingsPath, "get", "global", "mobile_data")
 	}
