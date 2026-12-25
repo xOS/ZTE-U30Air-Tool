@@ -931,7 +931,7 @@ const modules = {
   'network-status': {title:zte ? 'SIM 管理' : '网络状态', group:'network', icon:zte ? 'sim' : 'signal', after:'devices'},
   'network-settings': {title:'网络设置', group:'network-tools', icon:'settings', page:'more'},
   hosts: {title:'域名映射', group:'network-tools', icon:'globe'},
-  'zte-hotspot-loc': {title:'基站定位', group:'network-tools', icon:'cell-loc', after:'hosts'},
+  'zte-hotspot-loc': {title:'基站定位', group:'network-tools', icon:'zte-base-loc', after:'hosts'},
   openlist: {title:'OpenList', group:'network-services', after:'tail-net'},
   ssh: {title:'SSH 服务', group:'hardware', icon:'terminal', after:'at'},
   calls: {title:'通话服务', group:'messages', icon:'phone', after:'sms'},
@@ -947,7 +947,8 @@ const glyphPaths = {
   hardware: '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/>',
   indicators: '<path d="M8.5 17v-1.7a6 6 0 1 1 7 0V17m-7 0h7m-6 3h5M12 1v1M3 6l1.5 1M21 6l-1.5 1M2 12h1.5m17 0H22"/>',
   diagnostics: '<path d="M3 12h4l2-5 4 10 3-5h5"/>',
-  'cell-loc': '<path d="M12 3v4"/><path d="M9.5 7 12 4.5 14.5 7"/><path d="M6.5 12a5.5 5.5 0 0 1 11 0"/><path d="M12 16v2"/><path d="M9.5 22a2.5 2.5 0 0 1 5 0c0-1.4-1.1-2.5-2.5-2.5S9.5 20.6 9.5 22Z"/>',
+  'zte-base-loc': '<path d="M6.85 15.95C4.25 16.5 2.8 17.4 2.8 18.45c0 1.55 4.1 2.8 9.2 2.8s9.2-1.25 9.2-2.8c0-1.05-1.45-1.95-4.05-2.5" stroke-width="1.7" opacity=".58"/>' +
+    '<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M12 2.35a6.1 6.1 0 0 0-6.1 6.1c0 3.22 3.15 6.54 5.31 8.37a1.22 1.22 0 0 0 1.58 0c2.16-1.83 5.31-5.15 5.31-8.37a6.1 6.1 0 0 0-6.1-6.1Zm0 3.83a2.27 2.27 0 1 1 0 4.54 2.27 2.27 0 0 1 0-4.54Z"/>',
   speed: '<path d="M7 3v16m-4-4 4 4 4-4m6 6V5m-4 4 4-4 4 4"/>',
   storage: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 14h18m-13 3h.01m3.5 0h.01" stroke-width="2"/>',
   memory: '<rect x="2.5" y="6" width="19" height="10" rx="2"/><path d="M6 16v2m4-2v2m4-2v2m4-2v2M7 9v4m5-4v4m5-4v4"/>',
@@ -1021,7 +1022,6 @@ const filledGlyphs = {
   send: '<path fill="currentColor" stroke="none" d="m2.9 4.4 18.6 6.5c1 .4.9 1.3 0 1.7L3.1 19.7c-.7.3-1.3-.3-1.1-.9l2.5-5.9 8.8-.9-8.7-1-2.6-5.7c-.3-.6.3-1.2.9-.9Z"/>',
   hardware: '<rect x="5.3" y="5.3" width="13.4" height="13.4" rx="3" fill="currentColor" stroke="none"/><rect x="9.4" y="9.4" width="5.2" height="5.2" rx="1" fill="white" stroke="none"/><path d="M9 2.8v2.4m6-2.4v2.4M9 18.8v2.4m6-2.4v2.4M2.8 9h2.4m-2.4 6h2.4m13.6-6h2.4m-2.4 6h2.4"/>',
   diagnostics: '<rect x="2.5" y="4.2" width="19" height="15.6" rx="4" fill="currentColor" stroke="none"/><path d="M5.5 12h3l1.6-3.5 3.7 7 1.8-3.5h2.9" stroke="white"/>',
-  'cell-loc': '<path fill="currentColor" stroke="none" d="M11 3h2v4h-2V3Zm-3.5 4 1.5-1.5L12 7l3-1.5L16.5 7 12 4 7.5 7ZM7 12a5 5 0 0 1 10 0H7Zm1.5 3h7v2h-7v-2Zm2.5 5a2.5 2.5 0 0 0 5 0h-5Z"/><path d="M7 12a5 5 0 0 1 10 0" fill="none" stroke="white" stroke-width="1.35" opacity=".9"/>',
   traffic: '<path fill="currentColor" stroke="none" d="M10.7 2.8v10.5h10.5A9.35 9.35 0 1 1 10.7 2.8Z"/><path fill="currentColor" stroke="none" opacity=".5" d="M13.1 2.8a9.4 9.4 0 0 1 8.1 8.1h-8.1Z"/>',
   uptime: '<circle cx="12" cy="12" r="9.6" fill="currentColor" stroke="none"/><path d="M12 6.5v5.6l3.3 2" stroke="white" stroke-width="2"/>',
   devices: '<rect x="2.3" y="3.8" width="16" height="11.6" rx="2.5" fill="currentColor" opacity=".52" stroke="none"/><path d="M5.4 18h5.9"/><rect x="14.2" y="9.3" width="7.5" height="11.4" rx="2" fill="currentColor" stroke="none"/><path d="M17.3 18h1.3" stroke="white"/>',
@@ -1131,6 +1131,26 @@ function openModule(name, view = '') {
   scheduleSync();
 }
 
+function moduleShortcutGlyph(name, module) {
+  return glyph(module.icon || name, name === 'battery' ? navigationBatteryGlyph : undefined);
+}
+
+function syncModuleShortcut(button, name, module) {
+  const labelText = module.sidebarLabel || module.label || module.title;
+  let label = button.querySelector(':scope > span');
+  if (!label) {
+    label = document.createElement('span');
+    button.append(label);
+  }
+  if (label.textContent !== labelText) label.textContent = labelText;
+  const iconName = module.icon || name;
+  const glyphEl = button.querySelector(':scope > .zte-glyph, :scope > svg.icon');
+  if (!glyphEl || glyphEl.getAttribute('data-glyph') !== iconName) {
+    glyphEl?.remove();
+    button.insertAdjacentHTML('afterbegin', moduleShortcutGlyph(name, module));
+  }
+}
+
 function moduleShortcuts(sidebar) {
   for (const [name, module] of Object.entries(modules)) {
     const parent = sidebar.querySelector('[data-navigation="' + module.group + '"]');
@@ -1141,14 +1161,18 @@ function moduleShortcuts(sidebar) {
       button.type = 'button';
       button.className = 'nav-item';
       button.dataset.module = name;
-      button.insertAdjacentHTML('afterbegin', glyph(module.icon || name, name === 'battery' ? navigationBatteryGlyph : undefined));
-      const label = document.createElement('span');
-      label.textContent = module.sidebarLabel || module.label || module.title;
-      button.append(label);
-      const after = module.after;
-      const previous = after && parent.querySelector('[data-module="' + after + '"], [data-action="nav:' + after + '"]');
-      if (previous) previous.after(button);
-      else parent.append(button);
+      button.insertAdjacentHTML('afterbegin', moduleShortcutGlyph(name, module));
+      button.append(document.createElement('span'));
+      parent.append(button);
+    }
+    syncModuleShortcut(button, name, module);
+    const after = module.after;
+    const previous = after && parent.querySelector('[data-module="' + after + '"], [data-action="nav:' + after + '"]');
+    if (previous && button.previousElementSibling !== previous) previous.after(button);
+  }
+  for (const group of sidebar.querySelectorAll('.zte-nav-group[data-navigation]')) {
+    for (const stale of group.querySelectorAll('[data-module]')) {
+      if (!Object.hasOwn(modules, stale.dataset.module)) stale.remove();
     }
   }
 }
@@ -1185,6 +1209,7 @@ function restoreSidebar(sidebar) {
 }
 
 function showMoreMenu() {
+  groupNavigation();
   const sidebar = app.querySelector('.zte-console-sidebar');
   if (!sidebar) return;
   let dialog = app.querySelector('.zte-more-menu');

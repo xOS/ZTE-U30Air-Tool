@@ -3187,6 +3187,7 @@ html:has(#app > .zte-console-header) { scroll-padding-top: 76px; }
 #app > :is(.zte-console-sidebar, .zte-more-menu) :is([data-action="nav:wifi"], [data-action="nav:forward"]) { --glyph: var(--admin-green); }
 #app > :is(.zte-console-sidebar, .zte-more-menu) :is([data-module="traffic"], [data-module="hardware"], [data-module="indicators"]) { --glyph: var(--admin-orange); }
 #app > :is(.zte-console-sidebar, .zte-more-menu) :is([data-module="hosts"], [data-module="ssh"], [data-module="tail-net"]) { --glyph: var(--admin-violet); }
+#app > :is(.zte-console-sidebar, .zte-more-menu) [data-module="zte-hotspot-loc"] { --glyph: var(--admin-blue); }
 #app .header-actions [data-action="nav:sms"] > svg,
 #app > :is(.zte-console-sidebar, .zte-more-menu) .nav-item[data-action="nav:sms"] > svg {
   color: var(--glyph-amber);
@@ -4765,4 +4766,3 @@ form > .zte-save-feedback { grid-column: 1 / -1; }
   margin: 8px 0 0; padding: 8px; border-radius: 8px; background: var(--surface-container-low);
   font-size: 11px; line-height: 1.5;
 }
-#app > :is(.zte-console-sidebar, .zte-more-menu) [data-module="zte-hotspot-loc"] { --glyph: var(--admin-violet); }
