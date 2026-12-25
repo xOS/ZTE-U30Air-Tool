@@ -931,6 +931,7 @@ const modules = {
   'network-status': {title:zte ? 'SIM 管理' : '网络状态', group:'network', icon:zte ? 'sim' : 'signal', after:'devices'},
   'network-settings': {title:'网络设置', group:'network-tools', icon:'settings', page:'more'},
   hosts: {title:'域名映射', group:'network-tools', icon:'globe'},
+  'zte-hotspot-loc': {title:'基站定位', group:'network-tools', icon:'cell-loc', after:'hosts'},
   openlist: {title:'OpenList', group:'network-services', after:'tail-net'},
   ssh: {title:'SSH 服务', group:'hardware', icon:'terminal', after:'at'},
   calls: {title:'通话服务', group:'messages', icon:'phone', after:'sms'},
@@ -946,6 +947,7 @@ const glyphPaths = {
   hardware: '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/>',
   indicators: '<path d="M8.5 17v-1.7a6 6 0 1 1 7 0V17m-7 0h7m-6 3h5M12 1v1M3 6l1.5 1M21 6l-1.5 1M2 12h1.5m17 0H22"/>',
   diagnostics: '<path d="M3 12h4l2-5 4 10 3-5h5"/>',
+  'cell-loc': '<path d="M12 3v4"/><path d="M9.5 7 12 4.5 14.5 7"/><path d="M6.5 12a5.5 5.5 0 0 1 11 0"/><path d="M12 16v2"/><path d="M9.5 22a2.5 2.5 0 0 1 5 0c0-1.4-1.1-2.5-2.5-2.5S9.5 20.6 9.5 22Z"/>',
   speed: '<path d="M7 3v16m-4-4 4 4 4-4m6 6V5m-4 4 4-4 4 4"/>',
   storage: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 14h18m-13 3h.01m3.5 0h.01" stroke-width="2"/>',
   memory: '<rect x="2.5" y="6" width="19" height="10" rx="2"/><path d="M6 16v2m4-2v2m4-2v2m4-2v2M7 9v4m5-4v4m5-4v4"/>',
@@ -1019,6 +1021,7 @@ const filledGlyphs = {
   send: '<path fill="currentColor" stroke="none" d="m2.9 4.4 18.6 6.5c1 .4.9 1.3 0 1.7L3.1 19.7c-.7.3-1.3-.3-1.1-.9l2.5-5.9 8.8-.9-8.7-1-2.6-5.7c-.3-.6.3-1.2.9-.9Z"/>',
   hardware: '<rect x="5.3" y="5.3" width="13.4" height="13.4" rx="3" fill="currentColor" stroke="none"/><rect x="9.4" y="9.4" width="5.2" height="5.2" rx="1" fill="white" stroke="none"/><path d="M9 2.8v2.4m6-2.4v2.4M9 18.8v2.4m6-2.4v2.4M2.8 9h2.4m-2.4 6h2.4m13.6-6h2.4m-2.4 6h2.4"/>',
   diagnostics: '<rect x="2.5" y="4.2" width="19" height="15.6" rx="4" fill="currentColor" stroke="none"/><path d="M5.5 12h3l1.6-3.5 3.7 7 1.8-3.5h2.9" stroke="white"/>',
+  'cell-loc': '<path fill="currentColor" stroke="none" d="M11 3h2v4h-2V3Zm-3.5 4 1.5-1.5L12 7l3-1.5L16.5 7 12 4 7.5 7ZM7 12a5 5 0 0 1 10 0H7Zm1.5 3h7v2h-7v-2Zm2.5 5a2.5 2.5 0 0 0 5 0h-5Z"/><path d="M7 12a5 5 0 0 1 10 0" fill="none" stroke="white" stroke-width="1.35" opacity=".9"/>',
   traffic: '<path fill="currentColor" stroke="none" d="M10.7 2.8v10.5h10.5A9.35 9.35 0 1 1 10.7 2.8Z"/><path fill="currentColor" stroke="none" opacity=".5" d="M13.1 2.8a9.4 9.4 0 0 1 8.1 8.1h-8.1Z"/>',
   uptime: '<circle cx="12" cy="12" r="9.6" fill="currentColor" stroke="none"/><path d="M12 6.5v5.6l3.3 2" stroke="white" stroke-width="2"/>',
   devices: '<rect x="2.3" y="3.8" width="16" height="11.6" rx="2.5" fill="currentColor" opacity=".52" stroke="none"/><path d="M5.4 18h5.9"/><rect x="14.2" y="9.3" width="7.5" height="11.4" rx="2" fill="currentColor" stroke="none"/><path d="M17.3 18h1.3" stroke="white"/>',
@@ -1706,6 +1709,7 @@ function mount(page, mode) {
     if (mode === 'ssh') root.append(sshPanel());
     if (mode === 'openlist') root.append(...openListPanels());
     if (mode === 'hosts') root.append(hostMappingsPanel());
+    if (mode === 'zte-hotspot-loc') root.append(...zteHotspotLocPanels());
     if (mode === 'external') root.append(externalUSBPanel());
     if (mode === 'calls') root.append(callHistoryPanel());
     if (mode === 'battery') {
@@ -8045,6 +8049,526 @@ function sshPanel() {
   return card;
 }
 
+let zteHotspotLocLeafletLoad;
+
+function ensureZteHotspotLocLeaflet() {
+  if (globalThis.L) return Promise.resolve();
+  if (zteHotspotLocLeafletLoad) return zteHotspotLocLeafletLoad;
+  zteHotspotLocLeafletLoad = (async () => {
+    if (!document.querySelector('link[data-zte-console-map]')) {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = '/pkg/zte-map/leaflet.css';
+      link.dataset.zteConsoleMap = '1';
+      document.head.append(link);
+    }
+    await new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = '/pkg/zte-map/leaflet.js';
+      script.onload = resolve;
+      script.onerror = () => reject(new Error('无法加载地图组件'));
+      document.head.append(script);
+    });
+    L.Icon.Default.mergeOptions({
+      iconUrl: '/pkg/zte-map/images/marker-icon.png',
+      iconRetinaUrl: '/pkg/zte-map/images/marker-icon-2x.png',
+      shadowUrl: '/pkg/zte-map/images/marker-shadow.png',
+      iconSize: [25, 41],
+      iconAnchor: [12, 41],
+      popupAnchor: [1, -34],
+      shadowSize: [41, 41],
+      shadowAnchor: [12, 41],
+    });
+  })();
+  return zteHotspotLocLeafletLoad;
+}
+
+function zteHotspotLocPreferGaode(lat, lon) {
+  return lat >= 18 && lat <= 54 && lon >= 73 && lon <= 135;
+}
+
+function zteHotspotLocPinIcon() {
+  return L.icon({
+    iconUrl: '/pkg/zte-map/images/marker-icon.png',
+    iconRetinaUrl: '/pkg/zte-map/images/marker-icon-2x.png',
+    shadowUrl: '/pkg/zte-map/images/marker-shadow.png',
+    iconSize: [25, 41],
+    iconAnchor: [12, 41],
+    popupAnchor: [1, -34],
+    shadowSize: [41, 41],
+    shadowAnchor: [12, 41],
+  });
+}
+
+function zteHotspotLocPanels() {
+  const sideColumn = document.createElement('div');
+  sideColumn.className = 'zte-card-column zte-hotspot-loc-side';
+  const card = block('基站定位服务', 'zte-hotspot-loc-service');
+  card.classList.add('zte-hotspot-loc-service');
+  const content = card.querySelector('.advanced-content');
+  const status = document.createElement('p');
+  status.setAttribute('aria-live', 'polite');
+  status.textContent = '正在读取定位改写状态';
+  const hostNote = document.createElement('p');
+  hostNote.className = 'field-note';
+  const readyBanner = document.createElement('p');
+  readyBanner.className = 'zte-hotspot-loc-ready';
+  readyBanner.setAttribute('aria-live', 'polite');
+  readyBanner.hidden = true;
+  const activityNote = document.createElement('p');
+  activityNote.className = 'zte-hotspot-loc-activity field-note';
+  activityNote.setAttribute('aria-live', 'polite');
+  const verifyNote = document.createElement('p');
+  verifyNote.className = 'field-note zte-hotspot-loc-verify';
+  verifyNote.setAttribute('aria-live', 'polite');
+  const start = actionButton('启动透明改写');
+  const stop = actionButton('停止');
+  const ops = document.createElement('div');
+  ops.className = 'advanced-actions';
+  ops.append(start, stop);
+  const form = document.createElement('form');
+  const fields = document.createElement('fieldset');
+  fields.className = 'advanced-fields';
+  const port = document.createElement('input');
+  port.type = 'number';
+  port.min = '1';
+  port.max = '65535';
+  port.required = true;
+  const autoStart = document.createElement('input');
+  autoStart.type = 'checkbox';
+  const saveSettings = actionButton('保存配置');
+  saveSettings.type = 'submit';
+  const feedback = document.createElement('output');
+  feedback.setAttribute('aria-live', 'polite');
+  fields.append(field('监听端口', port), switchRow('开机自启', autoStart), saveSettings);
+  form.append(fields, feedback);
+  content.append(workspaceSummary('服务状态', status, hostNote), readyBanner, activityNote, verifyNote, ops, form);
+  tip(content, '仅将 Apple 定位相关域名的 443 流量重定向到本机改写（/clls/wloc），其它网站与应用 HTTPS 直连，不断网。右侧地图选点并保存；境外请用右上角图层切换为 OpenStreetMap。仅适用于未修复 CVE-2026-114015 的 iOS/iPadOS。');
+  sideColumn.append(card);
+
+  const dataColumn = document.createElement('div');
+  dataColumn.className = 'zte-card-column zte-hotspot-loc-map-column';
+  const mapCard = block('地图选点', 'zte-hotspot-loc-map');
+  mapCard.classList.add('zte-hotspot-loc-map');
+  const mapContent = mapCard.querySelector('.advanced-content');
+  const mapWrap = document.createElement('div');
+  mapWrap.className = 'zte-hotspot-loc-map-wrap';
+  const mapEl = document.createElement('div');
+  mapEl.className = 'zte-hotspot-loc-map-surface';
+  mapEl.id = 'zte-hotspot-loc-map';
+  mapWrap.append(mapEl);
+  const searchRow = document.createElement('div');
+  searchRow.className = 'zte-hotspot-loc-search';
+  const searchInput = document.createElement('input');
+  searchInput.type = 'search';
+  searchInput.className = 'zte-hotspot-loc-search-input';
+  searchInput.placeholder = '深圳湾公园';
+  searchInput.autocomplete = 'off';
+  const searchBtn = actionButton('搜索');
+  searchBtn.type = 'button';
+  searchBtn.className = 'button';
+  searchBtn.dataset.actionTone = 'blue';
+  const searchField = field('地点搜索', searchInput);
+  searchField.classList.add('zte-hotspot-loc-search-field');
+  searchRow.append(searchField, searchBtn);
+  const coordFields = document.createElement('div');
+  coordFields.className = 'advanced-fields zte-hotspot-loc-coords';
+  const lat = document.createElement('input');
+  lat.type = 'number';
+  lat.step = 'any';
+  lat.min = '-90';
+  lat.max = '90';
+  lat.placeholder = '22.544577';
+  const lon = document.createElement('input');
+  lon.type = 'number';
+  lon.step = 'any';
+  lon.min = '-180';
+  lon.max = '180';
+  lon.placeholder = '113.941140';
+  const acc = document.createElement('input');
+  acc.type = 'number';
+  acc.min = '1';
+  acc.step = '1';
+  acc.value = '25';
+  const radius = document.createElement('input');
+  radius.type = 'number';
+  radius.min = '0';
+  radius.step = '1';
+  radius.value = '0';
+  coordFields.append(
+    field('纬度 (WGS84)', lat),
+    field('经度 (WGS84)', lon),
+    field('精度（米）', acc),
+    field('扰动半径（米，0=关闭）', radius));
+  const targetActions = document.createElement('div');
+  targetActions.className = 'advanced-actions';
+  const saveTarget = actionButton('保存坐标');
+  saveTarget.type = 'button';
+  const queryTarget = actionButton('查询当前');
+  queryTarget.type = 'button';
+  queryTarget.classList.add('quiet');
+  const clearTarget = actionButton('清除坐标');
+  clearTarget.type = 'button';
+  clearTarget.classList.add('quiet');
+  const clearLog = actionButton('清除日志');
+  clearLog.type = 'button';
+  clearLog.classList.add('quiet');
+  targetActions.append(saveTarget, queryTarget, clearTarget, clearLog);
+  const targetStatus = document.createElement('p');
+  targetStatus.className = 'field-note';
+  targetStatus.setAttribute('aria-live', 'polite');
+  const logDetails = document.createElement('details');
+  logDetails.className = 'zte-hotspot-loc-log';
+  const logSummary = document.createElement('summary');
+  logSummary.textContent = '运行日志';
+  const logPre = document.createElement('pre');
+  logPre.className = 'zte-hotspot-loc-log-tail';
+  logDetails.append(logSummary, logPre);
+  logDetails.open = true;
+  mapContent.append(mapWrap, searchRow, coordFields, targetActions, targetStatus, logDetails);
+  dataColumn.append(mapCard);
+
+  let running = false;
+  let ready = false;
+  let busy = false;
+  let statusTimer;
+  let map, marker;
+  let osmLayer, gaodeLayer, baseLayer;
+  let userPickedBasemap = false;
+  let targetHydrated = false;
+  let mapInteractUntil = 0;
+  let logTimer;
+  const DEFAULT_LAT = 22.544577;
+  const DEFAULT_LON = 113.94114;
+  const markMapInteract = () => { mapInteractUntil = Date.now() + 4000; };
+
+  const parseCoord = input => {
+    const raw = String(input.value || '').trim().replace(',', '.');
+    if (!raw) return NaN;
+    return Number(raw);
+  };
+
+  const setCoords = (latV, lonV, digits) => {
+    if (!Number.isFinite(latV) || !Number.isFinite(lonV)) return;
+    lat.value = digits ? Number(latV).toFixed(digits) : String(latV);
+    lon.value = digits ? Number(lonV).toFixed(digits) : String(lonV);
+  };
+
+  const syncControls = () => {
+    fields.disabled = busy || !ready;
+    lat.disabled = lon.disabled = acc.disabled = radius.disabled = busy || !ready;
+    searchInput.disabled = searchBtn.disabled = busy || !ready;
+    saveTarget.disabled = queryTarget.disabled = clearTarget.disabled = busy || !ready;
+    clearLog.disabled = busy || !ready;
+    setText(start, running ? '改写运行中' : '启动透明改写');
+    start.classList.toggle('zte-connected', running);
+    start.disabled = busy || !ready || running;
+    stop.disabled = busy || !ready || !running;
+  };
+
+  const applyTargetFromServer = (target, moveView = false) => {
+    if (!target?.saved) {
+      if (!targetHydrated) {
+        setCoords(DEFAULT_LAT, DEFAULT_LON, 6);
+        updateMarker(false);
+      }
+      return;
+    }
+    setCoords(target.latitude, target.longitude, 6);
+    if (target.accuracy != null) acc.value = String(target.accuracy);
+    if (target.randomRadius != null) radius.value = String(target.randomRadius);
+    const latV = Number(target.latitude);
+    const lonV = Number(target.longitude);
+    if (Number.isFinite(latV) && Number.isFinite(lonV)) autoBasemapFor(latV, lonV);
+    updateMarker(moveView && Date.now() > mapInteractUntil);
+  };
+
+  const autoBasemapFor = (latV, lonV) => {
+    if (!map || userPickedBasemap) return;
+    const want = zteHotspotLocPreferGaode(latV, lonV) ? gaodeLayer : osmLayer;
+    if (!want || baseLayer === want) return;
+    if (baseLayer) map.removeLayer(baseLayer);
+    want.addTo(map);
+    baseLayer = want;
+  };
+
+  const updateMarker = moveView => {
+    if (!map || !globalThis.L) return;
+    const latV = parseCoord(lat);
+    const lonV = parseCoord(lon);
+    if (!Number.isFinite(latV) || !Number.isFinite(lonV)) return;
+    if (!marker) {
+      marker = L.marker([latV, lonV], {icon: zteHotspotLocPinIcon(), draggable: true}).addTo(map);
+      marker.on('dragstart', markMapInteract);
+      marker.on('dragend', () => {
+        const p = marker.getLatLng();
+        setCoords(p.lat, p.lng, 6);
+      });
+    } else marker.setLatLng([latV, lonV]);
+    if (moveView && Date.now() > mapInteractUntil) {
+      map.setView([latV, lonV], Math.max(map.getZoom(), 14), {animate: false});
+    }
+  };
+
+  const initMap = async () => {
+    if (!mapCard.isConnected || map) return;
+    try {
+      await ensureZteHotspotLocLeaflet();
+      if (!mapCard.isConnected || map) return;
+      map = L.map(mapEl, {zoomControl: true, attributionControl: true}).setView([DEFAULT_LAT, DEFAULT_LON], 12);
+      osmLayer = L.tileLayer('/pkg/zte-map/tiles/global/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap &copy; CARTO &copy; Esri',
+      });
+      gaodeLayer = L.tileLayer('https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
+        subdomains: ['1', '2', '3', '4'],
+        maxZoom: 18,
+        attribution: '&copy; 高德地图',
+      });
+      const basemaps = {
+        'OpenStreetMap（全球）': osmLayer,
+        '高德地图（中国大陆）': gaodeLayer,
+      };
+      baseLayer = zteHotspotLocPreferGaode(DEFAULT_LAT, DEFAULT_LON) ? gaodeLayer : osmLayer;
+      baseLayer.addTo(map);
+      L.control.layers(basemaps, null, {position: 'topright'}).addTo(map);
+      map.on('baselayerchange', event => {
+        baseLayer = event.layer;
+        userPickedBasemap = true;
+      });
+      map.on('click', e => {
+        markMapInteract();
+        setCoords(e.latlng.lat, e.latlng.lng, 6);
+        updateMarker(false);
+      });
+      map.on('dragstart', markMapInteract);
+      map.on('movestart', markMapInteract);
+      setTimeout(() => map.invalidateSize(), 120);
+      if (!targetHydrated) {
+        setCoords(DEFAULT_LAT, DEFAULT_LON, 6);
+        updateMarker(false);
+      }
+    } catch (err) {
+      setText(targetStatus, err.message);
+    }
+  };
+
+  lat.addEventListener('input', () => updateMarker(false));
+  lon.addEventListener('input', () => updateMarker(false));
+
+  const geocodeSearch = async () => {
+    const q = searchInput.value.trim();
+    if (!q) {
+      setText(targetStatus, '请输入地点名称，或直接输入「纬度, 经度」');
+      return;
+    }
+    searchBtn.disabled = true;
+    setText(targetStatus, '正在搜索…');
+    try {
+      const data = await (await post('zte-hotspot-loc', {action: 'geocode', q}, 25000)).json();
+      const list = data.results;
+      if (!Array.isArray(list) || !list.length) throw new Error('未找到匹配地点');
+      const hit = list[0];
+      const hitLat = Number(hit.lat);
+      const hitLon = Number(hit.lon);
+      setCoords(hitLat, hitLon, 6);
+      userPickedBasemap = false;
+      autoBasemapFor(hitLat, hitLon);
+      updateMarker(true);
+      setText(targetStatus, hit.display_name || '已定位到搜索结果');
+    } catch (err) {
+      setText(targetStatus, err.message);
+    } finally {
+      searchBtn.disabled = busy || !ready;
+    }
+  };
+  searchBtn.addEventListener('click', () => void geocodeSearch());
+  searchInput.addEventListener('keydown', event => {
+    if (event.key === 'Enter') { event.preventDefault(); void geocodeSearch(); }
+  });
+
+  const logPlaceholder = () => (
+    running
+      ? '（尚无流量）启动后应有「透明监听已开启」；iPhone 连热点并刷新定位后会出现「握手成功」「收到定位请求」「定位已改写」。'
+      : '（暂无日志）启动透明改写后，事件会写入此处。'
+  );
+
+  const renderLogTail = raw => {
+    if (!mapCard.isConnected) return;
+    const text = typeof raw === 'string' ? raw : '';
+    if (!text.trim()) {
+      logPre.textContent = logPlaceholder();
+      logPre.scrollTop = 0;
+      return;
+    }
+    let lines = text.split(/\r?\n/);
+    if (lines.length && lines[lines.length - 1] === '') lines = lines.slice(0, -1);
+    logPre.textContent = lines.reverse().join('\n');
+    logPre.scrollTop = 0;
+  };
+
+  async function fetchLog() {
+    if (!canPoll(mapCard, fetchLog)) return;
+    try {
+      const data = await (await post('zte-hotspot-loc', {action:'log'}, 12000)).json();
+      if (mapCard.isConnected) renderLogTail(data.log);
+    } catch {
+      if (mapCard.isConnected && !logPre.textContent) logPre.textContent = '无法读取日志';
+    }
+  }
+
+  const scheduleLogPoll = () => {
+    clearTimeout(logTimer);
+    if (!canPoll(mapCard, scheduleLogPoll)) return;
+    if (!running && !logDetails.open) return;
+    const ms = running ? 3000 : 8000;
+    logTimer = setTimeout(() => void fetchLog().finally(scheduleLogPoll), ms);
+  };
+
+  const pollStatus = () => {
+    clearTimeout(statusTimer);
+    if (!canPoll(mapCard, pollStatus)) return;
+    statusTimer = setTimeout(() => void update('', {}, true), running ? 8000 : 5000);
+    scheduleLogPoll();
+  };
+
+  async function update(action = '', values = {}, background = false) {
+    if (busy && !background) return false;
+    if (action) busy = true;
+    syncControls();
+    try {
+      const body = action ? {action, ...values} : {action:'status'};
+      if (background) body.statusOnly = true;
+      const data = await (await post('zte-hotspot-loc', body, 15000)).json();
+      if (!card.isConnected && !mapCard.isConnected) return false;
+      ready = true;
+      running = !!data.running;
+      const addr = data.listenAddr ? ` · ${data.listenAddr}` : '';
+      setText(status, data.message || data.hint || (running ? `运行中${addr}` : '已停止'));
+      setText(hostNote, data.hosts ? `目标域名：${data.hosts}` : '');
+      hostNote.hidden = !data.hosts;
+      readyBanner.hidden = !data.rewriteReady;
+      if (data.rewriteConfirmed) {
+        readyBanner.hidden = false;
+        setText(readyBanner, '改写已生效：日志已记录对 /clls/wloc 的成功改写。');
+        readyBanner.classList.add('zte-hotspot-loc-hit');
+      } else {
+        readyBanner.classList.remove('zte-hotspot-loc-hit');
+        if (data.rewriteReady) {
+          setText(readyBanner, '改写已就绪：等待 iPhone 请求定位（见下方命中说明与 iOS 步骤）。');
+        }
+      }
+      setText(activityNote, data.activityHint || '');
+      activityNote.hidden = !data.activityHint;
+      activityNote.classList.toggle('zte-hotspot-loc-hit', !!data.rewriteConfirmed);
+      setText(verifyNote, data.verifyHint || '');
+      verifyNote.hidden = !data.verifyHint;
+      if (action === 'start' && data.rewriteReady) {
+        setText(feedback, '已启动，改写链路就绪。');
+      } else if (action === 'start' && data.running) {
+        setText(feedback, '已启动。请先在地图保存坐标以完成就绪。');
+      } else if (action === 'stop') {
+        setText(feedback, '已停止透明改写。');
+      }
+      if (!background) {
+        syncValue(port, data.port, true);
+        syncValue(autoStart, data.autoStart, true);
+      }
+      if (data.target) {
+        if (action === 'target') {
+          applyTargetFromServer(data.target, values.op === 'query');
+          if (values.op === 'save' && data.target.saved) {
+            setText(targetStatus, data.target.updatedAt ? `已保存 · ${data.target.updatedAt}` : '坐标已保存');
+          } else if (values.op === 'clear') {
+            setText(targetStatus, '已清除坐标，设备将恢复真实定位响应');
+          } else if (values.op === 'query') {
+            setText(targetStatus, data.target.saved ? '已读取设备上的保存坐标' : '设备上尚无保存的坐标');
+          }
+        } else if (!background && !targetHydrated) {
+          targetHydrated = true;
+          applyTargetFromServer(data.target, data.target.saved);
+          if (data.target.saved) {
+            setText(targetStatus, data.target.updatedAt ? `已保存 · ${data.target.updatedAt}` : '已保存');
+          } else {
+            setText(targetStatus, '点击地图选点，或输入经纬度后保存');
+          }
+        }
+      }
+      if (!background || running) void fetchLog();
+      if (!map && mapCard.isConnected) void initMap();
+      else if (map && !background) map.invalidateSize();
+      return true;
+    } catch (err) {
+      if (!background) {
+        if (action === 'target') setText(targetStatus, err.message);
+        else setText(feedback, err.message);
+      }
+      return false;
+    } finally {
+      busy = false;
+      syncControls();
+      pollStatus();
+    }
+  }
+
+  start.addEventListener('click', () => {
+    void confirmAction('将启用热点透明 443 改写 Apple 网络定位。请确认仅用于已授权设备。', [
+      ['范围', '仅 Apple 定位相关域名'],
+      ['影响', '其它热点 HTTPS 不受影响'],
+    ]).then(ok => { if (ok) void update('start'); });
+  });
+  stop.addEventListener('click', () => void update('stop'));
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    void update('settings', {port: port.valueAsNumber, autoStart: autoStart.checked, enabled: running});
+  });
+  saveTarget.addEventListener('click', () => {
+    const latV = parseCoord(lat);
+    const lonV = parseCoord(lon);
+    if (!Number.isFinite(latV) || !Number.isFinite(lonV)) {
+      setText(targetStatus, '请在地图上选点或填写有效经纬度');
+      return;
+    }
+    void update('target', {
+      op: 'save',
+      latitude: latV,
+      longitude: lonV,
+      accuracy: acc.valueAsNumber,
+      randomRadius: radius.valueAsNumber,
+    });
+  });
+  queryTarget.addEventListener('click', () => void update('target', {op: 'query'}));
+  clearTarget.addEventListener('click', () => void update('target', {op: 'clear'}));
+  clearLog.addEventListener('click', () => {
+    void confirmAction('清空定位改写运行日志？此操作不可恢复。').then(ok => {
+      if (!ok) return;
+      void (async () => {
+        if (busy) return;
+        busy = true;
+        syncControls();
+        try {
+          const data = await (await post('zte-hotspot-loc', {action: 'clear-log'}, 12000)).json();
+          if (mapCard.isConnected) {
+            renderLogTail(data.log || '');
+            setText(targetStatus, '运行日志已清除');
+          }
+        } catch (err) {
+          if (mapCard.isConnected) setText(targetStatus, err.message);
+        } finally {
+          busy = false;
+          syncControls();
+        }
+      })();
+    });
+  });
+
+  const boot = () => Promise.all([update(), fetchLog(), initMap()]);
+  registerRefresh(mapCard, boot, () => { void fetchLog(); void update('', {}, true); });
+  registerRefresh(card, boot, () => void update('', {}, true));
+  void boot();
+  return [sideColumn, dataColumn];
+}
+
 function openListPanels() {
   const service = block('OpenList 服务', 'openlist-service');
   service.classList.add('zte-openlist-service');
@@ -10607,7 +11131,7 @@ app.addEventListener('click', event => {
   const page = app.querySelector('#page-content');
   if (page && event.target.closest('.page-heading .refresh, .page-heading [data-action="refresh"]')) {
     const mode = panel?.isConnected && panel.dataset.mode;
-    if (['overview', 'battery', 'hardware', 'indicators', 'ssh', 'openlist', 'hosts', 'calls'].includes(mode) ||
+    if (['overview', 'battery', 'hardware', 'indicators', 'ssh', 'openlist', 'hosts', 'zte-hotspot-loc', 'calls'].includes(mode) ||
         page.querySelector('#zte-tailscale')) {
       event.preventDefault();
       event.stopImmediatePropagation();

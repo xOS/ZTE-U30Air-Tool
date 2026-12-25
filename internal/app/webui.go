@@ -114,6 +114,7 @@ type webUI struct {
 	wfcHistory       [2]wfcProbeHistory
 	wfcHistoryReady  bool
 	ssh              sshserver.Server
+	zteHotspotLoc    *zteHotspotLocControl
 	openList         services.OpenList
 	networkTuning    nettuning.Tuning
 	controlMu        sync.Mutex
@@ -307,6 +308,10 @@ func (u *webUI) static(w http.ResponseWriter, r *http.Request) {
 	case "/style.css", "/pkg/zte_ui.js", "/pkg/zte_ui_bg.wasm":
 		http.ServeFile(w, r, filepath.Join(u.assets, strings.TrimPrefix(r.URL.Path, "/")))
 	default:
+		if strings.HasPrefix(r.URL.Path, "/pkg/zte-map/") {
+			serveZTEMapAsset(w, r)
+			return
+		}
 		http.NotFound(w, r)
 	}
 }
@@ -378,6 +383,8 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		}
 	case "/v1/ssh":
 		data, err = u.ssh.Route(input)
+	case "/v1/zte-hotspot-loc":
+		data, err = u.zteHotspotLoc.Route(input)
 	case "/v1/openlist":
 		if action := stockText(input, "action"); action == "logout" || action == "reset-login" {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(45 * time.Second))

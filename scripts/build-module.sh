@@ -72,6 +72,10 @@ else
   sh "$root/scripts/build-ims-sms.sh" "$root/internal/app/platform/zte-wfc/engine" "$work" "$package" "$cache"
 fi
 
+wloc_sources="$package/licenses/zte-hotspot-wloc-source"
+mkdir -p "$wloc_sources"
+tar -czf "$wloc_sources/hotspotwloc-go.tar.gz" -C "$root/internal" hotspotwloc
+
 cd "$root"
 version_flags="-X local/zte-u30air-tool/internal/app.compiledModuleVersion=$version -X local/zte-u30air-tool/internal/app.compiledModuleVersionCode=$version_code"
 GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w $version_flags" \

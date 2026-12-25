@@ -4630,3 +4630,139 @@ form > .zte-save-feedback { grid-column: 1 / -1; }
 .zte-wfc-e911[hidden], .zte-wfc-e911 a[hidden] { display: none; }
 .zte-wfc-e911 > .field-note { margin: 0; }
 .zte-wfc-e911 .advanced-actions { align-items: end; }
+
+.zte-module-layout[data-mode="zte-hotspot-loc"] {
+  grid-template-columns: minmax(260px, 0.38fr) minmax(0, 1fr);
+  align-items: stretch;
+  min-height: min(78vh, 720px);
+  isolation: isolate;
+}
+@media (max-width: 900px) {
+  .zte-module-layout[data-mode="zte-hotspot-loc"] { grid-template-columns: 1fr; min-height: 0; }
+}
+.zte-module-layout[data-mode="zte-hotspot-loc"] .page-heading {
+  position: relative;
+  z-index: 20;
+}
+.zte-hotspot-loc-map-column { min-height: 0; }
+.zte-hotspot-loc-map { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+.zte-hotspot-loc-map > .advanced-content {
+  display: flex; flex-direction: column; gap: 12px; flex: 1 1 auto; min-height: 0;
+}
+.zte-hotspot-loc-map-wrap {
+  flex: 1 1 auto; min-height: min(52vh, 480px);
+  border: 1px solid var(--outline-variant); border-radius: 12px; overflow: hidden;
+  background: var(--surface-container-low);
+  position: relative;
+  z-index: 0;
+  isolation: isolate;
+}
+.zte-hotspot-loc-map-wrap .leaflet-pane,
+.zte-hotspot-loc-map-wrap .leaflet-map-pane,
+.zte-hotspot-loc-map-wrap .leaflet-tile-pane,
+.zte-hotspot-loc-map-wrap .leaflet-overlay-pane,
+.zte-hotspot-loc-map-wrap .leaflet-shadow-pane,
+.zte-hotspot-loc-map-wrap .leaflet-marker-pane {
+  z-index: 1 !important;
+}
+.zte-hotspot-loc-map-wrap .leaflet-top,
+.zte-hotspot-loc-map-wrap .leaflet-bottom {
+  z-index: 2 !important;
+}
+.zte-hotspot-loc-ready {
+  margin: 0 0 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--tone-green) 35%, var(--outline-variant));
+  background: color-mix(in srgb, var(--tone-green) 12%, var(--surface-low));
+  color: var(--on-surface);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.zte-hotspot-loc-ready.zte-hotspot-loc-hit,
+.zte-hotspot-loc-activity.zte-hotspot-loc-hit {
+  border-color: color-mix(in srgb, var(--tone-green) 55%, var(--outline-variant));
+  background: color-mix(in srgb, var(--tone-green) 18%, var(--surface-low));
+  font-weight: 600;
+}
+.zte-hotspot-loc-verify { white-space: pre-line; margin: 0 0 10px; }
+.zte-hotspot-loc-map-surface { width: 100%; height: 100%; min-height: min(52vh, 480px); }
+.zte-hotspot-loc-map-wrap .leaflet-container {
+  font: inherit;
+  background: var(--surface-container-low);
+}
+.zte-hotspot-loc-map-wrap .leaflet-control-zoom a {
+  color: var(--on-surface);
+  background: var(--surface-container-high);
+  border-color: var(--outline-variant);
+}
+.zte-hotspot-loc-map-wrap .leaflet-control-layers {
+  border-color: var(--outline-variant);
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--ink) 12%, transparent);
+}
+.zte-hotspot-loc-map-wrap .leaflet-control-layers-expanded {
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.zte-hotspot-loc-search {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: flex-end;
+}
+.zte-hotspot-loc-search-field {
+  flex: 1 1 14rem;
+  min-width: 0;
+  margin: 0;
+}
+.zte-hotspot-loc-search-field > span {
+  font-size: 12px;
+  color: var(--muted);
+}
+.zte-hotspot-loc-search-input {
+  width: 100%;
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface-container-low);
+  font: inherit;
+}
+.zte-hotspot-loc-search > .button {
+  flex: 0 0 auto;
+  margin-bottom: 1px;
+  min-height: 42px;
+  padding-inline: 16px;
+}
+.zte-hotspot-loc-map-wrap .leaflet-marker-icon,
+.zte-hotspot-loc-map-wrap .leaflet-marker-shadow {
+  max-width: none !important;
+  max-height: none !important;
+}
+.zte-hotspot-loc-coords {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+.zte-hotspot-loc-log {
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--outline-variant);
+  background: var(--surface-low);
+}
+.zte-hotspot-loc-log > summary { cursor: pointer; font-weight: 600; padding: 4px 2px; }
+.zte-hotspot-loc-coords + .advanced-actions,
+.zte-hotspot-loc-map .advanced-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.zte-hotspot-loc-log-tail {
+  max-height: 200px; overflow: auto; overflow-anchor: none; white-space: pre-wrap; word-break: break-word;
+  margin: 8px 0 0; padding: 8px; border-radius: 8px; background: var(--surface-container-low);
+  font-size: 11px; line-height: 1.5;
+}
+#app > :is(.zte-console-sidebar, .zte-more-menu) [data-module="zte-hotspot-loc"] { --glyph: var(--admin-violet); }

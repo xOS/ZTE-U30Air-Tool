@@ -48,6 +48,18 @@ func hotUpdateFixture(t *testing.T) (string, string, moduleHotStatus) {
 	return active, staged, moduleHotStatus{From: from, Target: target, Digest: digest}
 }
 
+func TestZTEHotStagingDigest(t *testing.T) {
+	active, staged := os.Getenv("ZTE_HOT_ACTIVE"), os.Getenv("ZTE_HOT_STAGED")
+	if active == "" || staged == "" {
+		t.Skip("set ZTE_HOT_ACTIVE and ZTE_HOT_STAGED to classify a device staging tree")
+	}
+	digest, err := classifyModuleHot(active, staged)
+	if err != nil {
+		t.Fatalf("classify: %v", err)
+	}
+	t.Logf("digest=%s", digest)
+}
+
 func TestModuleHotUpdateRejectsChangesOutsideConsole(t *testing.T) {
 	for _, name := range []string{"service.sh", "system/etc/dnsmasq.conf", "bin/tailscale", "new-boot.sh"} {
 		t.Run(name, func(t *testing.T) {

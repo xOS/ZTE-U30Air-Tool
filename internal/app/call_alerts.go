@@ -272,11 +272,29 @@ func readDeviceTimeZone(ctx context.Context, run commandFunc) *time.Location {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	if raw, err := run(ctx, getpropPath, "persist.sys.timezone"); err == nil {
-		if zone, err := time.LoadLocation(strings.TrimSpace(string(raw))); err == nil {
-			return zone
+		if loc := androidTimeZone(strings.TrimSpace(string(raw))); loc != nil {
+			return loc
 		}
 	}
 	return time.Local
+}
+
+// androidTimeZone maps persist.sys.timezone to a Location. LoadLocation needs
+// embedded tzdata on device builds; fixed offsets cover common IDs if lookup fails.
+func androidTimeZone(name string) *time.Location {
+	if name == "" {
+		return nil
+	}
+	if loc, err := time.LoadLocation(name); err == nil {
+		return loc
+	}
+	switch name {
+	case "Asia/Shanghai", "Asia/Chongqing", "Asia/Harbin", "Asia/Macau", "PRC":
+		return time.FixedZone("CST", 8*3600)
+	case "Asia/Urumqi":
+		return time.FixedZone("XJT", 6*3600)
+	}
+	return nil
 }
 
 func (a *app) callWorker(ctx context.Context, db deviceCallLog, changes <-chan struct{}, watch func(context.Context) <-chan callSignal) {

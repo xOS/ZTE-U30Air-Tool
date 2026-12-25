@@ -216,6 +216,7 @@ func Run() {
 	}
 	ui.networkTuning = nettuning.New(filepath.Join(*dir, "network-tuning.json"), statefile.ReadText, writeKernelSetting, androidTuningConfig)
 	ui.ssh = sshserver.New(*dir, "/system/bin/sh")
+	ui.zteHotspotLoc = newZTEHotspotLoc(*dir)
 	ui.openList = services.NewOpenList(filepath.Join(*dir, "openlist"), filepath.Dir(executable))
 	server := &http.Server{
 		Addr: net.JoinHostPort(*bind, fmt.Sprint(*port)), Handler: ui,
@@ -231,6 +232,7 @@ func Run() {
 	}
 	ui.networkTuning.Restore()
 	ui.ssh.Initialize()
+	ui.zteHotspotLoc.Initialize()
 	smsCtx, cancelSMS := context.WithCancel(context.Background())
 	defer cancelSMS()
 	var repeaterWorker sync.WaitGroup
@@ -355,6 +357,7 @@ func Run() {
 	cancelKey()
 	keyWorker.Wait()
 	ui.ssh.Shutdown()
+	ui.zteHotspotLoc.Shutdown()
 	close(stop)
 	<-chargeDone
 	indicatorWorkers.Wait()
