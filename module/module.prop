@@ -1,7 +1,7 @@
 id=ZTE-U30Air-Tool
 name=ZTE-U30Air-Tool
-version=2.15.14
-versionCode=484
+version=2.15.16
+versionCode=486
 author=xOS
 description=ZTE U30 Air Android 13 设备、网络、短信和远程服务管理。
 updateJson=https://github.com/xOS/ZTE-U30Air-Tool/releases/latest/download/update.json

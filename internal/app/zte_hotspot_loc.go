@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"encoding/json"
@@ -43,13 +44,24 @@ type zteHotspotLocSettings struct {
 }
 
 type zteHotspotLocControl struct {
-	dir          string
-	mu           sync.Mutex
-	svc          *hotspotwloc.Service
-	cfg          zteHotspotLocSettings
-	msg          string
-	redirectStop context.CancelFunc
+	dir             string
+	mu              sync.Mutex
+	svc             *hotspotwloc.Service
+	cfg             zteHotspotLocSettings
+	msg             string
+	logSink         *wlocLogSink
+	redirectStop    context.CancelFunc
+	autostartCancel context.CancelFunc
+	logTrimCancel   context.CancelFunc
 }
+
+const (
+	zteHotspotLocAutostartInterval = 30 * time.Second
+	zteHotspotLocAutostartWindow   = 15 * time.Minute
+	zteWlocLogMaxBytes             = 512 << 10
+	zteWlocLogTrimInterval         = time.Hour
+	zteWlocLogAPITailBytes         = 64 << 10
+)
 
 func hotspotLocDataDir(moduleDir string) string {
 	dir := filepath.Join(moduleDir, "zte-hotspot-loc")
@@ -91,11 +103,15 @@ func (h *zteHotspotLocControl) ensureServiceLocked() error {
 	if err := os.MkdirAll(h.dir, 0o700); err != nil {
 		return fmt.Errorf("无法创建定位改写状态目录")
 	}
-	logFile, err := os.OpenFile(h.logPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
+	if h.logSink == nil {
+		h.logSink = &wlocLogSink{path: h.logPath(), maxBytes: zteWlocLogMaxBytes}
+	}
+	if err := h.logSink.open(); err != nil {
 		return fmt.Errorf("无法打开定位改写日志")
 	}
-	logger := log.New(&deviceTimeLogWriter{out: logFile, loc: readDeviceTimeZone(context.Background(), systemCommand)}, "", 0)
+	h.beginLogTrimLoopLocked()
+	loc := readDeviceTimeZone(context.Background(), systemCommand)
+	logger := log.New(&deviceTimeLogWriter{out: h.logSink, loc: loc}, "", 0)
 	svc, err := hotspotwloc.New(h.targetStatePath(), logger)
 	if err != nil {
 		return fmt.Errorf("无法初始化定位改写服务：%w", err)
@@ -183,7 +199,11 @@ func (h *zteHotspotLocControl) saveLocked(input map[string]any) error {
 		return fmt.Errorf("无法保存定位改写配置")
 	}
 	if h.cfg.Enabled && (!prev.Enabled || prev.Port != h.cfg.Port) {
-		return h.startLocked()
+		if err := h.startLocked(); err != nil {
+			return err
+		}
+		h.persistSettingsLocked()
+		return nil
 	}
 	if !h.cfg.Enabled && prev.Enabled {
 		h.stopLocked()
@@ -332,6 +352,119 @@ func hotspotLocVerifyHint(rewriteReady, rewriteConfirmed bool) string {
 		"4. 若只有握手没有 /clls/wloc，可多等 1～2 分钟或短暂开关飞行模式（仍连热点 Wi‑Fi）。"
 }
 
+func (h *zteHotspotLocControl) wlocLogfLocked(format string, args ...any) {
+	if h.svc != nil {
+		h.svc.Logf(format, args...)
+	}
+}
+
+func (h *zteHotspotLocControl) persistSettingsLocked() {
+	_ = statefile.SaveJSON(h.settingsPath(), h.cfg)
+}
+
+func (h *zteHotspotLocControl) stopAutostartRetryLocked() {
+	if h.autostartCancel != nil {
+		h.autostartCancel()
+		h.autostartCancel = nil
+	}
+}
+
+func (h *zteHotspotLocControl) stopLogTrimLoopLocked() {
+	if h.logTrimCancel != nil {
+		h.logTrimCancel()
+		h.logTrimCancel = nil
+	}
+}
+
+func (h *zteHotspotLocControl) beginLogTrimLoopLocked() {
+	if h.logTrimCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h.logTrimCancel = cancel
+	go func() {
+		ticker := time.NewTicker(zteWlocLogTrimInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				h.mu.Lock()
+				if h.logSink != nil {
+					_ = h.logSink.trimIfNeeded()
+				}
+				h.mu.Unlock()
+			}
+		}
+	}()
+}
+
+func (h *zteHotspotLocControl) hotspotLocRunningLocked() bool {
+	return h.svc != nil && h.svc.Running() && h.redirectStop != nil
+}
+
+func (h *zteHotspotLocControl) beginAutostartRetryLocked() {
+	if h.autostartCancel != nil || (!h.cfg.AutoStart && !h.cfg.Enabled) {
+		return
+	}
+	if h.hotspotLocRunningLocked() {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h.autostartCancel = cancel
+	go h.autostartRetryLoop(ctx)
+}
+
+func (h *zteHotspotLocControl) autostartRetryLoop(ctx context.Context) {
+	ticker := time.NewTicker(zteHotspotLocAutostartInterval)
+	defer ticker.Stop()
+	deadline := time.NewTimer(zteHotspotLocAutostartWindow)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			h.mu.Lock()
+			msg := h.msg
+			if msg == "" {
+				msg = "热点网络或 DNS 尚未就绪"
+			}
+			h.wlocLogfLocked("开机自启在 %v 内未成功：%s", zteHotspotLocAutostartWindow, msg)
+			h.stopAutostartRetryLocked()
+			h.mu.Unlock()
+			return
+		case <-ticker.C:
+			h.mu.Lock()
+			if !h.cfg.AutoStart && !h.cfg.Enabled {
+				h.stopAutostartRetryLocked()
+				h.mu.Unlock()
+				return
+			}
+			if h.hotspotLocRunningLocked() {
+				h.stopAutostartRetryLocked()
+				h.mu.Unlock()
+				return
+			}
+			if hotspotGateway() == "" {
+				h.mu.Unlock()
+				continue
+			}
+			if err := h.startLocked(); err != nil {
+				h.msg = err.Error()
+				h.wlocLogfLocked("开机自启重试：%v", err)
+			} else {
+				h.cfg.Enabled = true
+				h.persistSettingsLocked()
+				h.msg = ""
+				h.stopAutostartRetryLocked()
+			}
+			h.mu.Unlock()
+		}
+	}
+}
+
 // Initialize loads settings and auto-starts when configured.
 func (h *zteHotspotLocControl) Initialize() {
 	h.mu.Lock()
@@ -339,19 +472,26 @@ func (h *zteHotspotLocControl) Initialize() {
 	h.clearHotspotRedirect()
 	_ = h.loadLocked()
 	_ = h.ensureServiceLocked()
-	if h.cfg.AutoStart || h.cfg.Enabled {
-		if err := h.startLocked(); err != nil {
-			h.msg = err.Error()
-		} else {
-			h.msg = ""
-		}
+	if !(h.cfg.AutoStart || h.cfg.Enabled) {
+		return
 	}
+	if err := h.startLocked(); err != nil {
+		h.msg = err.Error()
+		h.wlocLogfLocked("开机自启：%v", err)
+		h.beginAutostartRetryLocked()
+		return
+	}
+	h.cfg.Enabled = true
+	h.persistSettingsLocked()
+	h.msg = ""
 }
 
 // Shutdown stops listener and clears iptables rules.
 func (h *zteHotspotLocControl) Shutdown() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.stopAutostartRetryLocked()
+	h.stopLogTrimLoopLocked()
 	h.stopLocked()
 }
 
@@ -379,6 +519,9 @@ func (h *zteHotspotLocControl) Route(input map[string]any) (map[string]any, erro
 	case "start":
 		h.cfg.Enabled = true
 		err = h.startLocked()
+		if err == nil {
+			h.persistSettingsLocked()
+		}
 	case "stop":
 		h.cfg.Enabled = false
 		h.stopLocked()
@@ -405,8 +548,8 @@ func (h *zteHotspotLocControl) Route(input map[string]any) (map[string]any, erro
 	}
 	if action == "log" || action == "clear-log" {
 		raw, _ := os.ReadFile(h.logPath())
-		if len(raw) > 65536 {
-			raw = raw[len(raw)-65536:]
+		if len(raw) > zteWlocLogAPITailBytes {
+			raw = raw[len(raw)-zteWlocLogAPITailBytes:]
 		}
 		out["log"] = string(raw)
 	}
@@ -416,6 +559,9 @@ func (h *zteHotspotLocControl) Route(input map[string]any) (map[string]any, erro
 func (h *zteHotspotLocControl) clearLogLocked() error {
 	if err := os.MkdirAll(h.dir, 0o700); err != nil {
 		return fmt.Errorf("无法清理日志")
+	}
+	if h.logSink != nil {
+		return h.logSink.clear()
 	}
 	return os.WriteFile(h.logPath(), nil, 0o600)
 }
@@ -665,6 +811,131 @@ func serveZTEMapAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.StripPrefix("/pkg/zte-map/", http.FileServer(http.FS(sub))).ServeHTTP(w, r)
+}
+
+type wlocLogSink struct {
+	mu       sync.Mutex
+	path     string
+	f        *os.File
+	maxBytes int64
+}
+
+func (s *wlocLogSink) open() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+		return err
+	}
+	if s.f != nil {
+		return nil
+	}
+	if err := trimLogFileToMax(s.path, s.maxBytes); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	s.f = f
+	return nil
+}
+
+func (s *wlocLogSink) trimIfNeeded() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f == nil {
+		return trimLogFileToMax(s.path, s.maxBytes)
+	}
+	info, err := s.f.Stat()
+	if err != nil || info.Size() <= s.maxBytes {
+		return err
+	}
+	if err := s.f.Close(); err != nil {
+		return err
+	}
+	s.f = nil
+	if err := trimLogFileToMax(s.path, s.maxBytes); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	s.f = f
+	return nil
+}
+
+func (s *wlocLogSink) clear() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f != nil {
+		_ = s.f.Close()
+		s.f = nil
+	}
+	return os.WriteFile(s.path, nil, 0o600)
+}
+
+func (s *wlocLogSink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f == nil {
+		return 0, os.ErrClosed
+	}
+	n, err := s.f.Write(p)
+	if err != nil {
+		return n, err
+	}
+	if info, statErr := s.f.Stat(); statErr == nil && info.Size() > s.maxBytes {
+		if closeErr := s.f.Close(); closeErr != nil {
+			return n, closeErr
+		}
+		s.f = nil
+		if trimErr := trimLogFileToMax(s.path, s.maxBytes); trimErr != nil {
+			return n, trimErr
+		}
+		f, openErr := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if openErr != nil {
+			return n, openErr
+		}
+		s.f = f
+	}
+	return n, nil
+}
+
+func trimLogFileToMax(path string, maxBytes int64) error {
+	if maxBytes < 1 {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Size() <= maxBytes {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	tailSize := maxBytes
+	if tailSize > info.Size() {
+		tailSize = info.Size()
+	}
+	if _, err := f.Seek(info.Size()-tailSize, io.SeekStart); err != nil {
+		return err
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, tailSize))
+	if err != nil {
+		return err
+	}
+	if i := bytes.IndexByte(buf, '\n'); i >= 0 && i+1 < len(buf) {
+		buf = buf[i+1:]
+	}
+	return os.WriteFile(path, buf, 0o600)
 }
 
 type deviceTimeLogWriter struct {
