@@ -29,7 +29,22 @@ B14 实机验证使用 USB ADB。模块安装、读取 Android 私有消息库�
 - 卸载应用后，运行中的服务每分钟检查一次安装路径，确认包已移除后清理开机入口并停止。若服务已退出，残留的开机入口会因缺少 APK 跳过执行。运行文件与配置分开保存。卸载后重启可解除本次启动的挂载。
 - `python3 scripts/test-install.py` 使用临时目录和模拟服务测试首次部署、手动启停及安装冲突。`node scripts/test-labels.mjs` 验证两种运行方式的页脚和登录提示。`go test ./...` 覆盖两种更新包的选择和错误校验。真机验收需分别检查首次授权、重启后挂载、WebView 及局域网登录、文件导入导出和同签名覆盖更新。
 
-手动发布时，设置环境变量 `ZTE_KEYSTORE`（签名文件路径）、`ZTE_KEY_ALIAS`、`ZTE_STORE_PASSWORD` 及可选的 `ZTE_KEY_PASSWORD` 后运行双包构建。GitHub Actions 标签发布使用同名别名和密码 Secrets，签名文件改用 `ZTE_KEYSTORE_BASE64`。请保存固定的签名证书和密钥。不要发布默认的调试签名包。运行 `python3 scripts/release-module.py dist/ZTE-U30Air-Tool-v3.3.0.zip v3.3.0` 时将示例版本换成实际版本。脚本读取同目录的同版本 APK，生成包含两种包地址、大小和 SHA-256 的国内与 GitHub 清单。
+### APK 签名与发布
+
+真机测试和发布使用同一份密钥。换电脑时先恢复备份。只有首次创建签名身份才运行 `sh scripts/init-apk-signing.sh`，需要 OpenSSL 和 JDK。脚本在 `~/.android/zte-u30air-release/` 中生成 `release.p12` 和 `store-password`，已有目录时拒绝覆盖。请将两个文件一起做加密离线备份，切勿提交或发到聊天、日志和构建产物中。
+
+- 本机运行 `sh scripts/build-apk.sh` 默认读取上述密钥，缺失时停止。自备密钥可通过环境变量 `ZTE_KEYSTORE`（文件路径）和 `ZTE_STORE_PASSWORD` 指定。单独构建模块无需签名。
+- 在 [Actions 仓库密钥设置](https://github.com/xOS/ZTE-U30Air-Tool/settings/secrets/actions) 新增下表两项 Repository secrets。Mac 上逐条运行命令，各自粘贴到对应的 Secret 输入框中保存。最后运行 `pbcopy < /dev/null` 清空当前剪贴板。Base64 内容同样要保密。
+- 默认别名为 `zte-u30air`，私钥密码与密钥库密码相同。自备密钥有差异时才设置 `ZTE_KEY_ALIAS` 或 `ZTE_KEY_PASSWORD`，本机和 Actions 保持一致。
+
+| Secret 名称 | 在 Mac 终端复制值 |
+| --- | --- |
+| `ZTE_KEYSTORE_BASE64` | `base64 < ~/.android/zte-u30air-release/release.p12 \| tr -d '\n' \| pbcopy` |
+| `ZTE_STORE_PASSWORD` | `tr -d '\n' < ~/.android/zte-u30air-release/store-password \| pbcopy` |
+
+在 Actions 中选择可信版本后点击「Run workflow」生成正式签名的真机测试 APK 和独立 Magisk ZIP，不发布 Release。推送与 `module/module.prop` 匹配的新版本标签（如 `v3.3.3`）时先验证密钥，再构建并发布双包。GitHub Release 和国内镜像分别从最终签名的 APK 与 ZIP 生成更新清单、大小和 SHA-256。版本号和 `versionCode` 均需递增。
+
+普通分支推送和 PR 无需密钥，生成的 `-debug.apk` 使用临时签名。本机如需复现这类构建，可运行 `ZTE_DEBUG_APK=1 sh scripts/build-apk.sh dist/debug`。请勿把临时签名包用于真机长期测试或发布。已装旧调试包的设备可用 Android 签名轮换机制迁移，过渡包只用于对应旧证书的设备，禁止将调试私钥交给 CI。
 
 ### B14 真机只读回归
 

@@ -1,6 +1,10 @@
 .DS_Store
 /dist/
 /module/bin/
+*.jks
+*.keystore
+*.p12
+zte-u30air-release/
 !/go.mod
 !/internal/app/platform/zte-wfc/engine/go.mod
 !/internal/sshserver/server_test.go

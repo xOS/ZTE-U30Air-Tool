@@ -12,6 +12,9 @@ on:
       - 'internal/**'
       - 'module/**'
       - 'apk/**'
+      - .github/workflows/module-release.yml
+      - scripts/init-apk-signing.sh
+      - scripts/sign-apk.sh
       - scripts/verify-apk.py
       - scripts/test-install.py
       - scripts/test-labels.mjs
@@ -39,6 +42,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check signing key for device testing or release
+        if: &sign_apk github.event_name == 'workflow_dispatch' || (github.ref_type == 'tag' && github.event_name == 'push')
+        env: &signing_secrets
+          ZTE_KEYSTORE_BASE64: ${{ secrets.ZTE_KEYSTORE_BASE64 }}
+          ZTE_STORE_PASSWORD: ${{ secrets.ZTE_STORE_PASSWORD }}
+          ZTE_KEY_ALIAS: ${{ secrets.ZTE_KEY_ALIAS }}
+          ZTE_KEY_PASSWORD: ${{ secrets.ZTE_KEY_PASSWORD }}
+        run: sh scripts/sign-apk.sh --ci --check
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.1'
@@ -68,37 +79,29 @@ jobs:
         shell: bash
         run: |
           sh scripts/build-lpac.sh
-          sh scripts/build-apk.sh
-      - name: Sign release APK
-        if: github.ref_type == 'tag' && github.event_name == 'push'
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ZTE_KEYSTORE_BASE64 }}
-          ZTE_KEY_ALIAS: ${{ secrets.ZTE_KEY_ALIAS }}
-          ZTE_STORE_PASSWORD: ${{ secrets.ZTE_STORE_PASSWORD }}
-          ZTE_KEY_PASSWORD: ${{ secrets.ZTE_KEY_PASSWORD }}
-        shell: bash
-        run: |
-          : "${KEYSTORE_BASE64:?Configure a persistent release keystore for APK updates}"
-          umask 077
-          key="$RUNNER_TEMP/zte-release.jks"
-          trap 'rm -f "$key"' EXIT
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$key"
-          export ZTE_KEY_PASSWORD=${ZTE_KEY_PASSWORD:-$ZTE_STORE_PASSWORD}
-          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-          "$signer" sign --ks "$key" --ks-key-alias "$ZTE_KEY_ALIAS" --ks-pass env:ZTE_STORE_PASSWORD \
-            --key-pass env:ZTE_KEY_PASSWORD --v4-signing-enabled false dist/*.apk
-          "$signer" verify --verbose dist/*.apk
-      - name: Generate update feeds
+          ZTE_DEBUG_APK=1 sh scripts/build-apk.sh
+      - name: Sign device test or release APK
+        if: *sign_apk
+        env: *signing_secrets
         shell: bash
         run: |
           version=$(sed -n 's/^version=//p' module/module.prop)
-          python3 scripts/release-module.py "dist/ZTE-U30Air-Tool-v$version.zip" "v$version"
-      - uses: actions/upload-artifact@v4
+          package="dist/ZTE-U30Air-Tool-v$version"
+          mv "$package-debug.apk" "$RUNNER_TEMP/zte-debug.apk"
+          sh scripts/sign-apk.sh --ci "$RUNNER_TEMP/zte-debug.apk" "$package.apk"
+          python3 scripts/verify-apk.py "$package.zip" "$package.apk"
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
         with:
-          name: ZTE-U30Air-Tool-Packages
-          path: dist/
+          path: dist/*.apk
+          archive: false
           if-no-files-found: error
-          compression-level: 0
+      - name: Upload Magisk ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/*.zip
+          archive: false
+          if-no-files-found: error
 
   release:
     needs: build
@@ -107,10 +110,19 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: ZTE-U30Air-Tool-Packages
+          persist-credentials: false
+      - &download_packages
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ZTE-U30Air-Tool-v*
+          merge-multiple: true
+          skip-decompress: true
           path: dist
+      - &generate_feeds
+        name: Generate update feeds from signed packages
+        run: python3 scripts/release-module.py "dist/ZTE-U30Air-Tool-$GITHUB_REF_NAME.zip" "$GITHUB_REF_NAME"
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -143,10 +155,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: ZTE-U30Air-Tool-Packages
-          path: dist
+      - *download_packages
+      - *generate_feeds
       - name: Publish domestic update feed to R2
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

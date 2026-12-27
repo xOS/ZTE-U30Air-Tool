@@ -2,6 +2,7 @@
 set -eu
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+sh scripts/sign-apk.sh --check
 sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-"$HOME/Library/Android/sdk"}}
 tools="$sdk/build-tools/${ZTE_BUILD_TOOLS:-35.0.0}"
 platform="$sdk/platforms/android-${ZTE_ANDROID_API:-35}/android.jar"
@@ -15,6 +16,10 @@ done
 version=$(sed -n 's/^version=//p' module/module.prop)
 code=$(sed -n 's/^versionCode=//p' module/module.prop)
 name=ZTE-U30Air-Tool-v$version
+apk=$name.apk
+if [ "${ZTE_DEBUG_APK:-0}" = 1 ]; then
+  apk=$name-debug.apk
+fi
 output=${1:-"$root/dist"}
 mkdir -p "$output"
 output=$(CDPATH='' cd "$output" && pwd)
@@ -40,23 +45,7 @@ zip -qj "$work/assets/zte.zip" apk/early.sh
 (cd "$work" && zip -qX0 unsigned.apk assets/*)
 "$tools/zipalign" -f 4 "$work/unsigned.apk" "$work/aligned.apk"
 
-if [ -z "${ZTE_KEYSTORE:-}" ]; then
-  ZTE_KEYSTORE="$HOME/.android/debug.keystore"
-  ZTE_KEY_ALIAS=androiddebugkey
-  export ZTE_STORE_PASSWORD=android ZTE_KEY_PASSWORD=android
-  if [ ! -f "$ZTE_KEYSTORE" ]; then
-    mkdir -p "$HOME/.android"
-    keytool -genkeypair -keystore "$ZTE_KEYSTORE" -alias "$ZTE_KEY_ALIAS" -storepass android \
-      -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-  fi
-fi
-: "${ZTE_KEY_ALIAS:?Set ZTE_KEY_ALIAS}" "${ZTE_STORE_PASSWORD:?Set ZTE_STORE_PASSWORD}"
-export ZTE_KEY_PASSWORD=${ZTE_KEY_PASSWORD:-"$ZTE_STORE_PASSWORD"}
-"$tools/apksigner" sign --ks "$ZTE_KEYSTORE" --ks-key-alias "$ZTE_KEY_ALIAS" \
-    --ks-pass env:ZTE_STORE_PASSWORD --key-pass env:ZTE_KEY_PASSWORD --v4-signing-enabled false \
-    --out "$work/$name.apk" "$work/aligned.apk"
-"$tools/apksigner" verify --verbose "$work/$name.apk"
-"$tools/zipalign" -c 4 "$work/$name.apk"
-python3 scripts/verify-apk.py "$work/$name.zip" "$work/$name.apk"
-mv -f "$work/$name.apk" "$work/$name.zip" "$output/"
-printf '%s\n' "$output/$name.apk" "$output/$name.zip"
+sh scripts/sign-apk.sh "$work/aligned.apk" "$work/$apk"
+python3 scripts/verify-apk.py "$work/$name.zip" "$work/$apk"
+mv -f "$work/$apk" "$work/$name.zip" "$output/"
+printf '%s\n' "$output/$apk" "$output/$name.zip"
