@@ -1,4 +1,4 @@
-name: Build and release Magisk module
+name: Build and release APK and Magisk module
 
 on:
   push:
@@ -11,6 +11,10 @@ on:
       - 'cmd/**'
       - 'internal/**'
       - 'module/**'
+      - 'apk/**'
+      - scripts/verify-apk.py
+      - scripts/test-install.py
+      - scripts/test-labels.mjs
       - '!module/licenses/**'
       - '!**/README.md'
       - 'scripts/build-*.sh'
@@ -46,6 +50,8 @@ jobs:
             echo "::error::Release tag must match module/module.prop (v$version)"
             exit 1
           fi
+          python3 scripts/test-install.py
+          node scripts/test-labels.mjs
           go mod verify
           go test ./...
       - name: Set up Zig
@@ -56,18 +62,40 @@ jobs:
           mkdir "$RUNNER_TEMP/zig"
           tar -xf "$RUNNER_TEMP/zig.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/zig"
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
-      - name: Build Android ARM64 package
+      - name: Build Android ARM64 packages
         env:
           WFC_IMS_TESTS: '1'
         shell: bash
         run: |
           sh scripts/build-lpac.sh
-          sh scripts/build-module.sh
+          sh scripts/build-apk.sh
+      - name: Sign release APK
+        if: github.ref_type == 'tag' && github.event_name == 'push'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ZTE_KEYSTORE_BASE64 }}
+          ZTE_KEY_ALIAS: ${{ secrets.ZTE_KEY_ALIAS }}
+          ZTE_STORE_PASSWORD: ${{ secrets.ZTE_STORE_PASSWORD }}
+          ZTE_KEY_PASSWORD: ${{ secrets.ZTE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          : "${KEYSTORE_BASE64:?Configure a persistent release keystore for APK updates}"
+          umask 077
+          key="$RUNNER_TEMP/zte-release.jks"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$key"
+          export ZTE_KEY_PASSWORD=${ZTE_KEY_PASSWORD:-$ZTE_STORE_PASSWORD}
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$signer" sign --ks "$key" --ks-key-alias "$ZTE_KEY_ALIAS" --ks-pass env:ZTE_STORE_PASSWORD \
+            --key-pass env:ZTE_KEY_PASSWORD --v4-signing-enabled false dist/*.apk
+          "$signer" verify --verbose dist/*.apk
+      - name: Generate update feeds
+        shell: bash
+        run: |
           version=$(sed -n 's/^version=//p' module/module.prop)
           python3 scripts/release-module.py "dist/ZTE-U30Air-Tool-v$version.zip" "v$version"
       - uses: actions/upload-artifact@v4
         with:
-          name: ZTE-U30Air-Tool-Magisk
+          name: ZTE-U30Air-Tool-Packages
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -81,7 +109,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: ZTE-U30Air-Tool-Magisk
+          name: ZTE-U30Air-Tool-Packages
           path: dist
       - name: Publish GitHub Release
         env:
@@ -105,7 +133,7 @@ jobs:
             fi
           fi
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --latest --generate-notes \
-            "dist/ZTE-U30Air-Tool-$tag.zip" dist/update.json dist/checksums.txt dist/changelog.md
+            "dist/ZTE-U30Air-Tool-$tag.zip" "dist/ZTE-U30Air-Tool-$tag.apk" dist/update.json dist/checksums.txt dist/changelog.md
 
   mirror:
     needs: release
@@ -117,7 +145,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: ZTE-U30Air-Tool-Magisk
+          name: ZTE-U30Air-Tool-Packages
           path: dist
       - name: Publish domestic update feed to R2
         env:
@@ -145,7 +173,7 @@ jobs:
           fi
           endpoint="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
           prefix="s3://$R2_BUCKET/zte-u30air-tool"
-          for asset in "ZTE-U30Air-Tool-$tag.zip" checksums.txt changelog.md; do
+          for asset in "ZTE-U30Air-Tool-$tag.zip" "ZTE-U30Air-Tool-$tag.apk" checksums.txt changelog.md; do
             aws s3 cp "dist/$asset" "$prefix/$tag/$asset" --endpoint-url "$endpoint" \
               --no-progress --cache-control 'public, max-age=31536000, immutable'
           done

@@ -502,6 +502,20 @@ func (t *Tailscale) Route(ctx context.Context, action string, input map[string]a
 func (t *Tailscale) Restore() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if running, known := apkServiceState(t.binDir, "ZTE_APK_TAILSCALE"); known {
+		if running {
+			// The daemon's own saved preferences decide whether to connect.
+			// Do not issue "up" or change login state on an APK restart.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if socket, _ := t.activeSocket(ctx); socket == "" {
+				if err := t.launch(ctx); err != nil {
+					log.Printf("Tailscale resume: %v", err)
+				}
+			}
+		}
+		return
+	}
 	if !t.autoStart() {
 		return
 	}

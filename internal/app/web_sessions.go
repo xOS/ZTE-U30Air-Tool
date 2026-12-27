@@ -325,6 +325,15 @@ func (u *webUI) authorize(w http.ResponseWriter, r *http.Request, supplied strin
 		writeError(w, http.StatusUnauthorized, "请重新登录")
 		return "", false
 	}
+	if u.panel != nil {
+		u.panel.mu.Lock()
+		supplied, err = u.panel.factoryPassword(supplied)
+		u.panel.mu.Unlock()
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, err.Error())
+			return "", false
+		}
+	}
 	if code, message := u.authenticate(r.Context(), supplied, false); code != 0 {
 		writeError(w, code, message)
 		return "", false

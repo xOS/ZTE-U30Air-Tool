@@ -5,14 +5,27 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"local/zte-u30air-tool/internal/httpclient"
+	"local/zte-u30air-tool/internal/moduleinfo"
 	"local/zte-u30air-tool/internal/statefile"
 )
 
 const bundledCoreManifest = "core-bundle.json"
+
+// The APK installer records owned processes only for a same-boot replacement.
+// Zero explicitly means stopped. With no snapshot, normal boot preferences apply.
+func apkServiceState(binDir, name string) (running, known bool) {
+	if binDir != filepath.Join(moduleinfo.APKDir, "bin") {
+		return false, false
+	}
+	pid, err := strconv.Atoi(os.Getenv(name))
+	return pid > 1, err == nil && (pid == 0 || pid > 1)
+}
 
 type coreBundle struct {
 	OpenList  bundledCore `json:"openlist"`

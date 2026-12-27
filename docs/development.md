@@ -17,6 +17,28 @@ IMS 引擎源码通过嵌套的 `go.mod` 与控制台包分开。构建脚本将
 
 B14 实机验证使用 USB ADB。模块安装、读取 Android 私有消息库及写入 sysfs 需要设备 Magisk 允许 Shell。普通 Shell 可验证原厂公开 Goform、AT 查询和 Android arm64 可执行文件。
 
+## APK 和模块双包构建
+
+`sh scripts/build-apk.sh` 先构建 Magisk ZIP，再移除 APK 不需要的 Magisk 安装入口，添加 APK 的开机脚本。Android 入口在 `apk/src/com/aapls/zte/u30air/`，使用 Kotlin CLI、AAPT2、D8、zipalign 和 apksigner。SDK 默认路径为 `$ANDROID_HOME`，可用 `ZTE_ANDROID_API` 和 `ZTE_BUILD_TOOLS` 覆盖默认平台 35 和 Build Tools 35.0.0。目标系统仍为 Android 13。构建脚本用 `scripts/verify-apk.py` 对比两个包内的共享文件，并检查 ARM64、版本和入口。
+
+- 应用首次打开时通过 Magisk 的 `su -M` 读取 Android 安装的只读 APK，解包到 `/data/adb/zte-u30air-apk/active`。后台服务沿用 `service.sh`，Kotlin 端调用固定的 `-apk-control` 命令核对服务 PID 与版本。控制命令使用标准输入和 Root 私有的 `apk-control.sock`，不经过 TCP 端口。退出 WebView 或关闭 Web 监听都不会停止核心服务。前台服务使用 `START_STICKY`，每分钟检查核心。开机与应用替换广播负责唤起前台服务。手动停止会退出前台服务，并在应用私有设置中保存暂停状态。只有点击「启动核心」并验证 PID 成功才会清除暂停状态。
+- APK 的 `apk-panel.json` 保存面板端口、开关以及可选的加密凭据。使用随机盐、Argon2id 和 AES-GCM，密钥由独立面板密码派生。APK 会话与模块会话分别保存，修改面板密码后清除 APK 旧会话。APK 网页在已登录状态下通过 `/v1/device/panel-password` 读取设置状态或提交三项密码。网页和本地面板共用验证与保存逻辑。APK 禁用原厂改密命令，模块保留原有表单。原厂密码和面板密码均不进入命令行或日志。
+- 权限由实际执行者获取。Android 端声明网络、开机广播、前台服务、通知和电池优化豁免申请权限。通知和电池优化由用户决定。网络配置、短信、通话和设备节点等由同一个 Root 后端处理，文件选择与导出使用系统选择器和 MediaStore。两种方式启动时检查 UID、状态目录、网页和核心可执行权限。登录后可在「运行权限」进行只读检查。节点权限检查不能替代真实硬件功能测试。
+- APK 与模块分别在 `apk-update.json` 和 `module-update.json` 保存更新源、自动更新开关和下次执行时间。两个版本都默认关闭自动安装。APK 只取清单中的 APK 字段并执行 Android 覆盖安装。若旧核心在 15 秒后仍运行，它会请求 Android 启动新版前台服务。模块只取 ZIP 并通过 Magisk 暂存。
+- 有 Magisk 时，应用写入 `/data/adb/post-fs-data.d/zte-u30air-apk.sh`。脚本仅在对应 APK 仍存在且没有同项目模块目录时运行。它复用原开机配置并将 dnsmasq 和系统应用覆盖文件绑定到已有路径。首次启动需重启设备才能验证挂载。B14 原厂缺少 /system/etc/dnsmasq.conf 时，仅在匹配的固件上使用只读内存目录逐项绑定原文件，核对各项 inode 后加入配置并挂载。遇到不支持的目录项时放弃。如果启动未完成，dns-boot.pending 会阻止下次重试。没有 Magisk 开机环境时，对应覆盖不会生效。
+- 卸载应用后，运行中的服务每分钟检查一次安装路径，确认包已移除后清理开机入口并停止。若服务已退出，残留的开机入口会因缺少 APK 跳过执行。运行文件与配置分开保存。卸载后重启可解除本次启动的挂载。
+- `python3 scripts/test-install.py` 使用临时目录和模拟服务测试首次部署、手动启停及安装冲突。`node scripts/test-labels.mjs` 验证两种运行方式的页脚和登录提示。`go test ./...` 覆盖两种更新包的选择和错误校验。真机验收需分别检查首次授权、重启后挂载、WebView 及局域网登录、文件导入导出和同签名覆盖更新。
+
+手动发布时，设置环境变量 `ZTE_KEYSTORE`（签名文件路径）、`ZTE_KEY_ALIAS`、`ZTE_STORE_PASSWORD` 及可选的 `ZTE_KEY_PASSWORD` 后运行双包构建。GitHub Actions 标签发布使用同名别名和密码 Secrets，签名文件改用 `ZTE_KEYSTORE_BASE64`。请保存固定的签名证书和密钥。不要发布默认的调试签名包。运行 `python3 scripts/release-module.py dist/ZTE-U30Air-Tool-v3.3.0.zip v3.3.0` 时将示例版本换成实际版本。脚本读取同目录的同版本 APK，生成包含两种包地址、大小和 SHA-256 的国内与 GitHub 清单。
+
+### B14 真机只读回归
+
+从普通 ADB Root Shell 测试通过，仍可能遇到 APK 核心看不到系统数据库。Android 应用可能使用单独的挂载命名空间。启动脚本在替换前检查短信、通话和原厂设置提供方的目录是否可见。检查不依赖数据库已经创建。
+
+使用已获得授权的测试机，确认 APK 或模块核心正在运行并且热点已开启。先以 `GOOS=android GOARCH=arm64 CGO_ENABLED=0 go test -c -o zte-readonly ./internal/app` 构建测试程序，再将它放入设备上的 Root 私有临时目录。核对 SHA-256 后，使用 Magisk BusyBox 的 `nsenter -t PID -m` 在实际核心的挂载命名空间中运行测试程序。设置 `ZTE_DEVICE_TEST=1` 并指定 `-test.run '^TestZTEDeviceReadOnly$' -test.v`。PID 来自 `/data/adb/ZTE-U30Air-Tool/service.pid`，先核实对应的可执行文件。完成后移除测试程序。
+
+测试覆盖短信游标与未读计数、通话游标、原厂流量限额、热点和网络接口、硬件信息及运行权限。只输出状态。对比同签名覆盖安装前后的系统启动 ID、Tailscale 后台状态、OpenList 的 /ping 和 Web 端口。分别验证附加服务原先运行、手动停止以及设备重新开机三种情况。
+
 ## SideStore 热点回环
 
 控制台在热点或中继接口上为配置的 IPv4 地址设置一条专用路由。内置 Go 服务通过 Android 的 TUN 接口交换 IP 包的源和目的地址，保留端口和载荷，再发回原终端。两条路径均绕过连接跟踪。停用时移除专用规则和接口。升级时清理旧版本的 DNAT、SNAT 规则。实现沿用了 [loopbackviawifi 的地址交换方式](https://github.com/LitchiCherry/loopbackviawifi)，适配 B14 提供的 TUN 和 iptables。

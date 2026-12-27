@@ -32,6 +32,8 @@ if [ -r "$OPENLISTPID" ]; then
        esac ;;
   esac
 fi
+# Preserve live network rules while replacing the APK's server processes.
+[ "${1:-}" = apk-update ] && exit 0
 clear_firewall_chain() {
   bin="/system/bin/$1"
   table="$2"

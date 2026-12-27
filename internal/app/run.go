@@ -47,7 +47,14 @@ func Run() {
 	prepareDHCP := flag.Bool("prepare-dhcp-range", false, "prepare the hotspot DHCP range and exit")
 	prepareNativeDHCP := flag.Bool("prepare-native-dhcp", false, "prepare the staged B14 hotspot DHCP configuration and exit")
 	hotWorker := flag.Int("apply-staged-console", 0, "internal worker for a verified console update")
+	panelControl := flag.Bool("apk-control", false, "send a local APK panel command on stdin")
 	flag.Parse()
+	if *panelControl {
+		if err := sendPanelCommand(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *device != "u30air" || (runtime.GOOS == "android" && (runtime.GOARCH != "arm64" || !isU30Air(systemCommand))) {
 		log.Fatal("此项目仅支持中兴 U30 Air（Android 13、arm64）")
 	}
@@ -153,7 +160,7 @@ func Run() {
 		}
 	}
 	moduleDir := filepath.Dir(filepath.Dir(executable))
-	if runtime.GOOS == "android" && moduleDir == filepath.Join("/data/adb/modules", moduleinfo.ID) {
+	if runtime.GOOS == "android" && (moduleDir == filepath.Join("/data/adb/modules", moduleinfo.ID) || moduleDir == apkDir) {
 		if installed, err := readModuleVersion([]byte(statefile.ReadText(filepath.Join(moduleDir, "module.prop")))); err == nil {
 			if code, err := strconv.Atoi(compiledModuleVersionCode); err == nil && code > 0 && stableModuleVersion.MatchString(compiledModuleVersion) {
 				installed = moduleVersion{Version: compiledModuleVersion, VersionCode: code}
@@ -164,7 +171,12 @@ func Run() {
 				staged:    filepath.Join("/data/adb/modules_update", moduleinfo.ID),
 				state:     filepath.Join(*dir, "module-update.json"),
 			}
-			if installed.Version == compiledModuleVersion && strconv.Itoa(installed.VersionCode) == compiledModuleVersionCode &&
+			if moduleDir == apkDir {
+				ui.sessions.path = filepath.Join(*dir, "apk-web-sessions.json")
+				ui.moduleUpdate.apk = true
+				ui.moduleUpdate.blocker = ui.hotUpdateBlocker
+				ui.moduleUpdate.state = filepath.Join(*dir, "apk-update.json")
+			} else if installed.Version == compiledModuleVersion && strconv.Itoa(installed.VersionCode) == compiledModuleVersionCode &&
 				*dir == moduleinfo.StateDir && *web == filepath.Join(moduleDir, "web") && *port == 8899 {
 				ui.moduleUpdate.hotModule = moduleDir
 			}
@@ -218,14 +230,19 @@ func Run() {
 	ui.ssh = sshserver.New(*dir, "/system/bin/sh")
 	ui.zteHotspotLoc = newZTEHotspotLoc(*dir)
 	ui.openList = services.NewOpenList(filepath.Join(*dir, "openlist"), filepath.Dir(executable))
-	server := &http.Server{
-		Addr: net.JoinHostPort(*bind, fmt.Sprint(*port)), Handler: ui,
-		ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 8 * time.Second,
-		WriteTimeout: 25 * time.Second, IdleTimeout: 20 * time.Second, MaxHeaderBytes: 8192,
-	}
-	listener, err := net.Listen("tcp", server.Addr)
-	if err != nil {
-		log.Fatal("无法监听本机配置端口")
+	var server *http.Server
+	var listener net.Listener
+	if moduleDir == apkDir && ui.moduleUpdate != nil {
+		ui.panel = &apkPanel{dir: *dir, ui: ui, bind: *bind}
+		if err := ui.panel.init(); err != nil {
+			log.Fatal("无法启动本地面板控制接口: ", err)
+		}
+	} else {
+		server = consoleServer(ui, net.JoinHostPort(*bind, fmt.Sprint(*port)))
+		listener, err = net.Listen("tcp", server.Addr)
+		if err != nil {
+			log.Fatal("无法监听本机配置端口")
+		}
 	}
 	if err := os.WriteFile(filepath.Join(*dir, "service.pid"), []byte(fmt.Sprintln(os.Getpid())), 0600); err != nil {
 		log.Fatal("无法记录服务进程")
@@ -235,6 +252,12 @@ func Run() {
 	ui.zteHotspotLoc.Initialize()
 	smsCtx, cancelSMS := context.WithCancel(context.Background())
 	defer cancelSMS()
+	if ui.moduleUpdate != nil {
+		go ui.moduleUpdate.schedule(smsCtx, ui.runner())
+	}
+	if moduleDir == apkDir {
+		go watchAPK(smsCtx)
+	}
 	var repeaterWorker sync.WaitGroup
 	var wfcSMSWorker sync.WaitGroup
 	var radioWorker sync.WaitGroup
@@ -327,13 +350,19 @@ func Run() {
 		}
 	})
 	go a.chargeWorker(stop, chargeDone)
-	served := make(chan error, 1)
-	go func() { served <- server.Serve(listener) }()
-	select {
-	case <-interrupt:
-		_ = server.Close()
-	case err := <-served:
-		log.Print(err)
+	if ui.panel != nil {
+		go ui.panel.serve()
+		<-interrupt
+		ui.panel.close()
+	} else {
+		served := make(chan error, 1)
+		go func() { served <- server.Serve(listener) }()
+		select {
+		case <-interrupt:
+			_ = server.Close()
+		case err := <-served:
+			log.Print(err)
+		}
 	}
 	cancelSMS()
 	radioWorker.Wait()

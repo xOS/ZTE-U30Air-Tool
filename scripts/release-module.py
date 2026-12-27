@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Magisk feeds for one verified release archive."""
+"""Generate combined module and Android app update feeds."""
 
 import hashlib
 import json
@@ -74,6 +74,13 @@ def prepare_release(archive: Path, tag: str):
     with archive.open("rb") as package:
         checksum = hashlib.file_digest(package, "sha256").hexdigest()
 
+    apk = archive.with_suffix(".apk")
+    with zipfile.ZipFile(apk) as package:
+        if module_properties(package.read("assets/module.prop")) != props:
+            raise ValueError("APK and module metadata differ")
+    with apk.open("rb") as payload:
+        apk_checksum = hashlib.file_digest(payload, "sha256").hexdigest()
+
     output = archive.parent
     release = f"https://github.com/xOS/{module}/releases"
     manifest = {
@@ -81,16 +88,18 @@ def prepare_release(archive: Path, tag: str):
         "versionCode": code,
         "size": archive.stat().st_size,
         "sha256": checksum,
+        "apkSize": apk.stat().st_size,
+        "apkSha256": apk_checksum,
     }
     for folder, base in (
         (output, f"{release}/download/{tag}"),
         (output / "mirror", f"https://assets.cnic.eu.org/zte-u30air-tool/{tag}"),
     ):
         folder.mkdir(exist_ok=True)
-        data = {**manifest, "zipUrl": f"{base}/{archive.name}", "changelog": f"{base}/changelog.md"}
+        data = {**manifest, "apkUrl": f"{base}/{apk.name}", "zipUrl": f"{base}/{archive.name}", "changelog": f"{base}/changelog.md"}
         (folder / "update.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
-    (output / "checksums.txt").write_text(f"{checksum}  {archive.name}\n", encoding="utf-8")
+    (output / "checksums.txt").write_text(f"{checksum}  {archive.name}\n{apk_checksum}  {apk.name}\n", encoding="utf-8")
     (output / "changelog.md").write_text(
         f"# {module} {tag}\n\n[更新说明]({release}/tag/{tag})\n", encoding="utf-8"
     )

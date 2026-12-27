@@ -27,7 +27,7 @@ if [ "${1:-}" = wifi-bridge-watch ]; then
 fi
 
 u30air_matches && u30air_migrate && u30air_retire_previous_module || exit 1
-if [ "$(getprop ro.build.fingerprint)" = 'ZTE/U30Air/U30Air:13/TP1A.220624.014/20250917.121925:user/release-keys' ] &&
+if [ "${1:-}" != apk-init ] && [ "$(getprop ro.build.fingerprint)" = 'ZTE/U30Air/U30Air:13/TP1A.220624.014/20250917.121925:user/release-keys' ] &&
    [ -f "$WIFI_STATE/services-client.enabled" ] &&
    [ ! -L "$WIFI_STATE/services-client.jar" ] &&
    [ "$(wifi_sha "$WIFI_STATE/services-client.jar")" = "$WIFI_PATCH_SHA" ] &&
@@ -38,7 +38,7 @@ if [ "$(getprop ro.build.fingerprint)" = 'ZTE/U30Air/U30Air:13/TP1A.220624.014/2
   fi
 fi
 # Android's TelephonyProperties uses this as the fallback for a new subscription.
-if command -v resetprop >/dev/null 2>&1; then
+if [ "${1:-}" != apk-init ] && command -v resetprop >/dev/null 2>&1; then
   resetprop -n ro.com.android.mobiledata false
   resetprop -n ro.com.android.dataroaming false
 fi

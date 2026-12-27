@@ -173,7 +173,7 @@ func (u *webUI) hotUpdateBlocker() string {
 	relaying := u.repeater.live.Load() != nil || u.repeater.iface != ""
 	u.repeater.mu.Unlock()
 	if relaying {
-		return "Wi-Fi 中继正在运行，可在重启时应用更新"
+		return "Wi-Fi 中继正在运行，请先停止中继再应用更新"
 	}
 	if !u.externalUSBMu.TryLock() {
 		return "扩展网络正在切换，请稍后应用"
@@ -181,7 +181,7 @@ func (u *webUI) hotUpdateBlocker() string {
 	sharing := u.externalUSBLink != nil
 	u.externalUSBMu.Unlock()
 	if sharing {
-		return "扩展设备网络共享正在运行，可在重启时应用更新"
+		return "扩展设备网络共享正在运行，请先停止共享再应用更新"
 	}
 	if u.nrRecovery != nil && u.nrRecovery.restoreDue() {
 		return "蜂窝网络正在重新选网，请稍后应用"

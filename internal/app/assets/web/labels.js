@@ -70,6 +70,16 @@ function translate(s) {
 }
 const app = document.getElementById('app');
 const release = typeof zteRelease === 'string' ? zteRelease : '';
+const installFormat = typeof zteInstallFormat === 'string' ? zteInstallFormat : '';
+if (installFormat === 'APK') {
+  document.documentElement.dataset.zteInstallFormat = installFormat;
+  replacements.push(
+    ['输入原后台的管理员密码', '输入面板密码，未设置时使用原厂密码'],
+    ['管理员密码', '面板密码'],
+    ['管理密码', '面板密码'],
+    ['保存后使用新密码重新登录。', '只修改面板密码，原厂密码保持不变。保存后请重新登录。'],
+  );
+}
 
 if (zteFirmware) {
   document.documentElement.dataset.deviceFirmware = 'zte-u30air';
@@ -89,6 +99,7 @@ if (zteFirmware) {
 
 function translateText(node) {
   if (!node.parentElement) return;
+  if (node.parentElement.closest('#advanced-password[data-zte-enhanced]')) return;
   const actionLabel = actionLabels.get(node.data.trim());
   const action = actionLabel && node.parentElement.closest('button:not(.select-trigger, .choice-option), a.button');
   const title = titleLabels.get(node.data.trim());
@@ -98,7 +109,8 @@ function translateText(node) {
     text = text.replace(projectName, headerTitle);
   }
   if (release && node.parentElement.closest('.page-footer')) {
-    text = text.replace(/v[0-9]+[.][0-9]+[.][0-9]+/, 'v' + release);
+    // The observer also sees our own text changes. Replace the suffix as a unit.
+    text = text.replace(/v\d+\.\d+\.\d+(?: · (?:APK|Magisk 模块))?/, 'v' + release + (installFormat ? ' · ' + installFormat : ''));
   }
   if (text !== node.data) node.data = text;
 }

@@ -535,7 +535,11 @@ func (o *OpenList) Restore() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	cfg, err := o.settings()
-	if err == nil && cfg.AutoStart && !o.powerSaving && o.process().PID == 0 {
+	start := cfg.AutoStart
+	if running, known := apkServiceState(o.binDir, "ZTE_APK_OPENLIST"); known {
+		start = running
+	}
+	if err == nil && start && !o.powerSaving && o.process().PID == 0 {
 		err = o.start(context.Background(), cfg)
 	}
 	if err != nil {

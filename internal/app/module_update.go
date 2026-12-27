@@ -51,15 +51,28 @@ type moduleRelease struct {
 }
 
 type moduleUpdater struct {
-	mu        sync.Mutex
-	installed moduleVersion
-	staged    string
-	state     string
-	hotModule string
-	source    string
-	latest    moduleRelease
-	phase     string
-	failure   string
+	mu              sync.Mutex
+	apk             bool
+	installed       moduleVersion
+	staged          string
+	state           string
+	hotModule       string
+	settings        updateSettings
+	blocker         func() string
+	restartDeadline time.Time
+	latest          moduleRelease
+	phase           string
+	failure         string
+}
+
+func (u *moduleUpdater) installFormat() string {
+	if u == nil {
+		return ""
+	}
+	if u.apk {
+		return "APK"
+	}
+	return "Magisk 模块"
 }
 
 func readModuleVersion(data []byte) (moduleVersion, error) {
@@ -136,32 +149,43 @@ func moduleGet(ctx context.Context, client *http.Client, from string, out io.Wri
 	return size, err
 }
 
-func fetchModuleRelease(ctx context.Context, client *http.Client, source string) (moduleRelease, error) {
+func (u *moduleUpdater) fetchModuleRelease(ctx context.Context, client *http.Client, source string) (moduleRelease, error) {
 	var body bytes.Buffer
 	if _, err := moduleGet(ctx, client, moduleFeed(source), &body, 32<<10); err != nil {
 		return moduleRelease{}, err
 	}
-	var rel moduleRelease
-	err := json.Unmarshal(body.Bytes(), &rel)
+	var feed struct {
+		moduleRelease
+		APKURL    string `json:"apkUrl"`
+		APKSize   int64  `json:"apkSize"`
+		APKSHA256 string `json:"apkSha256"`
+	}
+	err := json.Unmarshal(body.Bytes(), &feed)
+	rel := feed.moduleRelease
+	expected := moduleAsset(source, rel.Version)
+	if u.apk {
+		rel.URL, rel.Size, rel.SHA256 = feed.APKURL, feed.APKSize, feed.APKSHA256
+		expected = strings.TrimSuffix(expected, ".zip") + ".apk"
+	}
 	sum, sumErr := hex.DecodeString(rel.SHA256)
 	if err != nil || !stableModuleVersion.MatchString(rel.Version) || rel.VersionCode <= 0 ||
 		rel.Size <= 0 || rel.Size > maxModuleZIP || sumErr != nil || len(sum) != sha256.Size ||
-		rel.URL != moduleAsset(source, rel.Version) {
+		rel.URL != expected {
 		return moduleRelease{}, fmt.Errorf("更新发布清单不完整或与所选源不匹配")
 	}
 	rel.Source = source
 	return rel, nil
 }
 
-func findModuleRelease(ctx context.Context, client *http.Client, source string, installed int) (moduleRelease, error) {
+func (u *moduleUpdater) findModuleRelease(ctx context.Context, client *http.Client, source string, installed int) (moduleRelease, error) {
 	if source != "auto" {
-		return fetchModuleRelease(ctx, client, source)
+		return u.fetchModuleRelease(ctx, client, source)
 	}
-	domestic, mirrorErr := fetchModuleRelease(ctx, client, "domestic")
+	domestic, mirrorErr := u.fetchModuleRelease(ctx, client, "domestic")
 	if mirrorErr == nil && domestic.VersionCode > installed {
 		return domestic, nil
 	}
-	foreign, ghErr := fetchModuleRelease(ctx, client, "github")
+	foreign, ghErr := u.fetchModuleRelease(ctx, client, "github")
 	if ghErr == nil && (mirrorErr != nil || foreign.VersionCode > domestic.VersionCode) {
 		return foreign, nil
 	}
@@ -226,10 +250,16 @@ func downloadModule(ctx context.Context, client *http.Client, file *os.File, rel
 	if size != rel.Size || !strings.EqualFold(hex.EncodeToString(digest.Sum(nil)), rel.SHA256) {
 		return fmt.Errorf("安装包大小或 SHA-256 校验失败")
 	}
+	if strings.HasSuffix(rel.URL, ".apk") {
+		return verifyAPK(file.Name(), rel.moduleVersion)
+	}
 	return verifyModuleZIP(file.Name(), rel.moduleVersion)
 }
 
 func (u *moduleUpdater) pending() moduleVersion {
+	if u.apk {
+		return moduleVersion{}
+	}
 	data, _ := os.ReadFile(filepath.Join(u.staged, "module.prop"))
 	version, _ := readModuleVersion(data)
 	if version.VersionCode <= u.installed.VersionCode {
@@ -239,7 +269,14 @@ func (u *moduleUpdater) pending() moduleVersion {
 }
 
 func (u *moduleUpdater) install(ctx context.Context, client *http.Client, rel moduleRelease, source string, run commandFunc) error {
-	file, err := os.CreateTemp(filepath.Dir(u.state), "module-update-*.zip")
+	pattern := "module-update-*.zip"
+	if u.apk {
+		pattern = "apk-update-*.apk"
+	}
+	if u.apk != strings.HasSuffix(rel.URL, ".apk") {
+		return fmt.Errorf("更新文件与当前安装方式不匹配")
+	}
+	file, err := os.CreateTemp(filepath.Dir(u.state), pattern)
 	if err != nil {
 		return err
 	}
@@ -258,7 +295,7 @@ func (u *moduleUpdater) install(ctx context.Context, client *http.Client, rel mo
 			alternate = "github"
 		}
 		index, stop := context.WithTimeout(ctx, 9*time.Second)
-		fallback, readErr := fetchModuleRelease(index, client, alternate)
+		fallback, readErr := u.fetchModuleRelease(index, client, alternate)
 		stop()
 		if readErr == nil && fallback.moduleVersion == rel.moduleVersion &&
 			fallback.Size == rel.Size && strings.EqualFold(fallback.SHA256, rel.SHA256) {
@@ -274,11 +311,27 @@ func (u *moduleUpdater) install(ctx context.Context, client *http.Client, rel mo
 	if u.pending().VersionCode != 0 {
 		return fmt.Errorf("已有模块更新等待重启")
 	}
+	if u.apk && u.blocker != nil {
+		if reason := u.blocker(); reason != "" {
+			return errors.New(reason)
+		}
+	}
 	u.mu.Lock()
 	u.phase = "staging"
 	u.mu.Unlock()
 	stage, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
+	if u.apk {
+		// Stream the verified file from the private state directory. PackageManager
+		// enforces the package name, update signature and version restrictions.
+		output, err := run(stage, "/system/bin/sh", "-c",
+			`exec /system/bin/pm install -r --pkg com.aapls.zte.u30air -S "$1" < "$2"`,
+			"zte-install", strconv.FormatInt(rel.Size, 10), file.Name())
+		if err != nil || strings.TrimSpace(string(output)) != "Success" {
+			return fmt.Errorf("Android 安装失败，请检查 APK 签名、版本和可用空间")
+		}
+		return nil
+	}
 	if _, err := run(stage, "magisk", "--install-module", file.Name()); err != nil {
 		return fmt.Errorf("Magisk 暂存失败: %w", err)
 	}
@@ -292,17 +345,8 @@ func (u *moduleUpdater) install(ctx context.Context, client *http.Client, rel mo
 func (u *moduleUpdater) route(input object, run commandFunc) (object, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.source == "" {
-		var settings struct{ Source string }
-		if err := statefile.ReadJSON(u.state, &settings); err != nil {
-			return nil, fmt.Errorf("无法读取模块更新源: %w", err)
-		}
-		switch settings.Source {
-		case "domestic", "github":
-			u.source = settings.Source
-		default:
-			u.source = "auto"
-		}
+	if err := u.loadSettings(); err != nil {
+		return nil, err
 	}
 	action, source := stockText(input, "action"), stockText(input, "source")
 	pending := u.pending()
@@ -315,32 +359,42 @@ func (u *moduleUpdater) route(input object, run commandFunc) (object, error) {
 		hot = moduleHotStatus{}
 	}
 	hotReady := hot.Phase == "ready" && hot.From == u.installed && hot.Target == pending && hot.Digest != ""
-	busy := u.phase == "checking" || u.phase == "downloading" || u.phase == "staging" || hot.Phase == "applying"
-	if action == "check" || action == "install" {
+	busy := u.busy() || hot.Phase == "applying"
+	if action == "automatic" {
+		enabled, ok := input["enabled"].(bool)
+		if busy || !ok || !validUpdateSource(source) {
+			return nil, fmt.Errorf("无法更改自动更新设置，请检查更新源或等待当前任务完成")
+		}
+		next := u.settings
+		next.Source, next.Automatic, next.NextCheck = source, enabled, 0
+		if err := u.saveSettings(next); err != nil {
+			return nil, err
+		}
+		u.latest, u.failure, u.phase = moduleRelease{}, "", ""
+	} else if action == "check" || action == "install" {
 		if busy {
-			return nil, fmt.Errorf("已有模块更新任务正在执行")
+			return nil, fmt.Errorf("已有更新任务正在执行")
 		}
 		if action == "check" {
-			switch source {
-			case "auto", "domestic", "github":
-			default:
+			if !validUpdateSource(source) {
 				return nil, fmt.Errorf("请选择更新源")
 			}
-			if source != u.source {
-				if err := statefile.SaveJSON(u.state, object{"source": source}); err != nil {
+			if source != u.settings.Source {
+				next := u.settings
+				next.Source = source
+				if err := u.saveSettings(next); err != nil {
 					return nil, err
 				}
-				u.source = source
 			}
 			u.latest, u.failure, u.phase = moduleRelease{}, "", "checking"
 		} else {
 			code, _ := strconv.Atoi(stockText(input, "versionCode"))
-			if source != u.source || code != u.latest.VersionCode || code <= u.installed.VersionCode || pending.VersionCode != 0 {
+			if source != u.settings.Source || code != u.latest.VersionCode || code <= u.installed.VersionCode || pending.VersionCode != 0 {
 				return nil, fmt.Errorf("请先检查更新，并确认没有待重启版本")
 			}
 			u.failure, u.phase = "", "downloading"
 		}
-		go u.work(action, u.source, u.latest, run)
+		go u.work(context.Background(), action, u.settings.Source, u.latest, run, moduleUpdateClient)
 	} else if action == "apply" {
 		code, _ := strconv.Atoi(stockText(input, "versionCode"))
 		if busy || !hotReady || code != pending.VersionCode || input["confirmed"] != true {
@@ -360,31 +414,53 @@ func (u *moduleUpdater) route(input object, run commandFunc) (object, error) {
 		}
 		hotReady = false
 	} else if action != "" && action != "status" {
-		return nil, fmt.Errorf("未知的模块更新操作")
+		return nil, fmt.Errorf("未知的更新操作")
 	}
 	return object{
-		"current": u.installed, "pending": pending, "source": u.source,
+		"automatic": u.settings.Automatic, "apk": u.apk, "installFormat": u.installFormat(),
+		"current": u.installed, "pending": pending, "source": u.settings.Source,
 		"latest": u.latest, "phase": u.phase, "error": u.failure,
 		"available": pending.VersionCode == 0 && u.latest.VersionCode > u.installed.VersionCode,
 		"hotReady":  hotReady, "hotPhase": hot.Phase, "hotNotice": hot.Notice,
 	}, nil
 }
 
-func (u *moduleUpdater) work(action, source string, rel moduleRelease, run commandFunc) {
+func (u *moduleUpdater) work(parent context.Context, action, source string, rel moduleRelease, run commandFunc, client func(time.Duration) *http.Client) {
 	var err error
-	if action == "check" {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		rel, err = findModuleRelease(ctx, moduleUpdateClient(8*time.Second), source, u.installed.VersionCode)
+	if action == "check" || action == "automatic" {
+		ctx, cancel := context.WithTimeout(parent, 20*time.Second)
+		rel, err = u.findModuleRelease(ctx, client(8*time.Second), source, u.installed.VersionCode)
 		cancel()
-	} else {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		err = u.install(ctx, moduleUpdateClient(4*time.Minute), rel, source, run)
+		if err == nil && action == "automatic" && rel.VersionCode > u.installed.VersionCode {
+			u.mu.Lock()
+			u.latest, u.phase = rel, "downloading"
+			u.mu.Unlock()
+			action = "install"
+		}
+	}
+	if action == "install" {
+		ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
+		err = u.install(ctx, client(4*time.Minute), rel, source, run)
 		cancel()
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.phase = "done"
 	if err == nil {
+		if action == "install" && u.apk {
+			u.phase = "restarting"
+			u.restartDeadline = time.Now().Add(2 * time.Minute)
+			// Normally MY_PACKAGE_REPLACED starts the new service and stops
+			// this process. Request it explicitly if the broadcast was missed.
+			time.AfterFunc(15*time.Second, func() {
+				if parent.Err() != nil {
+					return
+				}
+				ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+				defer cancel()
+				_, _ = run(ctx, "/system/bin/am", "start-foreground-service", "--user", "0", "-n", "com.aapls.zte.u30air/.ConsoleService")
+			})
+		}
 		u.latest = rel
 		return
 	}

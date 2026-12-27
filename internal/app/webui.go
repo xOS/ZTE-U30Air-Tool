@@ -58,6 +58,7 @@ type webUI struct {
 	ota              *otaControl
 	rebootSchedule   *rebootControl
 	moduleUpdate     *moduleUpdater
+	panel            *apkPanel
 	powerSaving      *powerSavingControl
 	zteLogMu         sync.Mutex
 	zteLogStarted    time.Time
@@ -191,6 +192,16 @@ func (u *webUI) login(w http.ResponseWriter, r *http.Request, password string) {
 		}
 		return
 	}
+	if u.panel != nil {
+		u.panel.mu.Lock()
+		defer u.panel.mu.Unlock()
+		var err error
+		password, err = u.panel.factoryPassword(password)
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+	}
 	if code, message := u.authenticate(r.Context(), password, true); code != 0 {
 		writeError(w, code, message)
 		return
@@ -291,8 +302,8 @@ func (u *webUI) static(w http.ResponseWriter, r *http.Request) {
 	case "/bark-labels.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = fmt.Fprintf(w, "const zteRelease = %s;\nconst zteFirmware = %t;\n",
-			strconv.Quote(u.release), u.stock.zte != nil)
+		_, _ = fmt.Fprintf(w, "const zteRelease = %s;\nconst zteFirmware = %t;\nconst zteInstallFormat = %s;\n",
+			strconv.Quote(u.release), u.stock.zte != nil, strconv.Quote(u.moduleUpdate.installFormat()))
 		_, _ = w.Write(labelsJS)
 	case "/zte-refresh-dom.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
@@ -476,11 +487,37 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 			data, err = requestDevicePower(r.Context(), u.runner(), input)
 			u.controlMu.Unlock()
 		}
+	case "/v1/device/permissions":
+		data = u.devicePermissions()
+	case "/v1/device/panel-password":
+		w.Header().Set("Cache-Control", "no-store")
+		if u.panel == nil {
+			err = errors.New("独立面板密码仅适用于 APK")
+			break
+		}
+		u.panel.mu.Lock()
+		switch input["action"] {
+		case "status":
+			data = object{"customPassword": len(u.panel.config.Sealed) != 0}
+		case "save":
+			factory, _ := input["factory"].(string)
+			value, _ := input["newPassword"].(string)
+			confirm, _ := input["confirm"].(string)
+			if value == "" || value != confirm {
+				err = errors.New("请填写两次相同的新面板密码")
+			} else if err = u.panel.setPassword(r.Context(), factory, value); err == nil {
+				setSessionCookie(w, r, "")
+				data = object{"customPassword": true}
+			}
+		default:
+			err = errors.New("未知的面板密码操作")
+		}
+		u.panel.mu.Unlock()
 	case "/v1/device/module-update":
 		if u.moduleUpdate == nil {
-			err = fmt.Errorf("在线更新仅支持 Magisk 安装的 ZTE-U30Air-Tool")
+			err = fmt.Errorf("未识别 ZTE-U30Air-Tool 的安装方式")
 		} else {
-			if stockText(input, "action") == "apply" {
+			if stockText(input, "action") == "apply" || (u.moduleUpdate.apk && stockText(input, "action") == "install") {
 				if blocker := u.hotUpdateBlocker(); blocker != "" {
 					err = errors.New(blocker)
 					break
@@ -1025,6 +1062,9 @@ func (u *webUI) stockCommand(r *http.Request, password string, input object) (ob
 		case method == "set" && cmd == 401:
 			return u.zteLogCapture(r.Context(), stockText(payload, "zte_logger_status"))
 		}
+	}
+	if method == "set" && cmd == 123 && u.panel != nil {
+		return nil, errors.New("请刷新控制台，在面板密码中验证当前原厂密码后保存")
 	}
 	res, err := u.stock.call(r.Context(), method, password, payload)
 	if err != nil {

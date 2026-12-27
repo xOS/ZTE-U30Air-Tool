@@ -47,3 +47,28 @@ u30air_retire_previous_module() {
     fi
   done
 }
+
+# Both installers share the same private state and listen port.
+u30air_module_present() {
+  for id in ZTE-U30Air-Tool "$(u30air_previous_id)"; do
+    for root in /data/adb/modules /data/adb/modules_update; do
+      [ ! -e "$root/$id" ] || return 0
+    done
+  done
+  return 1
+}
+
+u30air_apk_running() {
+  zte_pid=$(cat "$U30AIR_STATE/service.pid" 2>/dev/null) || return 1
+  case "$zte_pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$(readlink "/proc/$zte_pid/exe" 2>/dev/null)" = /data/adb/zte-u30air-apk/active/bin/zte-u30air-tool ]
+}
+
+# Check the same backend prerequisites before launching either distribution.
+u30air_runtime_ready() {
+  [ "$(id -u)" = 0 ] && [ -w /data/adb ] || return 1
+  [ -r "$1/web/index.html" ] && [ -r "$1/web/pkg/zte_ui_bg.wasm" ] || return 1
+  for zte_core in zte-u30air-tool zte-ims-sms openlist tailscale tailscaled lpac; do
+    [ -x "$1/bin/$zte_core" ] || return 1
+  done
+}

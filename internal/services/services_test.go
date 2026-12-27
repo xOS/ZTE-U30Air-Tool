@@ -18,8 +18,29 @@ import (
 	"strings"
 	"testing"
 
+	"local/zte-u30air-tool/internal/moduleinfo"
 	"local/zte-u30air-tool/internal/statefile"
 )
+
+func TestAPKServiceRestore(t *testing.T) {
+	for _, key := range []string{"ZTE_APK_TAILSCALE", "ZTE_APK_OPENLIST"} {
+		for _, tc := range []struct {
+			value          string
+			running, known bool
+		}{
+			{"", false, false}, {"bad", false, false}, {"1", false, false},
+			{"0", false, true}, {"1320", true, true},
+		} {
+			t.Setenv(key, tc.value)
+			if running, known := apkServiceState(moduleinfo.APKDir+"/bin", key); running != tc.running || known != tc.known {
+				t.Fatalf("%s=%q: got %v, %v", key, tc.value, running, known)
+			}
+			if _, known := apkServiceState("/data/adb/modules/"+moduleinfo.ID+"/bin", key); known {
+				t.Fatal("module used APK restart state")
+			}
+		}
+	}
+}
 
 type coreTestTransport func(*http.Request) (*http.Response, error)
 

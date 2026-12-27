@@ -1,7 +1,7 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
 . "$MODDIR/device.sh"
-u30air_matches || exit 1
+u30air_matches && u30air_runtime_ready "$MODDIR" || exit 1
 STATE=$U30AIR_STATE
 DB=/data/user/0/com.android.providers.telephony/databases/mmssms.db
 BINARY="$MODDIR/bin/zte-u30air-tool"
@@ -13,6 +13,11 @@ until [ "$(getprop sys.boot_completed)" = 1 ]; do
   sleep 5
 done
 stopped && exit 0
+if [ "$MODDIR" = /data/adb/zte-u30air-apk/active ]; then
+  u30air_module_present && exit 1
+else
+  u30air_apk_running && exit 1
+fi
 u30air_migrate && u30air_retire_previous_module || exit 1
 
 umask 077

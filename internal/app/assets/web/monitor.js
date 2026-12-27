@@ -7527,7 +7527,51 @@ function mountZTEPhysicalKeys(page) {
   }, status);
 }
 
+function mountZTEPanelPassword(page) {
+  if (document.documentElement.dataset.zteInstallFormat !== 'APK' || !page.querySelector('#advanced-password')) return;
+  const content = zteSettingsCard(page, 'password', '面板密码');
+  if (!content) return;
+  const summary = document.createElement('p');
+  summary.className = 'field-note';
+  const fields = document.createElement('div');
+  fields.className = 'advanced-fields';
+  const secret = (title, autocomplete) => {
+    const input = document.createElement('input');
+    input.type = 'password';
+    input.autocomplete = autocomplete;
+    input.required = true;
+    fields.append(field(title, input));
+    return input;
+  };
+  const factory = secret('当前原厂管理员密码', 'off');
+  const next = secret('新面板密码（8 至 64 字节）', 'new-password');
+  const confirm = secret('确认新面板密码', 'new-password');
+  content.append(summary, fields);
+  tip(content, '与 APK 共用独立面板密码。验证后加密保存原厂凭据，原厂密码保持不变。保存后所有网页会话将退出。');
+  const {action, status, available} = zteSettingActions(content);
+  const save = action('保存面板密码', async () => {
+    const value = next.value;
+    const length = new TextEncoder().encode(value).length;
+    if (!factory.value) throw new Error('请输入当前原厂管理员密码');
+    if (length < 8 || length > 64 || value.trim() !== value || value === factory.value) {
+      throw new Error('请使用不同于原厂密码的 8 至 64 字节密码，首尾不能有空格');
+    }
+    if (value !== confirm.value) throw new Error('两次输入的面板密码不一致');
+    await post('device/panel-password', {action:'save', factory:factory.value, newPassword:value, confirm:confirm.value});
+    factory.value = next.value = confirm.value = '';
+    signingOut = true;
+    available(save, false);
+    setTimeout(finishSignOut, 900);
+    return '请使用新面板密码重新登录';
+  }, true);
+  readCard(content, 'device/panel-password', data => {
+    setText(summary, data.customPassword ? '已使用独立面板密码' : '当前使用原厂管理员密码');
+    available(save, true);
+  }, status, {action:'status'});
+}
+
 function mountZTEDeviceSettings(page) {
+  mountZTEPanelPassword(page);
   const system = page.querySelector('#advanced-system');
   if (system) {
     mountZTEPhysicalKeys(page);
@@ -7578,7 +7622,7 @@ function mountZTEDeviceSettings(page) {
     }
     if (!page.querySelector('#zte-ota-protection')) system.after(otaProtectionPanel());
     if (!page.querySelector('#zte-module-update')) {
-      page.querySelector('#zte-ota-protection').after(moduleUpdatePanel());
+      page.querySelector('#zte-ota-protection').after(moduleUpdatePanel(), devicePermissionPanel());
     }
     if (!page.querySelector('#zte-reboot-schedule')) {
       (page.querySelector('#zte-usb') || system).after(rebootSchedulePanel());
@@ -7643,6 +7687,37 @@ function mountZTEDeviceSettings(page) {
   }
 }
 
+function devicePermissionPanel() {
+  const card = block('运行权限', 'permissions', true);
+  card.id = 'zte-device-permissions';
+  const rows = card.querySelector('.advanced-content');
+  const report = document.createElement('div');
+  const check = actionButton('检查权限');
+  check.disabled = false;
+  const actions = document.createElement('div');
+  actions.className = 'advanced-actions';
+  actions.append(check);
+  rows.append(actions, report);
+  tip(rows, '仅检查服务进程对系统文件和工具的访问权限。不会读取短信内容或修改设备设置。');
+  check.addEventListener('click', async () => {
+    check.disabled = true;
+    report.replaceChildren();
+    try {
+      const data = await (await post('device/permissions', {})).json();
+      tip(report, [data.mode, data.root ? '已获得 Root' : '无 Root 权限',
+        data.dnsOverlay ? '热点配置已挂载' : '未检测到热点配置挂载'].join(' · '));
+      for (const [key, label] of [['denied','访问受限'], ['missing','未检测到'], ['available','可访问']]) {
+        if (data[key]?.length) tip(report, label + ' · ' + data[key].join('、'));
+      }
+    } catch (error) {
+      tip(report, error.message);
+    } finally {
+      check.disabled = false;
+    }
+  });
+  return card;
+}
+
 function moduleUpdatePanel() {
   const card = block('模块更新', 'module-update');
   card.id = 'zte-module-update';
@@ -7666,42 +7741,57 @@ function moduleUpdatePanel() {
   actions.className = 'advanced-actions';
   actions.append(check, install, apply);
   controls.append(field('更新源', picker), actions);
-  rows.append(versions, controls, status);
-  tip(rows, '安装会先暂存新版。仅包含控制台改动的版本可立即应用。');
-  let state, timer, requesting = false, operation = '', reconnectUntil = 0;
+  const automatic = document.createElement('input');
+  automatic.type = 'checkbox';
+  automatic.setAttribute('role', 'switch');
+  automatic.disabled = true;
+  rows.append(versions, controls, switchRow('每天自动检查并安装更新', automatic), status);
+  const updateTip = tip(rows, '手动和自动安装都只暂存模块，不会重启设备。仅包含控制台改动时可手动立即应用。');
+  let state, timer, requesting = false, operation = '', reconnectUntil = 0, installingCode = 0;
   const retry = () => { timer = setTimeout(() => { if (card.isConnected) void request(); }, 1500); };
   const request = async (action = '', fields = {}) => {
     if (requesting || !card.isConnected) return;
     clearTimeout(timer);
     requesting = true;
-    check.disabled = install.disabled = apply.disabled = true;
+    automatic.disabled = check.disabled = install.disabled = apply.disabled = true;
     if (action) {
       operation = action;
       select.disabled = true;
       syncPickers.get(select)?.();
-      showSaveResult(status, 'pending', '', {check:'检查', install:'安装', apply:'应用'}[action]);
+      showSaveResult(status, 'pending', '', {check:'检查', install:'安装', apply:'应用', automatic:'保存'}[action]);
       if (action === 'apply') reconnectUntil = Date.now() + 240000;
+      if (action === 'install' && state?.apk) installingCode = fields.versionCode;
     }
     try {
       state = await (await post('device/module-update', {action, ...fields})).json();
+      automatic.checked = state.automatic;
+      if (state.apk) {
+        setText(card.querySelector('h2'), '应用更新');
+        setText(updateTip, '手动和自动更新均覆盖安装同签名 APK，只重启控制台服务，无需重启设备。');
+        if (['downloading','staging','restarting'].includes(state.phase)) installingCode = state.latest?.versionCode || installingCode;
+        if (installingCode && state.current.versionCode >= installingCode) return location.reload();
+        if (state.error) installingCode = 0;
+      }
       syncValue(select, state.source, Boolean(action));
       const newest = state.latest?.version;
       const pending = state.pending?.version;
       const origin = state.latest?.source === 'domestic' ? '国内镜像' : 'GitHub';
       setText(versions, [
-        state.current.version && '当前 v' + state.current.version,
+        state.installFormat && '当前运行方式：' + state.installFormat,
+        state.current.version && '当前版本 v' + state.current.version,
         newest && '源版本 v' + newest + ' · ' + origin,
         pending && '待重启 v' + pending,
       ].filter(Boolean).join(' · '));
-      const applying = state.hotPhase === 'applying';
+      const applying = state.hotPhase === 'applying' || state.phase === 'restarting';
       const busy = applying || ['checking', 'downloading', 'staging'].includes(state.phase);
       const change = operation === 'install' ? '安装' : '检查';
       if (applying) {
         if (!reconnectUntil) reconnectUntil = Date.now() + 240000;
+        if (Date.now() >= reconnectUntil) throw new Error('请重新打开应用确认版本');
         setText(status, '正在切换控制台，连接恢复后自动核对');
         retry();
       } else if (busy) {
-        setText(status, {checking:'正在检查更新', downloading:'正在下载并校验安装包', staging:'Magisk 正在暂存更新'}[state.phase]);
+        setText(status, {checking:'正在检查更新', downloading:'正在下载并校验安装包', staging:state.apk ? 'Android 正在安装更新' : 'Magisk 正在暂存更新'}[state.phase]);
         retry();
       } else if (state.error) showSaveResult(status, 'error', state.error, '更新');
       else if (state.hotPhase === 'applied' && !pending && (operation === 'apply' || !newest)) {
@@ -7712,10 +7802,11 @@ function moduleUpdatePanel() {
       else if (pending) setText(status, state.hotNotice || '新版已暂存，设备重启后生效');
       else if (newest) showSaveResult(status, 'success', state.available ? '有可用更新' : '当前版本无需更新', change);
       else setText(status, '');
-      if (!applying) reconnectUntil = 0;
-      select.disabled = check.disabled = busy;
+      if (installingCode && busy && !reconnectUntil) reconnectUntil = Date.now() + 840000;
+      if (!applying && !installingCode) reconnectUntil = 0;
+      automatic.disabled = select.disabled = check.disabled = busy;
       install.disabled = busy || !state.available || select.value !== state.source;
-      apply.hidden = !state.hotReady && !applying;
+      apply.hidden = state.apk || (!state.hotReady && !applying);
       apply.disabled = busy || !state.hotReady || Boolean(state.hotBlocker);
     } catch (error) {
       if (Date.now() < reconnectUntil && (!error.status || error.status >= 500)) {
@@ -7724,6 +7815,8 @@ function moduleUpdatePanel() {
       } else {
         reconnectUntil = 0;
         showSaveResult(status, 'error', error, operation === 'apply' ? '应用' : '更新');
+        automatic.checked = Boolean(state?.automatic);
+        automatic.disabled = !state;
         select.disabled = check.disabled = false;
         apply.disabled = !state?.hotReady || Boolean(state.hotBlocker);
       }
@@ -7735,10 +7828,20 @@ function moduleUpdatePanel() {
   select.addEventListener('change', () => {
     install.disabled = !state?.available || select.value !== state.source;
   });
+  automatic.addEventListener('change', async () => {
+    const enabled = automatic.checked;
+    const message = state.apk ? '每天自动下载并安装新版 APK？控制台服务会短暂中断，设备不会重启。'
+      : '每天自动下载并暂存新版模块？设备不会自动重启。';
+    if (enabled && !await confirmAction(message)) {
+      automatic.checked = false;
+      return;
+    }
+    await request('automatic', {source:select.value, enabled});
+  });
   check.addEventListener('click', () => void request('check', {source:select.value}));
   install.addEventListener('click', async () => {
     const {source, latest} = state;
-    if (!await confirmAction('暂存 v' + latest.version + '？安装后将检查是否可立即应用。')) return;
+    if (!await confirmAction(state.apk ? '安装应用 v' + latest.version + '？控制台连接会短暂中断。' : '暂存 v' + latest.version + '？安装后将检查是否可立即应用。')) return;
     void request('install', {source, versionCode:latest.versionCode});
   });
   apply.addEventListener('click', async () => {

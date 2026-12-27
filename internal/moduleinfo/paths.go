@@ -8,6 +8,7 @@ import (
 
 const (
 	ID          = "ZTE-U30Air-Tool"
+	APKDir      = "/data/adb/zte-u30air-apk/active"
 	StateDir    = "/data/adb/" + ID
 	HotspotDir  = "/data/misc/zte-u30air-tool"
 	ClientHosts = HotspotDir + "/dhcp-hosts"
