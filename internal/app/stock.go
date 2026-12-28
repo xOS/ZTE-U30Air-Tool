@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 
 	"local/zte-u30air-tool/internal/jsonvalue"
 )
@@ -261,6 +262,11 @@ func (u *webUI) advanced(ctx context.Context, password, group string) (object, e
 		}
 		// The WASM uses the top-level card ID, then the source path in its field definition.
 		parts := object{"base": base}
+		if card.ID == "information" && u.stock.zte != nil && strings.TrimSpace(stockText(base, "hardware_version")) == "" {
+			if version, err := u.runner()(ctx, getpropPath, "ro.vendor.build.hardware_version"); err == nil {
+				base["hardware_version"] = strings.TrimSpace(string(version))
+			}
+		}
 		if card.ID == "sms-settings" && u.stock.zte != nil {
 			if fields, err := u.stock.call(ctx, "query", password, object{"cmd": 124}); err == nil && stockOK(fields) {
 				sms := maps.Clone(base)

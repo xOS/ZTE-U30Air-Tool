@@ -1505,8 +1505,8 @@
         "系统版本"
       ],
       [
-        "base.sn_num",
-        "序列号"
+        "base.hardware_version",
+        "硬件版本"
       ],
       [
         "base.imei",

@@ -41,7 +41,11 @@ var refreshDOMJS []byte
 //go:embed assets/web/monitor.js
 var monitorJS []byte
 
+//go:embed assets/web/zte-files.js
+var zteFilesJS []byte
+
 type webUI struct {
+	files            zteFiles
 	app              *app
 	assets           string
 	release          string
@@ -136,6 +140,10 @@ func (u *webUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !strings.HasPrefix(r.URL.Path, "/v1/") {
 		u.static(w, r)
+		return
+	}
+	if r.URL.Path == "/v1/zte-files/content" {
+		u.serveZTEContent(w, r)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -309,6 +317,9 @@ func (u *webUI) static(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(refreshDOMJS)
+	case "/zte-files.js":
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		_, _ = w.Write(zteFilesJS)
 	case "/zte-monitor.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -396,6 +407,23 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		data, err = u.ssh.Route(input)
 	case "/v1/zte-hotspot-loc":
 		data, err = u.zteHotspotLoc.Route(input)
+	case "/v1/zte-files":
+		if u.stock.zte == nil || strings.Split(r.Header.Get("Content-Type"), ";")[0] != "application/json" {
+			writeError(w, http.StatusForbidden, "请通过 ZTE 控制台访问文件")
+			return
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Minute))
+		data, err = u.files.run(r.Context(), input)
+		if err != nil {
+			zteFileError(w, err)
+			return
+		}
+	case "/v1/zte-file-sharing":
+		if u.stock.zte == nil {
+			err = fmt.Errorf("当前设备未提供原厂文件共享")
+		} else {
+			data, err = u.stock.zte.fileSharing(r.Context(), password, input, u.runner())
+		}
 	case "/v1/openlist":
 		if action := stockText(input, "action"); action == "logout" || action == "reset-login" {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(45 * time.Second))
@@ -534,6 +562,19 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		} else {
 			data, err = u.ota.route(r.Context(), u.runner(), input)
 		}
+	case "/v1/device/factory-reboot":
+		if u.stock.zte == nil {
+			err = fmt.Errorf("当前平台未提供原厂计划")
+		} else if data, err = u.stock.zte.factoryReboot(r.Context(), password, input); err == nil {
+			data["nextAt"], data["alarmKnown"] = factoryRebootAlarm(r.Context(), u.runner())
+		}
+	case "/v1/device/reboot-history":
+		if u.rebootSchedule == nil {
+			err = fmt.Errorf("当前平台无重启历史")
+			break
+		}
+		boot, _ := u.runner()(r.Context(), getpropPath, "persist.sys.boot.reason.history")
+		data = object{"events": rebootHistory("/data/system", strings.TrimSpace(string(boot)), u.rebootSchedule.zone), "zone": u.rebootSchedule.zone.String()}
 	case "/v1/device/reboot-schedule":
 		if u.rebootSchedule == nil {
 			err = fmt.Errorf("当前平台未提供定时重启")

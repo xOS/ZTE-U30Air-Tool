@@ -3,15 +3,20 @@ package com.aapls.zte.u30air
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
+import android.os.StatFs
 import android.provider.MediaStore.Downloads
 import android.util.Base64
 import android.webkit.*
 import android.widget.Toast
 import org.json.JSONArray
+import java.net.HttpURLConnection
+import java.net.URI
 import kotlin.concurrent.thread
 
 class ConsoleActivity : Activity() {
@@ -64,12 +69,18 @@ class ConsoleActivity : Activity() {
                                            params: FileChooserParams): Boolean {
                 fileSelection?.onReceiveValue(null)
                 fileSelection = callback
+                val multiple = params.mode == FileChooserParams.MODE_OPEN_MULTIPLE
                 try {
-                    startActivityForResult(params.createIntent(), 1)
+                    val picker = params.createIntent().putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
+                    // B14 can deliver RESULT_CANCELED immediately when no picker
+                    // is installed, clearing the callback before the fallback runs.
+                    if (picker.resolveActivity(packageManager) == null) {
+                        chooseDownload(callback, multiple)
+                    } else {
+                        startActivityForResult(picker, 1)
+                    }
                 } catch (e: ActivityNotFoundException) {
-                    fileSelection = null
-                    callback.onReceiveValue(null)
-                    toast("未安装文件选择器")
+                    chooseDownload(callback, multiple)
                 }
                 return true
             }
@@ -94,6 +105,59 @@ class ConsoleActivity : Activity() {
         }
         setContentView(page)
         page.loadUrl("${origin}/")
+    }
+
+    // Some B14 builds ship MediaStore without DocumentsUI. Use only entries
+    // visible to this app through scoped storage, without a root file picker.
+    private fun chooseDownload(callback: ValueCallback<Array<Uri>>, multiple: Boolean) {
+        fun finishSelection(result: Array<Uri>?) {
+            if (fileSelection !== callback) return
+            fileSelection = null
+            callback.onReceiveValue(result)
+        }
+        thread {
+            val files = mutableListOf<Pair<String, Uri>>()
+            try {
+                contentResolver.query(Downloads.EXTERNAL_CONTENT_URI,
+                    arrayOf(Downloads._ID, Downloads.DISPLAY_NAME),
+                    "${Downloads.IS_PENDING}=0", null, "${Downloads.DATE_ADDED} DESC")?.use { cursor ->
+                    while (cursor.moveToNext()) {
+                        files.add(cursor.getString(1) to ContentUris.withAppendedId(
+                            Downloads.EXTERNAL_CONTENT_URI, cursor.getLong(0)))
+                    }
+                }
+            } catch (_: Exception) {
+                files.clear()
+            }
+            runOnUiThread {
+                if (isDestroyed || isFinishing || fileSelection !== callback) return@runOnUiThread
+                if (files.isEmpty()) {
+                    finishSelection(null)
+                    showPickerHint()
+                    return@runOnUiThread
+                }
+                val names = files.map { it.first }.toTypedArray()
+                val dialog = AlertDialog.Builder(this).setTitle("选择已下载的文件")
+                    .setNegativeButton("取消") { _, _ -> finishSelection(null) }
+                    .setOnCancelListener { finishSelection(null) }
+                if (multiple) {
+                    val checked = BooleanArray(files.size)
+                    dialog.setMultiChoiceItems(names, checked) { _, i, value -> checked[i] = value }
+                        .setPositiveButton("确定") { _, _ ->
+                            finishSelection(files.filterIndexed { i, _ -> checked[i] }.map { it.second }.toTypedArray())
+                        }
+                } else {
+                    dialog.setItems(names) { _, i -> finishSelection(arrayOf(files[i].second)) }
+                }
+                dialog.show()
+            }
+        }
+    }
+
+    private fun showPickerHint() {
+        AlertDialog.Builder(this).setTitle("暂无可选文件")
+            .setMessage("设备没有系统文件选择器，只能选择应用可读取的下载文件。可在手机或电脑浏览器中登录控制台，从本机上传。")
+            .setPositiveButton("知道了", null).show()
     }
 
     // Android DownloadManager cannot read blob URLs. Transfer page-generated
@@ -129,27 +193,73 @@ class ConsoleActivity : Activity() {
 
     private fun save(data: String?) {
         var file: Uri? = null
+        var connection: HttpURLConnection? = null
         try {
             val export = JSONArray(requireNotNull(data))
             val name = export.getString(0)
-            require(name.matches(Regex("""[^/\\]{1,160}\.(zip|json)""")))
-            val bytes = Base64.decode(export.getString(1), Base64.DEFAULT)
+            require(name.length in 1..255 && name != "." && name != ".." &&
+                name.none { it == '/' || it == '\\' || it.isISOControl() })
+            val stream = if (export.length() == 3) {
+                // Keep large shared files out of the WebView's JavaScript heap.
+                val url = export.getString(2)
+                require(url.startsWith("$origin/v1/zte-files/content?") && local(Uri.parse(url)))
+                val request = URI.create(url).toURL().openConnection() as HttpURLConnection
+                connection = request
+                request.instanceFollowRedirects = false
+                request.connectTimeout = 10000
+                request.readTimeout = 60000
+                request.setRequestProperty("Cookie", requireNotNull(CookieManager.getInstance().getCookie(origin)))
+                require(request.responseCode == 200 &&
+                    request.getHeaderField("Content-Disposition")?.startsWith("attachment") == true)
+                request.inputStream
+            } else {
+                require(name.endsWith(".zip") || name.endsWith(".json"))
+                Base64.decode(export.getString(1), Base64.DEFAULT).inputStream()
+            }
             val values = ContentValues().apply {
                 put(Downloads.DISPLAY_NAME, name)
-                put(Downloads.MIME_TYPE, if (name.endsWith(".zip")) "application/zip" else "application/json")
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+                put(Downloads.MIME_TYPE, mime ?: "application/octet-stream")
                 put(Downloads.IS_PENDING, 1)
             }
-            file = checkNotNull(contentResolver.insert(Downloads.EXTERNAL_CONTENT_URI, values))
-            checkNotNull(contentResolver.openOutputStream(file)).use { it.write(bytes) }
-            values.clear()
-            values.put(Downloads.IS_PENDING, 0)
-            contentResolver.update(file, values, null, null)
+            stream.use { input ->
+                val expected = connection?.contentLengthLong ?: -1L
+                val storage = StatFs(Environment.getDataDirectory().path)
+                fun checkSpace(remaining: Long) {
+                    storage.restat(Environment.getDataDirectory().path)
+                    if (storage.availableBytes - (512L shl 20) < remaining) {
+                        throw InsufficientSpace()
+                    }
+                }
+                checkSpace(maxOf(0L, expected))
+                val target = checkNotNull(contentResolver.insert(Downloads.EXTERNAL_CONTENT_URI, values))
+                file = target
+                checkNotNull(contentResolver.openOutputStream(target)).use { out ->
+                    var size = 0L
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        checkSpace(maxOf(count.toLong(), expected - size))
+                        out.write(buffer, 0, count)
+                        size += count
+                    }
+                    require(expected < 0 || expected == size)
+                }
+                values.clear()
+                values.put(Downloads.IS_PENDING, 0)
+                check(contentResolver.update(target, values, null, null) == 1)
+            }
             toast("已保存到下载目录")
         } catch (e: Exception) {
-            file?.let { contentResolver.delete(it, null, null) }
-            toast("保存失败")
+            file?.let { runCatching { contentResolver.delete(it, null, null) } }
+            toast(if (e is InsufficientSpace) "下载空间不足，需保留 512 MiB" else "保存失败")
+        } finally {
+            connection?.disconnect()
         }
     }
+
+    private class InsufficientSpace : Exception()
 
     private fun toast(text: String) = runOnUiThread { Toast.makeText(this, text, Toast.LENGTH_SHORT).show() }
 
@@ -163,7 +273,10 @@ class ConsoleActivity : Activity() {
     override fun onActivityResult(request: Int, result: Int, data: Intent?) {
         super.onActivityResult(request, result, data)
         if (request == 1) {
-            val files = WebChromeClient.FileChooserParams.parseResult(result, data)
+            val clips = data?.clipData
+            val files = if (result == RESULT_OK && clips != null) {
+                Array(clips.itemCount) { clips.getItemAt(it).uri }
+            } else WebChromeClient.FileChooserParams.parseResult(result, data)
             fileSelection?.onReceiveValue(files?.filter { it.scheme == "content" }?.toTypedArray())
             fileSelection = null
         }

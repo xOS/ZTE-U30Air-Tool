@@ -1,4 +1,5 @@
 import {editorActive, setText, syncValue, syncOptions, syncList} from '/zte-refresh-dom.js';
+import {zteFileManager} from '/zte-files.js';
 
 const app = document.getElementById('app');
 const zte = document.documentElement.dataset.deviceFirmware === 'zte-u30air';
@@ -415,17 +416,7 @@ function syncSMSCard(details) {
     feedback.setAttribute('aria-live', 'polite');
     copy.addEventListener('click', async () => {
       try {
-        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(message.body);
-        else {
-          const temporary = document.createElement('textarea');
-          temporary.value = message.body;
-          temporary.style.cssText = 'position:fixed;left:-9999px';
-          expanded.append(temporary);
-          temporary.select();
-          const copied = document.execCommand('copy');
-          temporary.remove();
-          if (!copied) throw new Error('无法复制，请选中正文手动复制');
-        }
+        await copyConsoleText(message.body,expanded);
         feedback.textContent = '已复制';
       } catch (error) { feedback.textContent = error.message; }
     });
@@ -925,14 +916,15 @@ const navigationGroups = [
 const modules = {
   battery: {title:'电池管理', label:'电池供电', sidebarLabel:'电池管理', group:'hardware'},
   hardware: {title:'硬件状态', label:'硬件系统', group:'hardware'},
-  'external': {title:'扩展设备', group:'hardware', icon:'usb', after:'hardware'},
+  'zte-extensions': {title:'扩展功能', group:'hardware', icon:'menu-grid', after:'hardware'},
+  'external': {title:'扩展设备', group:'hardware', icon:'usb', after:'zte-extensions'},
   indicators: {title:'指示灯', label:'灯光配置', group:'hardware', icon:'indicators', after:'battery'},
   traffic: {title:'流量管理', group:'network', icon:'traffic', page:'network', after:'network'},
   'network-status': {title:zte ? 'SIM 管理' : '网络状态', group:'network', icon:zte ? 'sim' : 'signal', after:'devices'},
   'network-settings': {title:'网络设置', group:'network-tools', icon:'settings', page:'more'},
   hosts: {title:'域名映射', group:'network-tools', icon:'globe'},
   'zte-hotspot-loc': {title:'基站定位', group:'network-tools', icon:'zte-base-loc', after:'hosts'},
-  openlist: {title:'OpenList', group:'network-services', after:'tail-net'},
+  ...(zte ? {'zte-file-sharing': {title:'文件共享', group:'network-services', icon:'storage'}} : {}),
   ssh: {title:'SSH 服务', group:'hardware', icon:'terminal', after:'at'},
   calls: {title:'通话服务', group:'messages', icon:'phone', after:'sms'},
 };
@@ -942,7 +934,6 @@ const glyphPaths = {
     '<path d="M9.2 8.5v7m3.2-7v7M6 12h9.6" stroke-width="1.1"/>',
   'wifi-calling': '<path d="M13 6a7 7 0 0 1 5 5m-4-8a10 10 0 0 1 7 7M8 5 6 5c-1 0-2 1-2 2 0 7 6 13 13 13 1 0 2-1 2-2v-2l-4-2-2 2c-2-1-4-3-5-5l2-2-2-4Z"/>',
   globe: '<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
-  openlist: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M8 12h8m-8 3h5"/>',
   battery: '<rect x="3" y="7" width="16" height="10" rx="2"/><path d="M22 10v4M7 12h8"/>',
   hardware: '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/>',
   indicators: '<path d="M8.5 17v-1.7a6 6 0 1 1 7 0V17m-7 0h7m-6 3h5M12 1v1M3 6l1.5 1M21 6l-1.5 1M2 12h1.5m17 0H22"/>',
@@ -1000,6 +991,7 @@ const glyphPaths = {
     '<rect x="10.65" y="2.3" width="2.7" height="9.6" rx="1.35" fill="currentColor" stroke="none"/>' +
     '<path d="M7.75 12.7a4.3 4.3 0 0 0 8.5 0" stroke-width="1.7" opacity=".38"/>',
   'queue-clear': '<path d="M5 7h14M9 7V4h6v3M7 7l1 13h8l1-13m-6 4v5m2-5v5"/>',
+  'zte-back': '<path d="M20 12H4m7-7-7 7 7 7" stroke-width="2"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   'menu-grid': '<rect x="3.7" y="3.7" width="6.4" height="6.4" rx="1.7"/>' +
     '<rect x="14" y="3.7" width="6.4" height="6.4" rx="1.7"/>' +
@@ -1074,6 +1066,10 @@ function glyph(name, content = glyphContent(name)) {
 function moduleLocation(url = new URL(location.href)) {
   const name = url.searchParams.get('module');
   const view = url.searchParams.get('view');
+  if (name === 'zte-extensions') return {name, view:view === 'openlist' ? view : ''};
+  if (name === 'openlist' || name === 'tail-net' || (!name && url.hash === '#tail-net')) {
+    return {name:'zte-extensions', view:name === 'openlist' ? 'openlist' : ''};
+  }
   if (['network-settings', 'diagnostics', 'network-tuning'].includes(name)) {
     return {name:'network-settings', view:''};
   }
@@ -1281,7 +1277,7 @@ function groupNavigation() {
     if (item.hasAttribute('aria-label') && item.getAttribute('aria-label') !== '通知配置') item.setAttribute('aria-label', '通知配置');
   }
   const current = moduleRoute();
-  for (const item of sidebar.querySelectorAll('[data-action="nav:network"]')) {
+  for (const item of sidebar.querySelectorAll('[data-action="nav:network"], [data-action="nav:tail-net"]')) {
     item.hidden = true;
     item.removeAttribute('aria-current');
   }
@@ -1732,7 +1728,11 @@ function mount(page, mode) {
   } else {
     root.className = 'zte-module-layout';
     if (mode === 'ssh') root.append(sshPanel());
-    if (mode === 'openlist') root.append(...openListPanels());
+    if (mode === 'zte-extensions') mountExtensions(root);
+    if (mode === 'zte-file-sharing') root.append(zteFileManager({
+      settings:zteFileSharingPanels(), post, actionButton, confirmAction, registerRefresh, block, glyph,
+      themedSelect, syncPickers, usageLevel
+    }));
     if (mode === 'hosts') root.append(hostMappingsPanel());
     if (mode === 'zte-hotspot-loc') root.append(...zteHotspotLocPanels());
     if (mode === 'external') root.append(externalUSBPanel());
@@ -3106,7 +3106,6 @@ function sync() {
     }
     for (const details of page.querySelectorAll('.sms-card > details[id^="message-"]')) syncSMSCard(details);
     if (page.querySelector('form[data-submit="save-forward"]')) mountNotifications(page);
-    mountTailscale(page);
     mountATPresets(page);
     mountClientEditors(page);
     mountWifiUplink(page);
@@ -3128,6 +3127,7 @@ function sync() {
       if (selected === 'network-settings') {
         page.querySelector('#zte-ota-protection')?.remove();
         page.querySelector('#zte-reboot-schedule')?.remove();
+        page.querySelector('#zte-reboot-history')?.remove();
       } else {
         mountZTEDeviceSettings(page);
       }
@@ -3141,7 +3141,7 @@ function sync() {
     const mode = overview && (!base || base === 'overview') ? selected || 'overview'
       : nativeMobile && selected === 'traffic' ? 'traffic'
       : nativeMobile && selected === 'network-status' && base === 'network' ? 'mobile' : '';
-    if (mode && (!['hosts', 'calls', 'external'].includes(mode) || password)) {
+    if (mode && (!['hosts', 'calls', 'external', 'zte-file-sharing', 'zte-extensions'].includes(mode) || password)) {
       if (mode === 'traffic') {
         if (zte && page.querySelector('#advanced-traffic')) mountZTETrafficLimits(page);
       }
@@ -3159,6 +3159,7 @@ function sync() {
         telemetry = undefined;
         panel = mount(page, mode);
       }
+      if (mode === 'zte-extensions') panel.selectExtension(route.view);
       const heading = app.querySelector('.page-heading h1');
       const title = mode === 'mobile' ? modules['network-status'].title : modules[mode]?.title || '设备总览';
       if (heading && heading.textContent !== title) heading.textContent = title;
@@ -7625,7 +7626,7 @@ function mountZTEDeviceSettings(page) {
       page.querySelector('#zte-ota-protection').after(moduleUpdatePanel(), devicePermissionPanel());
     }
     if (!page.querySelector('#zte-reboot-schedule')) {
-      (page.querySelector('#zte-usb') || system).after(rebootSchedulePanel());
+      (page.querySelector('#zte-usb') || system).after(rebootSchedulePanel(),rebootHistoryPanel());
     }
   }
   if (page.querySelector('#advanced-system')) {
@@ -7888,6 +7889,129 @@ function otaProtectionPanel() {
   return card;
 }
 
+function factoryRebootForm(clock) {
+  const form = document.createElement('form');
+  form.id = 'zte-factory-reboot';
+  const controls = document.createElement('fieldset');
+  controls.className = 'zte-device-setting-fields';
+  controls.disabled = true;
+  const enabled = document.createElement('input');
+  enabled.type = 'checkbox';
+  enabled.setAttribute('role','switch');
+  const mode = document.createElement('select');
+  mode.add(new Option('每周','1'));
+  mode.add(new Option('按天间隔','2'));
+  const week = document.createElement('select');
+  const weekdays = ['周日','周一','周二','周三','周四','周五','周六'];
+  weekdays.forEach((label, i) => week.add(new Option(label, String(i))));
+  const days = document.createElement('input');
+  days.type = 'number';
+  days.min = 1;
+  days.max = 30;
+  const when = [clock('每周时间'), clock('间隔时间')];
+  const modeField = field('原厂周期', themedSelect(mode,''));
+  const weekField = field('星期', themedSelect(week,''));
+  const daysField = field('间隔天数', days);
+  const save = actionButton('保存原厂计划');
+  save.type = 'submit';
+  const result = document.createElement('output');
+  result.setAttribute('aria-live','polite');
+  const status = document.createElement('p');
+  status.className = 'field-note';
+  controls.append(switchRow('原厂计划',enabled), modeField, weekField, daysField, ...when.map(item => item.group), save, result);
+  form.append(controls,status);
+  const show = () => {
+    const weekly = mode.value === '1';
+    modeField.hidden = !enabled.checked;
+    weekField.hidden = when[0].group.hidden = !enabled.checked || !weekly;
+    daysField.hidden = when[1].group.hidden = days.disabled = !enabled.checked || weekly;
+    days.required = !days.disabled;
+  };
+  let saving = false;
+  const apply = data => {
+    enabled.checked = data.enabled;
+    mode.value = data.mode;
+    week.value = String(data.dow);
+    days.value = data.dod;
+    syncPickers.get(mode)?.();
+    syncPickers.get(week)?.();
+    const times = when.map((item,i) => {
+      const text = [data['hour'+(i+1)],data['min'+(i+1)]].map(n => String(n).padStart(2,'0')).join(':');
+      item.read(text,true);
+      return text;
+    });
+    show();
+    const rule = data.mode === '1' ? '每' + weekdays[data.dow] + ' ' + times[0]
+      : '每隔 ' + data.dod + ' 天 ' + times[1];
+    const alarm = data.nextAt ? (data.enabled ? '下次 ' : '系统仍有闹钟 ') + data.nextAt :
+      !data.alarmKnown ? '未能核对系统闹钟' : data.enabled ? '系统未登记闹钟' : '系统闹钟已撤销';
+    setText(status,'原厂计划' + (data.enabled ? '已开启' : '已关闭') + ' · ' + rule + ' · ' + alarm);
+    controls.disabled = false;
+  };
+  mode.addEventListener('change',show);
+  enabled.addEventListener('change',show);
+  const refresh = readCard(form,'device/factory-reboot',data => { if (!saving) apply(data); },result);
+  form.addEventListener('submit',async event => {
+    event.preventDefault();
+    if (saving) return;
+    const plan = {action:'save',enabled:enabled.checked,mode:mode.value,dow:week.value,dod:days.value};
+    when.forEach((item,i) => {
+      [plan['hour'+(i+1)],plan['min'+(i+1)]] = item.value().split(':').map(Number);
+    });
+    saving = controls.disabled = true;
+    try {
+      if (plan.enabled && !await confirmAction('启用原厂计划后，设备会按原厂设定自动重启。控制台计划独立生效。')) return;
+      showSaveResult(result,'pending');
+      const data = await (await post('device/factory-reboot',plan)).json();
+      apply(data);
+      showSaveResult(result,'success','原厂计划已保存并回读');
+      setTimeout(() => { if (form.isConnected) void refresh(); },1500);
+    } catch (error) {
+      showSaveResult(result,'error',error);
+    } finally { saving = controls.disabled = false; }
+  });
+  return form;
+}
+
+function rebootHistoryPanel() {
+  const card = block('重启历史','reboot-history');
+  card.id = 'zte-reboot-history';
+  const rows = card.querySelector('.advanced-content');
+  const status = document.createElement('p');
+  status.className = 'field-note';
+  const refreshButton = actionButton('刷新记录');
+  const list = document.createElement('ol');
+  list.className = 'zte-reboot-events';
+  const more = actionButton('展开全部');
+  more.hidden = true;
+  let expanded = false;
+  const toggle = () => {
+    list.classList.toggle('zte-expanded',expanded);
+    more.setAttribute('aria-expanded',String(expanded));
+    setText(more, expanded ? '收起记录' : '展开全部');
+  };
+  more.addEventListener('click', () => { expanded = !expanded; toggle(); });
+  rows.append(status,refreshButton,list,more);
+  const refresh = readCard(card,'device/reboot-history',({events,zone}) => {
+    setText(status,events.length ? zone + ' · 最近 ' + events.length + ' 条系统记录' : '未读取到重启记录，请检查系统日志权限');
+    list.replaceChildren(...events.map(event => {
+      const item = document.createElement('li');
+      const time = document.createElement('time');
+      time.textContent = event.time;
+      const reason = document.createElement('strong');
+      reason.textContent = event.reason;
+      const detail = document.createElement('span');
+      detail.textContent = event.source + ' · ' + (event.process ? '发起程序 ' + event.process : '发起程序未记录');
+      item.append(time,reason,detail);
+      return item;
+    }));
+    more.hidden = events.length <= 4;
+    toggle();
+  },status);
+  refreshButton.addEventListener('click',() => void refresh());
+  return card;
+}
+
 function rebootSchedulePanel() {
   const card = block('定时重启', 'reboot-schedule');
   card.id = 'zte-reboot-schedule';
@@ -7965,9 +8089,12 @@ function rebootSchedulePanel() {
   feedback.setAttribute('aria-live', 'polite');
   const status = document.createElement('p');
   status.className = 'field-note';
-  controls.append(switchRow('启用计划', enabled), modeField, ...options.map(([node]) => node), save, feedback);
+  controls.append(switchRow('控制台计划', enabled), modeField, ...options.map(([node]) => node), save, feedback);
   form.append(controls, status);
-  rows.append(form);
+  const note = document.createElement('p');
+  note.className = 'field-note';
+  note.textContent = '两项计划独立生效。要停止定时重启，请分别关闭并保存。';
+  rows.append(note,factoryRebootForm(clock),form);
   const showFields = () => {
     for (const [node, inputs, visible] of options) {
       node.hidden = !visible.includes(mode.value);
@@ -8695,6 +8822,144 @@ function zteHotspotLocPanels() {
   registerRefresh(card, boot, () => void update('', {}, true));
   void boot();
   return [sideColumn, dataColumn];
+}
+
+async function copyConsoleText(value, parent) {
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(value);
+  const temporary = document.createElement('textarea');
+  temporary.value = value;
+  temporary.style.cssText = 'position:fixed;left:-9999px';
+  parent.append(temporary);
+  try {
+    temporary.select();
+    if (!document.execCommand('copy')) throw new Error('无法复制，请选中内容手动复制');
+  } finally { temporary.remove(); }
+}
+
+function zteFileSharingPanels() {
+  const card = block('原厂文件共享', 'zte-file-sharing');
+  const body = card.querySelector('.advanced-content');
+  const toggle = document.createElement('input');
+  toggle.type = 'checkbox';
+  toggle.setAttribute('role','switch');
+  toggle.disabled = true;
+  const row = switchRow('SMB 共享',toggle);
+  const status = document.createElement('span');
+  status.className = 'zte-smb-state';
+  status.setAttribute('aria-live','polite');
+  status.textContent = '读取中';
+  row.insertBefore(status,row.lastElementChild);
+  const feedback = document.createElement('output');
+  feedback.setAttribute('aria-live','polite');
+  body.append(row,feedback);
+  tip(body,'开启后，通过 Wi-Fi 或 USB 网络连接的设备可访问原厂共享目录。访客可能拥有写入权限，请仅在可信网络中开启。');
+
+  const access = block('连接共享文件夹','zte-smb-access');
+  const addresses = access.querySelector('.advanced-content');
+  const copied = document.createElement('output');
+  copied.setAttribute('aria-live','polite');
+  const entries = [
+    ['Windows', host => '\\\\' + host, '在文件资源管理器地址栏粘贴并回车。'],
+    ['macOS / iOS', host => 'smb://' + host, 'Mac 在访达按 ⌘K，iPhone 或 iPad 在「文件」中选择「连接服务器」。'],
+    ['Android', host => host, '在支持 SMB 的文件管理器中添加局域网服务器，填写此地址。'],
+  ].map(([name,format,help]) => {
+    const container = document.createElement('div');
+    const title = document.createElement('h3');
+    title.textContent = name;
+    const value = document.createElement('code');
+    value.textContent = '正在获取地址';
+    const copy = actionButton('复制地址');
+    copy.setAttribute('aria-label','复制 ' + name + ' 地址');
+    copy.disabled = true;
+    copy.addEventListener('click',async () => {
+      try {
+        await copyConsoleText(value.textContent,container);
+        setText(copied,name + ' 地址已复制');
+      } catch (error) { setText(copied,error.message); }
+    });
+    container.append(title,value,copy);
+    tip(container,help);
+    addresses.append(container);
+    return host => {
+      setText(value,host ? format(host) : '未获取到局域网地址');
+      copy.disabled = !host;
+    };
+  });
+  addresses.append(copied);
+  let saving = false;
+  const show = data => {
+    toggle.checked = data.enabled;
+    toggle.disabled = false;
+    status.dataset.state = !data.listenerKnown ? 'unknown' :
+      data.enabled !== data.listening ? 'warning' : data.listening ? 'running' : 'off';
+    setText(status,!data.listenerKnown ? (data.enabled ? '已开启' : '已关闭') + ' · 监听状态未知' :
+      data.enabled ? (data.listening ? '运行中 · 445' : '已开启 · 未监听') :
+      (data.listening ? '已关闭 · 仍在监听' : '已关闭'));
+    entries.forEach(update => update(data.host));
+  };
+  const refresh = readCard(card,'zte-file-sharing',data => {
+    if (!saving) {
+      show(data);
+      if (!feedback.firstElementChild) setText(feedback,'');
+    }
+  },feedback);
+  toggle.addEventListener('change',async () => {
+    const enabled = toggle.checked;
+    toggle.checked = !enabled;
+    saving = toggle.disabled = true;
+    try {
+      const message = enabled ? '开启原厂文件共享？连接到设备的访客可能可以读取、修改或删除共享文件。' :
+        '关闭原厂文件共享？正在使用 SMB 的设备可能会断开连接。';
+      if (!await confirmAction(message)) return;
+      showSaveResult(feedback,'pending');
+      const data = await (await post('zte-file-sharing',{action:'save',enabled,confirmed:true})).json();
+      show(data);
+      showSaveResult(feedback,'success','已核对原厂开关');
+    } catch (error) {
+      showSaveResult(feedback,'error',error);
+    } finally {
+      saving = toggle.disabled = false;
+      setTimeout(() => { if (card.isConnected) void refresh(); },1500);
+    }
+  });
+  return [card,access];
+}
+
+function mountExtensions(root) {
+  const tabs = document.createElement('div');
+  tabs.className = 'segmented zte-service-tabs';
+  tabs.setAttribute('role', 'group');
+  tabs.setAttribute('aria-label', '扩展功能');
+  root.append(tabs);
+  const sections = [
+    {view:'', label:'Tailscale', mount:mountTailscale},
+    {view:'openlist', label:'OpenList', mount:node => node.append(...openListPanels())},
+  ];
+  for (const section of sections) {
+    const button = actionButton(section.label);
+    button.className = 'segment';
+    button.dataset.module = 'zte-extensions';
+    button.dataset.view = section.view;
+    const node = document.createElement('div');
+    node.className = 'zte-extension-panel';
+    node.id = 'zte-extension-' + (section.view || 'tailscale');
+    button.setAttribute('aria-controls', node.id);
+    tabs.append(button);
+    root.append(node);
+    Object.assign(section, {button, node});
+  }
+  // Keep each editor mounted across tab changes. Hidden panels are skipped by
+  // refreshPageData and canPoll, so switching never changes a service's state.
+  root.selectExtension = view => {
+    if (root.dataset.view === view) return;
+    root.dataset.view = view;
+    for (const {button,node,mount,view:key} of sections) {
+      const active = key === view;
+      button.setAttribute('aria-pressed', String(active));
+      node.hidden = !active;
+      if (active && !node.hasChildNodes()) mount(node);
+    }
+  };
 }
 
 function openListPanels() {
@@ -10498,10 +10763,7 @@ function renderTailPeers(list, summary, nodes) {
   });
 }
 
-function mountTailscale(page) {
-  const heading = app.querySelector('main .page-heading h1');
-  if (!password || !/^(Tailnet|Tailscale)/.test(heading?.textContent.trim() || '') || page.querySelector('#zte-tailscale')) return;
-  if (heading.textContent !== 'Tailscale') heading.textContent = 'Tailscale';
+function mountTailscale(container) {
   const card = document.createElement('div');
   card.id = 'zte-tailscale';
   const connection = document.createElement('section');
@@ -10779,8 +11041,7 @@ function mountTailscale(page) {
   upgrades.querySelector('.advanced-content').append(upgradeActions);
   connection.append(title, status, selfAddresses, actions, startupText, auth, loginFeedback);
   card.append(connection, config, nodesCard, upgrades);
-  page.dataset.refreshContent = 'custom';
-  page.replaceChildren(card);
+  container.append(card);
   void read();
 }
 
@@ -11259,8 +11520,7 @@ app.addEventListener('click', event => {
   const page = app.querySelector('#page-content');
   if (page && event.target.closest('.page-heading .refresh, .page-heading [data-action="refresh"]')) {
     const mode = panel?.isConnected && panel.dataset.mode;
-    if (['overview', 'battery', 'hardware', 'indicators', 'ssh', 'openlist', 'hosts', 'zte-hotspot-loc', 'calls'].includes(mode) ||
-        page.querySelector('#zte-tailscale')) {
+    if (['overview', 'battery', 'hardware', 'indicators', 'ssh', 'zte-extensions', 'zte-file-sharing', 'hosts', 'zte-hotspot-loc', 'calls'].includes(mode)) {
       event.preventDefault();
       event.stopImmediatePropagation();
     }

@@ -46,6 +46,18 @@ B14 实机验证使用 USB ADB。模块安装、读取 Android 私有消息库�
 
 普通分支推送和 PR 无需密钥，生成的 `-debug.apk` 使用临时签名。本机如需复现这类构建，可运行 `ZTE_DEBUG_APK=1 sh scripts/build-apk.sh dist/debug`。请勿把临时签名包用于真机长期测试或发布。已装旧调试包的设备可用 Android 签名轮换机制迁移，过渡包只用于对应旧证书的设备，禁止将调试私钥交给 CI。
 
+### 设备信息与原厂文件共享
+
+设备信息字段由 `internal/app/assets/factory/advanced.json` 和预编译的 `module/web/pkg/zte_ui_bg.wasm` 内嵌配置共同定义。更新字段时检查两份映射。硬件版本用 `hardware_version`，空值回退到 `ro.vendor.build.hardware_version`。
+
+文件共享使用登录后的 `/v1/zte-file-sharing`，经原厂 `SAMBA_SETTING` 保存 `samba_switch`，写入后回读。B14 的 `init.svc.samba` 跟踪一次性启动脚本，服务是否监听需核对 TCP 445 的所属进程。测试覆盖关闭、开启、重复请求、状态回读不一致和监听状态未知。真机检查无需枚举共享文件。
+
+控制台通过 `POST /v1/zte-files` 操作文件。下载和媒体预览使用带登录 Cookie 的 `GET /v1/zte-files/content`，单文件支持 Range，ZIP 直接流式写入响应。后端固定共享根目录为 `/data/SAMBA_SHARE`、`/storage/emulated/0/DCIM` 和挂载表中具有卷标的 `/mnt/media_rw` 子卷。采用 `os.Root`，拒绝绝对路径、越界路径、符号链接、硬链接文件及特殊节点。回收站与传输片段在原卷内，原厂 SMB 客户端可能接触这些隐藏目录。不要把回收站当作备份。
+
+上传使用 512 KiB 分块。浏览器先检查已有片段的长度和 CRC32，提交整批剩余长度核算，服务端按文件系统块取整并为每项多留一块元数据空间。实际写入时再依据挂载卷的 `Bavail` 和保留量复查。空间不足返回 HTTP 507，未完成片段可恢复或明确清理。复制目录先核算清单，文本编辑通过临时文件替换。单目录最多读取两万项，复制和归档清单上限一万项。Android 的 FUSE 挂载不支持独占重命名时，先独占创建目标占位项。
+
+运行 `go test ./internal/app -run '^TestZTEFile'` 验证访问边界、完整操作流程、真实 HTTP 会话、分段读取、ZIP 和空间不足处理。`TestZTEFilesDevice` 仅在授权的 Android 真机上显式设置 `ZTE_DEVICE_TEST=1` 后运行，在各共享卷中新建临时目录并清理。
+
 ### B14 真机只读回归
 
 从普通 ADB Root Shell 测试通过，仍可能遇到 APK 核心看不到系统数据库。Android 应用可能使用单独的挂载命名空间。启动脚本在替换前检查短信、通话和原厂设置提供方的目录是否可见。检查不依赖数据库已经创建。
