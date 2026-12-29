@@ -29,14 +29,13 @@ trap 'exit 1' HUP INT TERM
 
 # Build both distributions from a single set of ARM64 cores and web assets.
 sh scripts/build-module.sh "$work"
-mkdir -p "$work/res/drawable-nodpi" "$work/assets" "$work/dex"
-cp module/web/apple-touch-icon.png "$work/res/drawable-nodpi/zte.png"
+mkdir -p "$work/assets" "$work/dex"
 cp module/module.prop "$work/assets/"
 cat module/device.sh apk/assets/start.sh > "$work/assets/start.sh"
 cp "$work/$name.zip" "$work/assets/zte.zip"
 zip -qd "$work/assets/zte.zip" 'META-INF/*' customize.sh
 zip -qj "$work/assets/zte.zip" apk/early.sh
-"$tools/aapt2" compile --dir "$work/res" -o "$work/res.zip"
+"$tools/aapt2" compile --dir apk/res -o "$work/res.zip"
 "$tools/aapt2" link -I "$platform" -o "$work/unsigned.apk" --manifest apk/AndroidManifest.xml \
     --min-sdk-version 33 --target-sdk-version 33 --version-code "$code" --version-name "$version" "$work/res.zip"
 "$kotlin/bin/kotlinc" -jvm-target 11 -classpath "$platform" apk/src -d "$work/zte.jar"

@@ -188,11 +188,8 @@ class PanelActivity : Activity() {
         val version = packageManager.getPackageInfo(packageName, 0).versionName
         content.addView(row().apply {
             addView(ImageView(context).apply {
-                background = shape(Color.WHITE, 12)
-                clipToOutline = true
-                pad(2, 2)
                 setImageResource(applicationInfo.icon)
-            }, dp(40), dp(40))
+            }, dp(44), dp(44))
             grow(column().apply {
                 pad(10, 0)
                 addView(label("ZTE U30 Air", 20, ink, true))

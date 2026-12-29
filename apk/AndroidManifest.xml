@@ -11,7 +11,8 @@
             <data android:mimeType="*/*"/>
         </intent>
     </queries>
-    <application android:label="ZTE-U30Air-Tool" android:icon="@drawable/zte"
+    <application android:label="ZTE-U30Air-Tool" android:icon="@mipmap/zte_launcher"
+        android:roundIcon="@mipmap/zte_launcher"
         android:allowBackup="false" android:usesCleartextTraffic="true">
         <activity android:name=".ConsoleActivity" android:exported="false"/>
         <activity android:name=".PanelActivity" android:exported="true">
@@ -20,7 +21,7 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
-        <service android:name=".ConsoleService" android:exported="false"/>
+        <service android:name=".ConsoleService" android:exported="false" android:icon="@drawable/zte_status"/>
         <receiver android:name=".StartupReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED"/>

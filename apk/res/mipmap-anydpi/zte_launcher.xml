@@ -1,0 +1,8 @@
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@android:color/white"/>
+    <foreground android:drawable="@drawable/zte_foreground"/>
+    <monochrome>
+        <!-- Use the same 64-unit silhouette at the scale of the 108-unit foreground. -->
+        <inset android:drawable="@drawable/zte_status" android:inset="20.37%"/>
+    </monochrome>
+</adaptive-icon>

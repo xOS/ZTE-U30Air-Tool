@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="896" viewBox="20 21.75 68 59.5">
+  <defs>
+    <linearGradient id="signal" gradientUnits="userSpaceOnUse" x1="36" y1="26" x2="65" y2="42">
+      <stop stop-color="#FF8A13"/>
+      <stop offset="1" stop-color="#FF5908"/>
+    </linearGradient>
+    <linearGradient id="signalInner" gradientUnits="userSpaceOnUse" x1="43" y1="41" x2="61" y2="51">
+      <stop stop-color="#FF9B22"/>
+      <stop offset="1" stop-color="#FF6913"/>
+    </linearGradient>
+    <linearGradient id="top" gradientUnits="userSpaceOnUse" x1="47" y1="54" x2="48" y2="63">
+      <stop stop-color="#DBC7FF"/>
+      <stop offset="1" stop-color="#A882EF"/>
+    </linearGradient>
+    <linearGradient id="face" gradientUnits="userSpaceOnUse" x1="42" y1="58" x2="49" y2="77">
+      <stop stop-color="#AA80F2"/>
+      <stop offset="1" stop-color="#7440CE"/>
+    </linearGradient>
+  </defs>
+  <path fill="none" stroke-linecap="round" stroke-width="8.2" stroke="url(#signal)" d="M31.5 38Q54 19 76.5 38"/>
+  <path fill="none" stroke-linecap="round" stroke-width="7.6" stroke="url(#signalInner)" d="M41 47.5Q54 36.9 67 47.5"/>
+  <path fill="#6439AE" d="M35 74H39.5V76.5A2.25 2.25 0 0 1 35 76.5ZM68.5 74H73V76.5A2.25 2.25 0 0 1 68.5 76.5Z"/>
+  <path fill="url(#top)" d="M29 62L35.4 55.8Q37 54.2 39.7 54.2H68.3Q71 54.2 72.6 55.8L79 62V66H29Z"/>
+  <path fill="url(#face)" d="M35 59H73C77.42 59 81 62.58 81 67V68C81 72.42 77.42 76 73 76H35C30.58 76 27 72.42 27 68V67C27 62.58 30.58 59 35 59Z"/>
+  <path fill="#FFFFFF" d="M34.5 67.5A2.65 2.65 0 1 1 39.8 67.5A2.65 2.65 0 1 1 34.5 67.5Z"/>
+  <path fill="#BCFFDB" d="M43.5 67.5A2.65 2.65 0 1 1 48.8 67.5A2.65 2.65 0 1 1 43.5 67.5Z"/>
+  <path fill="none" stroke-linecap="round" stroke-width="2.8" stroke="#F5EDFF" d="M59.5 65V70M66.5 65V70M73.5 65V70"/>
+</svg>

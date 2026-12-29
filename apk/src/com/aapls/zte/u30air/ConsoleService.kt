@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
@@ -25,6 +26,9 @@ class ConsoleService : Service() {
     }
 
     private val worker = Executors.newSingleThreadScheduledExecutor()
+    private val statusIcon by lazy {
+        packageManager.getServiceInfo(ComponentName(this, ConsoleService::class.java), 0).icon
+    }
     private var lastStatus = ""
     private var failures = 0
     private var monitoring = false
@@ -44,7 +48,7 @@ class ConsoleService : Service() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, PanelActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return Notification.Builder(this, channel).setContentTitle("ZTE-U30Air-Tool")
-            .setSmallIcon(applicationInfo.icon).setContentText(status).setContentIntent(open)
+            .setSmallIcon(statusIcon).setContentText(status).setContentIntent(open)
             .setOngoing(true).setOnlyAlertOnce(true).build()
     }
 
