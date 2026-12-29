@@ -5671,7 +5671,9 @@ function mountZTEPreferredNetwork(page) {
   const row = document.createElement('form');
   row.dataset.networkPreference = '';
   row.dataset.zteSave = '';
-  row.className = 'advanced-actions';
+  const title = document.createElement('label');
+  title.htmlFor = 'zte-network-preference';
+  title.textContent = '首选网络';
   const select = document.createElement('select');
   for (const [value, label] of [['0','自动 · 5G / 4G / 3G'],['1','4G / 3G'],['4','仅 5G'],['3','5G / 4G'],['5','仅 4G'],['2','仅 3G']]) {
     select.add(new Option(label, value));
@@ -5679,13 +5681,13 @@ function mountZTEPreferredNetwork(page) {
   select.value = '';
   select.disabled = true;
   const picker = themedSelect(select, '正在读取');
-  picker.querySelector('button').setAttribute('aria-label', '首选网络');
+  picker.querySelector('button').id = title.htmlFor;
   const save = actionButton('保存');
   save.type = 'submit';
   save.className = 'button primary';
   save.disabled = true;
   const status = document.createElement('output');
-  row.append(document.createTextNode('首选网络'), picker, save, status);
+  row.append(title, picker, save, status);
   form.before(row);
   let current = '', saving = false;
   const show = (value, force = false) => {
@@ -5708,7 +5710,10 @@ function mountZTEPreferredNetwork(page) {
       return false;
     }
   });
-  select.addEventListener('change', () => { save.disabled = select.value === current; });
+  select.addEventListener('change', () => {
+    status.replaceChildren();
+    save.disabled = select.value === current;
+  });
   row.addEventListener('submit', async event => {
     event.preventDefault();
     if (saving || !current || !select.value || select.value === current) return;

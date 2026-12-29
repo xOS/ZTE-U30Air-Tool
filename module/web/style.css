@@ -4022,6 +4022,33 @@ html:has(.zte-more-menu[open]) { overflow: hidden; }
 }
 .zte-cell-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); }
 #app .zte-cell-fields > .field { margin-block: 6px; min-inline-size: 0; }
+#advanced-mobile > .advanced-content { container: zte-mobile / inline-size; }
+#advanced-mobile .section-description { margin: 0 0 10px; text-wrap: balance; }
+[data-network-preference] {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 14rem) max-content minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 10px;
+}
+[data-network-preference] > label { color: rgba(0, 0, 0, .68); font-size: 12px; font-weight: 700; }
+#app #zte-network-preference { inline-size: 100%; }
+#app [data-network-preference] > button[type="submit"] { block-size: var(--control-height); margin: 0; }
+#app #advanced-mobile [data-network-preference] > output { min-inline-size: 0; margin: 0; }
+[data-network-preference] > output:has([data-state="error"]) { grid-column: 1 / -1; }
+[data-network-preference] .zte-save-result[data-state="error"] { border-radius: 10px; }
+@container zte-mobile (max-width: 480px) {
+  [data-network-preference] {
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
+    grid-template-rows: minmax(28px, auto) auto;
+  }
+  [data-network-preference] > .zte-picker { grid-column: 1 / 3; grid-row: 2; }
+  [data-network-preference] > button { grid-column: 3; grid-row: 2; }
+  [data-network-preference] > output:not(:has([data-state="error"])) {
+    grid-column: 2 / -1;
+    grid-row: 1;
+    justify-self: end;
+  }
+}
 .zte-operator-controls { container: zte-operator / inline-size; }
 .zte-operator-row {
   display: grid;
