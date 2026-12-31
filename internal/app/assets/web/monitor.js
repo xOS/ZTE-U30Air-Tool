@@ -1889,7 +1889,7 @@ function actionTone(label) {
   if (/^(删除|移除|清空|清除|重置|恢复出厂|关机|挂断|拒接|擦除)/.test(label)) return 'red';
   if (/^(编辑|修改|改名|重命名|保存名称|切换|停止|断开|重启|停用|禁用|退出登录|关闭(?:热点|中继|数据|锁定|保护)|释放\s*IP|立即应用|刷入|升级|检查更新|恢复(?:默认|原厂|出口|试亮)|本机出口|选择网络|自动选网|解除锁定)/.test(label)) return 'orange';
   if (/^(复制|拷贝|启动|开启|启用|连接(?!状态|方式|设备|提示|详情)|拨打|拨号$|接听|回拨|恢复识别|继续通话|开始采集|热点共享|解锁|授权(?:连接|登录))/.test(label)) return 'green';
-  if (/^(保存|保持配置|应用|发送|立即执行|添加|加入名单|锁定|登录$|一键已读|标为已读|标为未读|下载|上传|导入|导出|开始测速|测试|检测|验证|驻网诊断|读取|读联系人|扫描|重新扫描|试亮)/.test(label)) return 'blue';
+  if (/^(保存|保持配置|应用|发送|重发|立即执行|添加|加入名单|锁定|登录$|一键已读|标为已读|标为未读|下载|上传|导入|导出|开始测速|测试|检测|验证|驻网诊断|读取|读联系人|扫描|重新扫描|试亮|通知管理|刷新通知)/.test(label)) return 'blue';
   return '';
 }
 
@@ -2875,9 +2875,12 @@ function refreshScope(node) {
   return node.closest('form, .zte-device-workspace-section, .zte-wfc-card, .panel') || node;
 }
 
+let activeESIMNotificationDialog;
+
 function refreshBlocked(node) {
   const scope = refreshScope(node);
   return editorActive(scope) || Boolean(pendingConfirm && scope.contains(pendingConfirm.returnFocus)) ||
+    Boolean(activeESIMNotificationDialog && scope.contains(activeESIMNotificationDialog.returnFocus)) ||
     Boolean(scope.querySelector('button[data-busy-html], .zte-save-result[data-state="pending"]'));
 }
 
@@ -6095,6 +6098,256 @@ function confirmProfileAction(action, profile, eid) {
   ]);
 }
 
+async function writeESIMNotification(fields, timeout) {
+  const requestID = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+  try {
+    return await (await post('esim', {...fields, requestID}, timeout)).json();
+  } catch (error) {
+    if (!['AbortError', 'TimeoutError', 'TypeError', 'SyntaxError'].includes(error.name)) throw error;
+    return {notificationResult:'unconfirmed', notice:'操作应答中断。请刷新通知列表核对移除结果'};
+  }
+}
+
+function esimNotificationEventLabel(event) {
+  return ({install:'安装', enable:'启用', disable:'停用', delete:'删除'})[event] || '未知';
+}
+
+function esimChipLabels(cards = []) {
+  const reserved = new Set(cards.map(card => card.se).filter(Boolean));
+  let next = 1;
+  const labels = new Map();
+  for (const card of cards) {
+    if (!card?.eid || labels.has(card.eid)) continue;
+    let se = card.se;
+    if (!se) {
+      while (reserved.has(next)) next++;
+      se = next++;
+    }
+    labels.set(card.eid, 'SE' + se);
+  }
+  return labels;
+}
+
+function openESIMNotificationsDialog({heading, getCards, call}) {
+  if (activeESIMNotificationDialog) return;
+  const trigger = document.activeElement;
+  const route = location.href;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'zte-esim-notifications-dialog';
+  dialog.setAttribute('aria-labelledby', 'zte-esim-notifications-title');
+
+  const header = document.createElement('header');
+  const title = document.createElement('h2');
+  title.id = 'zte-esim-notifications-title';
+  title.tabIndex = -1;
+  title.autofocus = true;
+  title.textContent = heading || 'eSIM 通知管理';
+  const closeBtn = dialogCloseButton(dialog, '关闭 eSIM 通知管理');
+  header.append(title, closeBtn);
+
+  const toolbar = document.createElement('div');
+  toolbar.className = 'zte-esim-notifications-bar';
+  const summary = document.createElement('p');
+  summary.className = 'field-note';
+  const refreshBtn = actionButton('刷新通知');
+  toolbar.append(summary, refreshBtn);
+
+  const feedback = document.createElement('output');
+  feedback.className = 'zte-esim-notifications-feedback';
+  feedback.setAttribute('aria-live', 'polite');
+
+  const empty = document.createElement('p');
+  empty.className = 'zte-esim-notifications-empty';
+
+  const list = document.createElement('ol');
+  list.className = 'zte-esim-notification-list';
+  list.hidden = true;
+
+  dialog.append(header, toolbar, feedback, empty, list);
+  (app || document.body).append(dialog);
+
+  let items = [];
+  let partial = false;
+  let loading = false;
+  let workingKey = '';
+
+  const itemKey = item => [item.eid || '', item.aid || '', item.seqNumber].join(':');
+  const findProfileLabel = iccid => {
+    if (!iccid) return '';
+    for (const card of getCards?.() || []) {
+      const matched = (card.profiles || []).find(profile => profile.iccid === iccid);
+      if (matched) return esimProfileName(matched);
+    }
+    return '';
+  };
+
+  const render = () => {
+    const busy = loading || Boolean(workingKey);
+    refreshBtn.disabled = busy;
+    closeBtn.disabled = Boolean(workingKey);
+    const chipMap = esimChipLabels(getCards?.() || []);
+    if (loading && !items.length) {
+      setText(summary, '正在读取 eUICC 通知列表…');
+      setText(empty, '正在加载通知…');
+      empty.hidden = false;
+      list.hidden = true;
+      return;
+    }
+    const summaryParts = [items.length ? `共 ${items.length} 条待处理通知` : '当前无待处理通知'];
+    if (partial) summaryParts.push('部分 EID 读取未完成');
+    setText(summary, summaryParts.join(' · '));
+    empty.hidden = items.length > 0;
+    list.hidden = items.length === 0;
+    if (!items.length) {
+      setText(empty, '当前没有可展示的通知');
+      list.replaceChildren();
+      return;
+    }
+    syncList(list, items, itemKey, () => {
+      const row = document.createElement('li');
+      row.className = 'zte-esim-notification-item';
+      const head = document.createElement('div');
+      head.className = 'zte-esim-notification-head';
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'zte-esim-notification-title';
+      const seqNode = document.createElement('strong');
+      const badge = document.createElement('span');
+      badge.className = 'zte-esim-notification-badge';
+      const chipTag = document.createElement('span');
+      chipTag.className = 'zte-esim-notification-chip';
+      titleWrap.append(seqNode, badge, chipTag);
+      const actions = document.createElement('div');
+      actions.className = 'zte-esim-notification-actions';
+      const retryBtn = actionButton('重发');
+      const removeBtn = actionButton('移除');
+      actions.append(retryBtn, removeBtn);
+      head.append(titleWrap, actions);
+      const meta = document.createElement('dl');
+      meta.className = 'zte-esim-notification-meta';
+      row.append(head, meta);
+      return row;
+    }, (row, item) => {
+      const [head, meta] = row.children;
+      const [titleWrap, actions] = head.children;
+      const [seqNode, badge, chipTag] = titleWrap.children;
+      const [retryBtn, removeBtn] = actions.children;
+      setText(seqNode, '#' + item.seqNumber);
+      const eventName = esimNotificationEventLabel(item.event);
+      badge.dataset.event = item.event || 'unknown';
+      setText(badge, eventName);
+      const sePrefix = chipMap.get(item.eid) || (item.se ? 'SE' + item.se : '');
+      const chipText = item.eid ? [sePrefix, shortESIMIdentifier(item.eid)].filter(Boolean).join(' · ') : '';
+      setText(chipTag, chipText);
+      chipTag.hidden = !chipText;
+
+      const profileName = findProfileLabel(item.iccid);
+      renderSIMFacts(meta, [
+        ['Profile', profileName],
+        ['ICCID', item.iccid, true],
+        ['通知地址', item.address || '无通知地址', true],
+        ['管理 AID', item.aid, true],
+      ]);
+
+      retryBtn.disabled = busy || !item.canRetry;
+      retryBtn.onclick = () => void handleAction(item, 'retry');
+      removeBtn.disabled = busy;
+      removeBtn.onclick = () => void handleAction(item, 'remove');
+    });
+  };
+
+  const mergeChipNotifications = (eid, aid, updated) => {
+    const others = items.filter(entry => !(entry.eid === eid && entry.aid === aid));
+    items = [...others, ...(updated || [])].sort((a, b) => Number(b.seqNumber) - Number(a.seqNumber));
+  };
+
+  const loadList = async (showFeedback = false) => {
+    if (loading || workingKey) return;
+    loading = true;
+    if (showFeedback) showSaveResult(feedback, 'pending', '', '读取通知');
+    render();
+    try {
+      const result = await call('notification-list', {}, 35000);
+      if (!dialog.open) return;
+      items = Array.isArray(result.notifications) ? result.notifications : [];
+      partial = Boolean(result.partial);
+      if (showFeedback) showSaveResult(feedback, 'success', items.length ? `读取到 ${items.length} 条通知` : '当前无待处理通知', '读取通知');
+    } catch (error) {
+      if (!dialog.open) return;
+      showSaveResult(feedback, 'error', error, '读取通知');
+    } finally {
+      loading = false;
+      if (dialog.open) render();
+    }
+  };
+
+  const handleAction = async (item, kind) => {
+    if (loading || workingKey) return;
+    const label = kind === 'retry' ? '重发通知' : '移除通知';
+    if (kind === 'remove') {
+      const facts = [
+        ['通知序号', '#' + item.seqNumber],
+        ['事件类型', esimNotificationEventLabel(item.event)],
+      ];
+      if (item.iccid) facts.push(['ICCID', item.iccid]);
+      if (item.address) facts.push(['通知地址', item.address]);
+      if (item.eid) facts.push(['EID', shortESIMIdentifier(item.eid)]);
+      const ok = await confirmAction('将从 eUICC 卡片移除这条通知记录。移除后无法再向运营商重发该通知。', facts);
+      if (!ok || !dialog.open) return;
+    }
+    workingKey = itemKey(item);
+    showSaveResult(feedback, 'pending', '#' + item.seqNumber, label);
+    render();
+    try {
+      const params = {seqNumber:item.seqNumber, aid:item.aid, eid:item.eid};
+      const result = kind === 'remove'
+        ? await call('notification-remove', {...params, confirmed:true}, 75000, true)
+        : await call('notification-retry', params, 75000);
+      if (!dialog.open) return;
+      if (result.notificationResult === 'unconfirmed') {
+        showSaveResult(feedback, 'warning', result.notice, label);
+      } else {
+        if (Array.isArray(result.notifications)) {
+          mergeChipNotifications(item.eid, item.aid, result.notifications);
+        }
+        showSaveResult(feedback, 'success', result.notice || (kind === 'retry' ? '通知已重新发送' : '已移除通知'), label);
+      }
+    } catch (error) {
+      if (!dialog.open) return;
+      showSaveResult(feedback, 'error', error, label);
+    } finally {
+      workingKey = '';
+      if (dialog.open) render();
+    }
+  };
+
+  refreshBtn.addEventListener('click', () => void loadList(true));
+  dialog.addEventListener('cancel', event => {
+    if (workingKey) event.preventDefault();
+  });
+  dialog.addEventListener('click', event => {
+    if (event.target !== dialog || workingKey) return;
+    const {left, right, top, bottom} = dialog.getBoundingClientRect();
+    if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) dialog.close();
+  });
+  const dismiss = () => { if (dialog.open && !workingKey) dialog.close(); };
+  window.addEventListener('popstate', dismiss);
+  window.addEventListener('hashchange', dismiss);
+  dialog.addEventListener('close', () => {
+    window.removeEventListener('popstate', dismiss);
+    window.removeEventListener('hashchange', dismiss);
+    if (activeESIMNotificationDialog === dialog) activeESIMNotificationDialog = undefined;
+    dialog.remove();
+    if (trigger?.isConnected && location.href === route) trigger.focus({preventScroll:true});
+    queueMicrotask(resumeDeferredRefreshes);
+  }, {once:true});
+
+  activeESIMNotificationDialog = dialog;
+  dialog.returnFocus = trigger;
+  dialog.showModal();
+  if (document.activeElement !== title) title.focus({preventScroll:true});
+  void loadList(false);
+}
+
 async function writeESIMProfile(fields, timeout) {
   const requestID = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
   try {
@@ -6561,6 +6814,21 @@ function externalSIMPanel(device) {
       }, label);
     });
   }
+  const notificationsButton = actionButton('通知管理');
+  commands.append(notificationsButton);
+  notificationsButton.addEventListener('click', () => {
+    if (busy || !cards.length || cards.every(chip => chip.readOnly)) return;
+    const deviceTitle = [device.name, device.label, device.product, device.model]
+      .find(value => typeof value === 'string' && value.trim())?.trim() || '扩展设备';
+    openESIMNotificationsDialog({
+      heading: 'eSIM 通知管理 · ' + deviceTitle,
+      getCards: () => cards,
+      call: (operation, params = {}, timeout = 45000, useReceipt = false) =>
+        useReceipt
+          ? writeESIMNotification({source:'external', device:device.id, action:operation, ...params}, timeout)
+          : request('esim', {action:operation, ...params}, timeout),
+    });
+  });
   card.refreshSIM = registerRefresh(card, () => card.isConnected && !busy ? run(load, '读取') : false);
   void card.refreshSIM().catch(error => setText(output,error.message));
   return [card, wfcProxyPanel.panel, pinCard];
@@ -7134,6 +7402,19 @@ function mountZTEMobileSettings(page) {
     const disable = update('disable','停用配置');
     const rename = update('nickname','保存名称');
     const remove = update('delete','移除配置');
+    const notificationsButton = action('通知管理', () => {
+      if (!inventory?.cards?.length || editing || reading || savingRadio) return '';
+      const targetSlot = Number(slot.value);
+      openESIMNotificationsDialog({
+        heading: 'eSIM 通知管理 · 卡槽 ' + (targetSlot + 1),
+        getCards: () => inventory?.cards || [],
+        call: (operation, params = {}, timeout = 45000, useReceipt = false) =>
+          useReceipt
+            ? writeESIMNotification({action:operation, slot:targetSlot, ...params}, timeout)
+            : post('esim', {action:operation, slot:targetSlot, ...params}, timeout).then(res => res.json()),
+      });
+      return '';
+    });
     function updateActions() {
       const card = currentCard();
       const entry = currentProfile();
@@ -7146,6 +7427,7 @@ function mountZTEMobileSettings(page) {
       available(disable, canEdit && !!entry && entry.state === 'enabled');
       available(rename, canEdit && !!entry);
       available(remove, canEdit && !!entry && entry.state !== 'enabled');
+      available(notificationsButton, Boolean(inventory?.cards?.length) && !editing && !reading && !savingRadio);
       renderESIMDirectory(directory, inventory, null, eid.value, list.value);
       page.zteSIMInventory = inventory;
       updateE911(inventory);
@@ -7894,90 +8176,6 @@ function otaProtectionPanel() {
   return card;
 }
 
-function factoryRebootForm(clock) {
-  const form = document.createElement('form');
-  form.id = 'zte-factory-reboot';
-  const controls = document.createElement('fieldset');
-  controls.className = 'zte-device-setting-fields';
-  controls.disabled = true;
-  const enabled = document.createElement('input');
-  enabled.type = 'checkbox';
-  enabled.setAttribute('role','switch');
-  const mode = document.createElement('select');
-  mode.add(new Option('每周','1'));
-  mode.add(new Option('按天间隔','2'));
-  const week = document.createElement('select');
-  const weekdays = ['周日','周一','周二','周三','周四','周五','周六'];
-  weekdays.forEach((label, i) => week.add(new Option(label, String(i))));
-  const days = document.createElement('input');
-  days.type = 'number';
-  days.min = 1;
-  days.max = 30;
-  const when = [clock('每周时间'), clock('间隔时间')];
-  const modeField = field('原厂周期', themedSelect(mode,''));
-  const weekField = field('星期', themedSelect(week,''));
-  const daysField = field('间隔天数', days);
-  const save = actionButton('保存原厂计划');
-  save.type = 'submit';
-  const result = document.createElement('output');
-  result.setAttribute('aria-live','polite');
-  const status = document.createElement('p');
-  status.className = 'field-note';
-  controls.append(switchRow('原厂计划',enabled), modeField, weekField, daysField, ...when.map(item => item.group), save, result);
-  form.append(controls,status);
-  const show = () => {
-    const weekly = mode.value === '1';
-    modeField.hidden = !enabled.checked;
-    weekField.hidden = when[0].group.hidden = !enabled.checked || !weekly;
-    daysField.hidden = when[1].group.hidden = days.disabled = !enabled.checked || weekly;
-    days.required = !days.disabled;
-  };
-  let saving = false;
-  const apply = data => {
-    enabled.checked = data.enabled;
-    mode.value = data.mode;
-    week.value = String(data.dow);
-    days.value = data.dod;
-    syncPickers.get(mode)?.();
-    syncPickers.get(week)?.();
-    const times = when.map((item,i) => {
-      const text = [data['hour'+(i+1)],data['min'+(i+1)]].map(n => String(n).padStart(2,'0')).join(':');
-      item.read(text,true);
-      return text;
-    });
-    show();
-    const rule = data.mode === '1' ? '每' + weekdays[data.dow] + ' ' + times[0]
-      : '每隔 ' + data.dod + ' 天 ' + times[1];
-    const alarm = data.nextAt ? (data.enabled ? '下次 ' : '系统仍有闹钟 ') + data.nextAt :
-      !data.alarmKnown ? '未能核对系统闹钟' : data.enabled ? '系统未登记闹钟' : '系统闹钟已撤销';
-    setText(status,'原厂计划' + (data.enabled ? '已开启' : '已关闭') + ' · ' + rule + ' · ' + alarm);
-    controls.disabled = false;
-  };
-  mode.addEventListener('change',show);
-  enabled.addEventListener('change',show);
-  const refresh = readCard(form,'device/factory-reboot',data => { if (!saving) apply(data); },result);
-  form.addEventListener('submit',async event => {
-    event.preventDefault();
-    if (saving) return;
-    const plan = {action:'save',enabled:enabled.checked,mode:mode.value,dow:week.value,dod:days.value};
-    when.forEach((item,i) => {
-      [plan['hour'+(i+1)],plan['min'+(i+1)]] = item.value().split(':').map(Number);
-    });
-    saving = controls.disabled = true;
-    try {
-      if (plan.enabled && !await confirmAction('启用原厂计划后，设备会按原厂设定自动重启。控制台计划独立生效。')) return;
-      showSaveResult(result,'pending');
-      const data = await (await post('device/factory-reboot',plan)).json();
-      apply(data);
-      showSaveResult(result,'success','原厂计划已保存并回读');
-      setTimeout(() => { if (form.isConnected) void refresh(); },1500);
-    } catch (error) {
-      showSaveResult(result,'error',error);
-    } finally { saving = controls.disabled = false; }
-  });
-  return form;
-}
-
 function rebootHistoryPanel() {
   const card = block('重启历史','reboot-history');
   card.id = 'zte-reboot-history';
@@ -8029,9 +8227,21 @@ function rebootSchedulePanel() {
   enabled.type = 'checkbox';
   enabled.setAttribute('role', 'switch');
   const mode = document.createElement('select');
-  for (const [key, label] of [['once','指定日期和时间'],['month','每月'],['day','每天'],['hour','每小时'],['minute','每隔 N 分钟']]) {
+  for (const [key, label] of [
+    ['once','指定日期和时间'],
+    ['month','每月'],
+    ['week','每周'],
+    ['day','每天'],
+    ['days','每隔 N 天'],
+    ['hour','每小时'],
+    ['minute','每隔 N 分钟'],
+  ]) {
     mode.add(new Option(label, key));
   }
+  const weekday = document.createElement('select');
+  ['周日','周一','周二','周三','周四','周五','周六'].forEach((label, index) => {
+    weekday.add(new Option(label, String(index)));
+  });
   const number = (min, max) => {
     const input = document.createElement('input');
     input.type = 'number';
@@ -8078,12 +8288,14 @@ function rebootSchedulePanel() {
   date.type = 'date';
   const once = clock('指定时间');
   const time = clock('重启时间');
-  const day = number(1, 31), minute = number(0, 59), interval = number(1, 1440);
+  const day = number(1, 31), days = number(1, 365), minute = number(0, 59), interval = number(1, 1440);
   const options = [
     [field('指定日期', date), [date], ['once']],
     [once.group, once.inputs, ['once']],
     [field('每月第几日', day), [day], ['month']],
-    [time.group, time.inputs, ['month','day']],
+    [field('星期', themedSelect(weekday, '')), [weekday], ['week']],
+    [field('间隔天数', days), [days], ['days']],
+    [time.group, time.inputs, ['month','week','day','days']],
     [field('每小时第几分钟', minute), [minute], ['hour']],
     [field('间隔分钟数', interval), [interval], ['minute']],
   ];
@@ -8094,12 +8306,9 @@ function rebootSchedulePanel() {
   feedback.setAttribute('aria-live', 'polite');
   const status = document.createElement('p');
   status.className = 'field-note';
-  controls.append(switchRow('控制台计划', enabled), modeField, ...options.map(([node]) => node), save, feedback);
+  controls.append(switchRow('启用定时重启', enabled), modeField, ...options.map(([node]) => node), save, feedback);
   form.append(controls, status);
-  const note = document.createElement('p');
-  note.className = 'field-note';
-  note.textContent = '两项计划独立生效。要停止定时重启，请分别关闭并保存。';
-  rows.append(note,factoryRebootForm(clock),form);
+  rows.append(form);
   const showFields = () => {
     for (const [node, inputs, visible] of options) {
       node.hidden = !visible.includes(mode.value);
@@ -8116,16 +8325,29 @@ function rebootSchedulePanel() {
   const apply = (data, force = false) => {
     const {rule} = data;
     const [dateValue, onceTime] = (rule.dateTime || '').split('T');
-    for (const [input, value] of [[enabled,rule.enabled],[mode,rule.mode || 'day'],[date,dateValue],
-      [day,rule.day || 1],[minute,rule.minute ?? 0],[interval,rule.interval || 60]]) {
+    for (const [input, value] of [
+      [enabled, rule.enabled],
+      [mode, rule.mode || 'day'],
+      [date, dateValue],
+      [day, rule.day || 1],
+      [weekday, String(rule.weekday ?? 1)],
+      [days, rule.mode === 'days' && rule.interval ? rule.interval : 7],
+      [minute, rule.minute ?? 0],
+      [interval, rule.mode === 'minute' && rule.interval ? rule.interval : 60],
+    ]) {
       syncValue(input, value, force);
       syncPickers.get(input)?.();
     }
     once.read(onceTime, force);
     time.read(rule.time, force);
     showFields();
-    setText(status, [`设备时区 ${data.zone}`, data.nextAt ? `下次 ${data.nextAt}` : '', data.result,
-      data.lastAt ? `上次请求 ${data.lastAt}` : ''].filter(Boolean).join(' · '));
+    setText(status, [
+      `设备时区 ${data.zone}`,
+      data.nextAt ? `下次 ${data.nextAt}` : (rule.enabled ? '' : '定时重启已关闭'),
+      data.factoryAlarm ? `原厂闹钟仍待触发 ${data.factoryAlarm}（保存后自动关闭）` : '',
+      data.result,
+      data.lastAt ? `上次请求 ${data.lastAt}` : '',
+    ].filter(Boolean).join(' · '));
   };
   let saving = false;
   readCard(card, 'device/reboot-schedule', data => {
@@ -8137,8 +8359,16 @@ function rebootSchedulePanel() {
     event.preventDefault();
     if (saving) return;
     const dateTime = date.value ? date.value + 'T' + once.value() : '';
-    const rule = {enabled:enabled.checked, mode:mode.value, dateTime, time:time.value(),
-      day:day.valueAsNumber, minute:minute.valueAsNumber, interval:interval.valueAsNumber};
+    const rule = {
+      enabled:enabled.checked,
+      mode:mode.value,
+      dateTime,
+      time:time.value(),
+      day:day.valueAsNumber,
+      weekday:Number(weekday.value),
+      minute:minute.valueAsNumber,
+      interval:mode.value === 'days' ? days.valueAsNumber : interval.valueAsNumber,
+    };
     saving = controls.disabled = true;
     showSaveResult(feedback, 'pending');
     try {

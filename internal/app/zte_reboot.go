@@ -77,45 +77,42 @@ func rebootFields(args url.Values) object {
 	return fields
 }
 
-func (z *zteAPI) factoryReboot(ctx context.Context, password string, input object) (object, error) {
+func (z *zteAPI) disableFactoryReboot(ctx context.Context, password string) error {
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	if err := z.authenticate(ctx, password); err != nil {
-		return nil, err
+		return err
 	}
 	data, err := z.read(ctx, stockRebootFields)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	current, err := stockRebootPlan(data)
-	if err != nil || input["action"] == nil || input["action"] == "status" {
-		return current, err
-	}
-	if input["action"] != "save" {
-		return nil, fmt.Errorf("无效的原厂计划操作")
-	}
-	args, err := stockRebootValues(data, input)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	expected, _ := stockRebootPlan(rebootFields(args))
+	if current["enabled"] == false {
+		return nil
+	}
+	args, err := stockRebootValues(data, object{"enabled": false})
+	if err != nil {
+		return err
+	}
 	if _, err = z.write(ctx, "FIX_TIME_REBOOT_SCHEDULE", args); err != nil {
-		return nil, err
+		return err
 	}
 	data, err = z.read(ctx, stockRebootFields)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	actual, err := stockRebootPlan(data)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	for key, value := range expected {
-		if actual[key] != value {
-			return nil, fmt.Errorf("原厂重启计划回读不一致，请刷新核对")
-		}
+	if actual["enabled"] != false {
+		return fmt.Errorf("原厂重启计划回读不一致，请刷新核对")
 	}
-	return actual, nil
+	return nil
 }
 
 var rebootAlarmTime = regexp.MustCompile(`origWhen=([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})`)

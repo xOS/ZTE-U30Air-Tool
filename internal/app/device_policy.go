@@ -195,6 +195,7 @@ type rebootRule struct {
 	DateTime string `json:"dateTime"`
 	Time     string `json:"time"`
 	Day      int    `json:"day"`
+	Weekday  int    `json:"weekday"`
 	Minute   int    `json:"minute"`
 	Interval int    `json:"interval"`
 }
@@ -229,6 +230,31 @@ func nextReboot(rule rebootRule, now time.Time) time.Time {
 			}
 			return at
 		}
+	case "days":
+		clock, err := time.Parse("15:04", rule.Time)
+		if err != nil || rule.Interval < 1 || rule.Interval > 365 {
+			break
+		}
+		date := now.AddDate(0, 0, rule.Interval)
+		at := time.Date(date.Year(), date.Month(), date.Day(), clock.Hour(), clock.Minute(), 0, 0, loc)
+		if at.Month() == date.Month() && at.Hour() == clock.Hour() && at.After(now) {
+			return at
+		}
+	case "week":
+		clock, err := time.Parse("15:04", rule.Time)
+		if err != nil || rule.Weekday < 0 || rule.Weekday > 6 {
+			break
+		}
+		for offset := 0; offset <= 7; offset++ {
+			date := now.AddDate(0, 0, offset)
+			if int(date.Weekday()) != rule.Weekday {
+				continue
+			}
+			at := time.Date(date.Year(), date.Month(), date.Day(), clock.Hour(), clock.Minute(), 0, 0, loc)
+			if at.Month() == date.Month() && at.Hour() == clock.Hour() && at.After(now) {
+				return at
+			}
+		}
 	case "day", "month":
 		clock, err := time.Parse("15:04", rule.Time)
 		if err != nil || (rule.Mode == "month" && (rule.Day < 1 || rule.Day > 31)) {
@@ -257,7 +283,7 @@ type rebootControl struct {
 	zone *time.Location
 }
 
-func (c *rebootControl) route(input object) (object, error) {
+func (c *rebootControl) route(input object, beforeSave func() error) (object, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var state rebootSchedule
@@ -270,7 +296,14 @@ func (c *rebootControl) route(input object) (object, error) {
 			return nil, fmt.Errorf("定时重启开关值无效")
 		}
 		rule := rebootRule{Enabled: enabled, Mode: jsonvalue.Text(input["mode"]), DateTime: jsonvalue.Text(input["dateTime"]),
-			Time: jsonvalue.Text(input["time"]), Day: stockInt(input, "day"), Minute: stockInt(input, "minute"), Interval: stockInt(input, "interval")}
+			Time: jsonvalue.Text(input["time"]), Day: stockInt(input, "day"), Weekday: stockInt(input, "weekday"),
+			Minute: stockInt(input, "minute"), Interval: stockInt(input, "interval")}
+		if rule.Mode == "week" && enabled {
+			weekday, err := strconv.Atoi(jsonvalue.Text(input["weekday"]))
+			if err != nil || weekday < 0 || weekday > 6 {
+				return nil, fmt.Errorf("请选择每周的重启星期")
+			}
+		}
 		if rule.Mode == "hour" && enabled {
 			minute, err := strconv.Atoi(jsonvalue.Text(input["minute"]))
 			if err != nil || minute < 0 || minute > 59 {
@@ -280,6 +313,11 @@ func (c *rebootControl) route(input object) (object, error) {
 		state.Rule, state.NextAt, state.Result = rule, nextReboot(rule, time.Now().In(c.zone)), ""
 		if rule.Enabled && state.NextAt.IsZero() {
 			return nil, fmt.Errorf("请选择有效的日期、时间或周期，指定时间须在未来")
+		}
+		if beforeSave != nil {
+			if err := beforeSave(); err != nil {
+				return nil, err
+			}
 		}
 		if err := statefile.SaveJSON(c.path, state); err != nil {
 			return nil, fmt.Errorf("无法保存定时重启计划")

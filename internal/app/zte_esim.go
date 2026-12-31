@@ -73,7 +73,7 @@ type esimWriteReceipts struct {
 
 func (r *esimWriteReceipts) apply(ctx context.Context, input object, run func(context.Context, object) (object, error)) (object, error) {
 	action, id := stockText(input, "action"), stockText(input, "requestID")
-	if (action != "download" && action != "delete") || id == "" {
+	if (action != "download" && action != "delete" && action != "notification-remove") || id == "" {
 		return run(ctx, input)
 	}
 	if !esimRequestID.MatchString(id) {
@@ -270,6 +270,61 @@ func esimHTTP(ctx context.Context, host string, input object) object {
 	return object{"rcode": resp.StatusCode, "rx": hex.EncodeToString(data)}
 }
 
+func validESIMNotificationHost(address string) string {
+	address = strings.TrimSpace(address)
+	if address == "" || strings.ContainsFunc(address, unicode.IsControl) {
+		return ""
+	}
+	host := address
+	if h, port, err := net.SplitHostPort(address); err == nil {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return ""
+		}
+		host = h
+	}
+	if !esimHost.MatchString(host) || net.ParseIP(host) != nil {
+		return ""
+	}
+	return address
+}
+
+func parseESIMNotificationSeq(raw any) (int64, error) {
+	var seq int64
+	var err error
+	switch v := raw.(type) {
+	case json.Number:
+		seq, err = v.Int64()
+	case float64:
+		if v != float64(int64(v)) {
+			err = errors.New("fractional sequence")
+		} else {
+			seq = int64(v)
+		}
+	case int:
+		seq = int64(v)
+	case int64:
+		seq = v
+	case string:
+		seq, err = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	default:
+		err = errors.New("missing sequence")
+	}
+	if err != nil || seq <= 0 || seq > 1<<53-1 {
+		return 0, fmt.Errorf("请选择有效的 eSIM 通知序号")
+	}
+	return seq, nil
+}
+
+func normalizeESIMNotificationEvent(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "install", "enable", "disable", "delete":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "unknown"
+	}
+}
+
 func (u *webUI) esim(ctx context.Context, input object) (object, error) {
 	external := stockText(input, "source") == "external"
 	slot, err := strconv.Atoi(stockText(input, "slot"))
@@ -277,9 +332,25 @@ func (u *webUI) esim(ctx context.Context, input object) (object, error) {
 		return nil, fmt.Errorf("请选择有效的 SIM 卡槽")
 	}
 	action, host := stockText(input, "action"), ""
+	var notificationSeq int64
 	var args []string
 	switch action {
 	case "", "list", "recover":
+	case "notification-list":
+		args = []string{"notification", "list"}
+	case "notification-retry", "notification-remove":
+		notificationSeq, err = parseESIMNotificationSeq(input["seqNumber"])
+		if err != nil {
+			return nil, err
+		}
+		if action == "notification-remove" && input["confirmed"] != true {
+			return nil, fmt.Errorf("请确认要从卡片移除这条通知")
+		}
+		sub := "process"
+		if action == "notification-remove" {
+			sub = "remove"
+		}
+		args = []string{"notification", sub, strconv.FormatInt(notificationSeq, 10)}
 	case "download":
 		code := stockText(input, "activationCode")
 		fields := strings.Split(strings.TrimPrefix(code, "LPA:"), "$")
@@ -297,7 +368,7 @@ func (u *webUI) esim(ctx context.Context, input object) (object, error) {
 			if len(confirmation) > 32 || strings.ContainsFunc(confirmation, unicode.IsControl) {
 				return nil, fmt.Errorf("确认码格式无效")
 			}
-			args = append(args, "-c", confirmation)
+			args = []string{"profile", "download", "-a", "LPA:" + strings.Join(fields, "$"), "-c", confirmation}
 		}
 	case "enable", "disable", "delete", "nickname":
 		id := stockText(input, "iccid")
@@ -325,12 +396,12 @@ func (u *webUI) esim(ctx context.Context, input object) (object, error) {
 	if external {
 		return u.externalESIM(ctx, input, action, host, args)
 	}
-	reading := action == "" || action == "list"
+	reading := action == "" || action == "list" || action == "notification-list"
 	if !u.atMutex.TryLock() && !(reading && zteWait(ctx, 4*time.Second, func(context.Context) bool { return u.atMutex.TryLock() })) {
 		return nil, fmt.Errorf("基带忙，请稍后重试")
 	}
 	defer u.atMutex.Unlock()
-	if reading {
+	if action == "" || action == "list" {
 		return u.esimInventory(ctx, slot), nil
 	}
 	if action == "recover" {
@@ -338,8 +409,29 @@ func (u *webUI) esim(ctx context.Context, input object) (object, error) {
 		return u.recoverZTEESIM(ctx, slot)
 	}
 	aid, eid := stockText(input, "aid"), stockText(input, "eid")
+	if action == "notification-list" && aid == "" && eid == "" {
+		return u.listSlotESIMNotifications(ctx, slot)
+	}
 	if !slices.Contains(zteESIMAIDs, aid) || !esimEID.MatchString(eid) {
 		return nil, fmt.Errorf("请选择有效的 EID")
+	}
+	if action == "notification-list" {
+		aid = u.resolveESIMAID(ctx, slot, aid, eid, 15*time.Second)
+		if aid == "" {
+			return nil, fmt.Errorf("暂未读到所选 EID，请刷新列表后再试")
+		}
+		items, err := u.listESIMNotificationsOnModem(ctx, esimAPDU{run: u.runner(), slot: slot, aid: aid}, eid)
+		if err != nil {
+			return nil, err
+		}
+		return object{"notifications": items}, nil
+	}
+	if action == "notification-retry" || action == "notification-remove" {
+		aid = u.resolveESIMAID(ctx, slot, aid, eid, 25*time.Second)
+		if aid == "" {
+			return nil, fmt.Errorf("暂未读到所选 EID，请刷新列表后再试")
+		}
+		return u.manageESIMNotification(ctx, esimAPDU{run: u.runner(), slot: slot, aid: aid}, eid, action, notificationSeq)
 	}
 	current := zteActiveICCID(ctx, u.runner(), slot)
 	changing := action == "enable" || action == "disable" && sameZTEESIMICCID(current, args[2])
@@ -1223,24 +1315,219 @@ func esimChip(aid, eid string) object {
 	return card
 }
 
+func findESIMNotification(items []object, seq int64) object {
+	for _, item := range items {
+		if current, err := parseESIMNotificationSeq(item["seqNumber"]); err == nil && current == seq {
+			return item
+		}
+	}
+	return nil
+}
+
+func stampESIMNotifications(items []object, aid, eid string) []object {
+	chip := esimChip(aid, eid)
+	out := make([]object, 0, len(items))
+	for _, item := range items {
+		cloned := maps.Clone(item)
+		cloned["aid"] = aid
+		cloned["eid"] = eid
+		if se := chip["se"]; se != nil {
+			cloned["se"] = se
+		}
+		out = append(out, cloned)
+	}
+	sortESIMNotifications(out)
+	return out
+}
+
+func sortESIMNotifications(items []object) {
+	slices.SortStableFunc(items, func(first, second object) int {
+		a, _ := parseESIMNotificationSeq(first["seqNumber"])
+		b, _ := parseESIMNotificationSeq(second["seqNumber"])
+		switch {
+		case a > b:
+			return -1
+		case a < b:
+			return 1
+		default:
+			return 0
+		}
+	})
+}
+
+func (u *webUI) listESIMNotificationsOnModem(ctx context.Context, bridge esimAPDU, eid string) ([]object, error) {
+	data, err := u.runESIMOnModem(ctx, bridge, "", []string{"notification", "list"})
+	if err != nil {
+		return nil, err
+	}
+	items, _ := data["notifications"].([]object)
+	cleaned := map[int64]bool{}
+	if ctx.Err() == nil {
+		cleanCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		tried := 0
+		for _, item := range items {
+			event := stockText(item, "event")
+			if (event != "enable" && event != "disable") || item["canRetry"] != true {
+				continue
+			}
+			seq, err := parseESIMNotificationSeq(item["seqNumber"])
+			host := validESIMNotificationHost(stockText(item, "address"))
+			if err != nil || host == "" {
+				continue
+			}
+			if cleanCtx.Err() != nil || tried >= 6 {
+				break
+			}
+			tried++
+			if _, err := u.runESIMOnModem(cleanCtx, bridge, host, []string{"notification", "process", "-r", strconv.FormatInt(seq, 10)}); err == nil {
+				cleaned[seq] = true
+			}
+		}
+		cancel()
+	}
+	if len(cleaned) > 0 {
+		if refreshed, err := u.runESIMOnModem(ctx, bridge, "", []string{"notification", "list"}); err == nil {
+			items, _ = refreshed["notifications"].([]object)
+		} else {
+			filtered := make([]object, 0, len(items))
+			for _, item := range items {
+				seq, _ := parseESIMNotificationSeq(item["seqNumber"])
+				if !cleaned[seq] {
+					filtered = append(filtered, item)
+				}
+			}
+			items = filtered
+		}
+	}
+	return stampESIMNotifications(items, bridge.aid, eid), nil
+}
+
+func (u *webUI) listSlotESIMNotifications(ctx context.Context, slot int) (object, error) {
+	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+	run := u.runner()
+	seen := map[string]bool{}
+	all := []object{}
+	found := 0
+	var lastErr error
+	partial := false
+	for _, aid := range zteESIMAIDs {
+		if ctx.Err() != nil {
+			partial = true
+			break
+		}
+		eid := u.readESIMEID(ctx, slot, aid)
+		if eid == "" || seen[eid] {
+			continue
+		}
+		seen[eid] = true
+		found++
+		items, err := u.listESIMNotificationsOnModem(ctx, esimAPDU{run: run, slot: slot, aid: aid}, eid)
+		if err != nil {
+			lastErr = err
+			partial = true
+			continue
+		}
+		all = append(all, items...)
+	}
+	if found == 0 {
+		return nil, fmt.Errorf("当前卡槽未识别到可管理的 eSIM")
+	}
+	if len(all) == 0 && partial && lastErr != nil && found == 1 {
+		return nil, lastErr
+	}
+	sortESIMNotifications(all)
+	return object{"notifications": all, "partial": partial || ctx.Err() != nil}, nil
+}
+
+func (u *webUI) manageESIMNotification(ctx context.Context, bridge esimAPDU, eid, action string, seq int64) (object, error) {
+	read := func(ctx context.Context) ([]object, error) {
+		currentEID, _ := u.readESIMEIDOnModem(ctx, bridge)
+		if currentEID != eid {
+			return nil, fmt.Errorf("暂时无法核对所选 EID")
+		}
+		data, err := u.runESIMOnModem(ctx, bridge, "", []string{"notification", "list"})
+		if err != nil {
+			return nil, err
+		}
+		items, _ := data["notifications"].([]object)
+		return items, nil
+	}
+	before, err := read(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("操作前无法读取所选 EID 的通知列表，请刷新后再试")
+	}
+	target := findESIMNotification(before, seq)
+	seqArg := strconv.FormatInt(seq, 10)
+	if action == "notification-retry" {
+		if target == nil {
+			return nil, fmt.Errorf("未找到序号为 #%d 的待处理通知，请刷新列表", seq)
+		}
+		host := validESIMNotificationHost(stockText(target, "address"))
+		if host == "" {
+			return nil, fmt.Errorf("该通知缺少有效的运营商 SM-DP+ 地址，无法重发")
+		}
+		if _, err := u.runESIMOnModem(ctx, bridge, host, []string{"notification", "process", seqArg}); err != nil {
+			return nil, err
+		}
+		if after, afterErr := read(context.WithoutCancel(ctx)); afterErr == nil {
+			return object{"notifications": stampESIMNotifications(after, bridge.aid, eid), "notice": "通知已重新发送"}, nil
+		}
+		return object{"notifications": stampESIMNotifications(before, bridge.aid, eid), "notice": "通知已发送，请刷新列表核对最新状态"}, nil
+	}
+	if target == nil {
+		return object{"notificationResult": "verified", "notifications": stampESIMNotifications(before, bridge.aid, eid), "notice": "已确认该通知不在所选 EID 中"}, nil
+	}
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("操作尚未开始，请刷新后再试")
+	}
+	result, writeErr := u.runESIMOnModem(ctx, bridge, "", []string{"notification", "remove", seqArg})
+	if writeErr != nil && result["writeMayHaveApplied"] != true {
+		return nil, writeErr
+	}
+	var verified []object
+	absentOnce := false
+	zteWait(context.WithoutCancel(ctx), 12*time.Second, func(ctx context.Context) bool {
+		after, err := read(ctx)
+		if err != nil || findESIMNotification(after, seq) != nil {
+			absentOnce = false
+			return false
+		}
+		if writeErr != nil && !absentOnce {
+			absentOnce = true
+			return false
+		}
+		verified = after
+		return true
+	})
+	if verified != nil {
+		return object{"notificationResult": "verified", "notifications": stampESIMNotifications(verified, bridge.aid, eid), "notice": "已从 eUICC 移除该通知"}, nil
+	}
+	if writeErr != nil && result["writeMayHaveApplied"] != true {
+		return nil, writeErr
+	}
+	return object{"notificationResult": "unconfirmed", "notice": "暂未确认通知是否已移除，请刷新列表核对"}, nil
+}
+
 func (u *webUI) externalESIM(ctx context.Context, input object, action, host string, args []string) (object, error) {
 	if action == "recover" {
 		return nil, fmt.Errorf("请在设备管理中重启扩展设备后重新读取 eSIM")
 	}
+	isNotification := action == "notification-list" || action == "notification-retry" || action == "notification-remove"
 	reading := action == "" || action == "list"
 	limit := 100 * time.Second
-	if reading {
+	if reading || action == "notification-list" {
 		limit = 23 * time.Second
 	} else if action == "download" {
 		limit = 165 * time.Second
-	} else if action == "delete" {
+	} else if action == "delete" || action == "notification-retry" || action == "notification-remove" {
 		limit = 65 * time.Second
 	}
 	return u.externalModem(ctx, stockText(input, "device"), limit, func(ctx context.Context, modem externalUSBModem, send externalATSend) (object, error) {
-		if !reading && u.externalLinkActive(modem.id) {
+		if !reading && !isNotification && u.externalLinkActive(modem.id) {
 			return nil, fmt.Errorf("切换或修改外接 Profile 前请断开外接网卡")
 		}
-		if !reading {
+		if !reading && action != "notification-list" {
 			reply, err := send(ctx, "AT+CLCC")
 			voice, known := parseZTEVoiceCall(reply)
 			if err != nil || !known || voice.state != "idle" {
@@ -1248,15 +1535,60 @@ func (u *webUI) externalESIM(ctx context.Context, input object, action, host str
 			}
 		}
 		wanted, wantedEID := stockText(input, "aid"), stockText(input, "eid")
-		if !reading && (!slices.Contains(zteExternalESIMAIDs, wanted) || !esimEID.MatchString(wantedEID)) {
+		scanAllNotifications := action == "notification-list" && wanted == "" && wantedEID == ""
+		if !reading && !scanAllNotifications && (!slices.Contains(zteExternalESIMAIDs, wanted) || !esimEID.MatchString(wantedEID)) {
 			return nil, fmt.Errorf("请选择扩展设备的 EID")
+		}
+		if scanAllNotifications {
+			seenEID := map[string]bool{}
+			all := []object{}
+			found := 0
+			var lastErr error
+			partial := false
+			for i, aid := range zteExternalESIMAIDs {
+				if ctx.Err() != nil || i >= len(zteESIMAIDs) && found > 0 {
+					break
+				}
+				bridge := esimAPDU{aid: aid, external: send}
+				eid, err := u.readESIMEIDOnModem(ctx, bridge)
+				if err != nil {
+					partial = partial || !errors.Is(err, errExternalATRejected)
+					continue
+				}
+				if eid == "" || seenEID[eid] {
+					continue
+				}
+				seenEID[eid] = true
+				found++
+				items, err := u.listESIMNotificationsOnModem(ctx, bridge, eid)
+				if err != nil {
+					lastErr = err
+					partial = true
+					continue
+				}
+				all = append(all, items...)
+			}
+			if found == 0 {
+				if ctx.Err() != nil {
+					return nil, fmt.Errorf("eUICC 探测超时，请重新读取")
+				}
+				return nil, fmt.Errorf("扩展设备未检测到可管理的 eSIM")
+			}
+			if len(all) == 0 && partial && lastErr != nil && found == 1 {
+				return nil, lastErr
+			}
+			sortESIMNotifications(all)
+			return object{"notifications": all, "partial": partial || ctx.Err() != nil}, nil
 		}
 		aids := zteExternalESIMAIDs
 		if !reading {
 			aids = []string{wanted}
 		}
-		active, _ := readExternalAT(ctx, send, "AT+QCCID")
-		activeICCID := stockText(active, "iccid")
+		var activeICCID string
+		if !isNotification {
+			active, _ := readExternalAT(ctx, send, "AT+QCCID")
+			activeICCID = stockText(active, "iccid")
+		}
 		cards := []object{}
 		seenEID := map[string]bool{}
 		activeEID := ""
@@ -1277,6 +1609,17 @@ func (u *webUI) externalESIM(ctx context.Context, input object, action, host str
 			seenEID[eid] = true
 			if !reading {
 				if aid == wanted && eid == wantedEID {
+					if action == "notification-list" {
+						items, err := u.listESIMNotificationsOnModem(ctx, bridge, eid)
+						if err != nil {
+							return nil, err
+						}
+						return object{"notifications": items}, nil
+					}
+					if action == "notification-retry" || action == "notification-remove" {
+						seq, _ := parseESIMNotificationSeq(input["seqNumber"])
+						return u.manageESIMNotification(ctx, bridge, eid, action, seq)
+					}
 					result, err := u.runESIMAction(ctx, bridge, eid, host, args)
 					if err == nil && (action == "enable" || action == "disable" && sameZTEESIMICCID(activeICCID, args[2])) {
 						confirmExternalProfile(ctx, send, action, args[2], result)
@@ -1517,18 +1860,23 @@ func externalSIMDirectoryAIDs(record string) []string {
 
 func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, args []string) (object, error) {
 	limit := 8 * time.Second
-	action := args[1]
-	if action != "info" && action != "list" {
+	group, action := args[0], args[1]
+	autoClean := group == "notification" && action == "process" && slices.Contains(args[2:], "-r")
+	if action != "info" && action != "list" && !autoClean {
 		ctx = context.WithoutCancel(ctx)
 		limit = 85 * time.Second
 		switch action {
 		case "enable", "disable":
 			limit = 12 * time.Second
-		case "delete":
+		case "delete", "remove":
 			limit = 20 * time.Second
+		case "process":
+			limit = 35 * time.Second
 		case "download":
 			limit = 120 * time.Second
 		}
+	} else if autoClean {
+		limit = 6 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
@@ -1568,7 +1916,7 @@ func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, arg
 		var reply object
 		switch name {
 		case "apdu":
-			if action == "delete" && a.channel != 0 && stockText(payload, "func") == "transmit" {
+			if (action == "delete" || (group == "notification" && action == "remove")) && a.channel != 0 && stockText(payload, "func") == "transmit" {
 				write["writeMayHaveApplied"] = true
 			}
 			reply = a.reply(ctx, payload)
@@ -1578,8 +1926,8 @@ func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, arg
 				httpStatus = stockInt(reply, "rcode")
 			}
 		case "progress":
+			lastStep = stockText(payload, "message")
 			if action == "download" {
-				lastStep = stockText(payload, "message")
 				switch lastStep {
 				case "es8p_meatadata_parse":
 					if iccid := stockText(asObject(payload["data"]), "iccid"); zteICCID.MatchString(iccid) {
@@ -1605,6 +1953,9 @@ func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, arg
 	_ = in.Close()
 	wait := cmd.Wait()
 	if result == nil || wait != nil || stockText(result, "code") != "0" {
+		if group == "notification" {
+			return write, esimNotificationError(action, lastStep, result, httpStatus, ctx.Err())
+		}
 		if action == "delete" || action == "download" {
 			if action == "delete" && stockText(result, "message") == "es10c_delete_profile" &&
 				slices.Contains([]string{"profile not in disabled state", "disallowed by policy"}, stockText(result, "data")) {
@@ -1614,7 +1965,7 @@ func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, arg
 		}
 		return nil, fmt.Errorf("eSIM 操作未完成，请确认对应卡槽的 eUICC 或激活码有效")
 	}
-	if args[1] == "info" {
+	if group == "chip" && action == "info" {
 		data := asObject(result["data"])
 		eid := stockText(data, "eidValue")
 		if !esimEID.MatchString(eid) {
@@ -1636,7 +1987,7 @@ func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, arg
 		}
 		return object{"eid": eid, "details": details}, nil
 	}
-	if args[1] == "list" {
+	if group == "profile" && action == "list" {
 		entries, ok := result["data"].([]any)
 		if !ok {
 			return nil, fmt.Errorf("eUICC 未返回完整的 Profile 列表")
@@ -1654,8 +2005,68 @@ func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, arg
 		}
 		return object{"profiles": profiles}, nil
 	}
+	if group == "notification" && action == "list" {
+		if result["data"] == nil {
+			return object{"notifications": []object{}}, nil
+		}
+		entries, ok := result["data"].([]any)
+		if !ok {
+			return nil, fmt.Errorf("eUICC 未返回完整的通知列表")
+		}
+		notifications := make([]object, 0, len(entries))
+		for _, entry := range entries {
+			row := asObject(entry)
+			seq, err := parseESIMNotificationSeq(row["seqNumber"])
+			if err != nil {
+				return nil, fmt.Errorf("eUICC 的通知列表含有无效序号")
+			}
+			address := strings.TrimSpace(stockText(row, "notificationAddress"))
+			item := object{
+				"seqNumber": seq,
+				"event":     normalizeESIMNotificationEvent(stockText(row, "profileManagementOperation")),
+				"address":   address,
+				"canRetry":  validESIMNotificationHost(address) != "",
+			}
+			if iccid := canonicalZTEESIMICCID(stockText(row, "iccid")); zteICCID.MatchString(iccid) {
+				item["iccid"] = iccid
+			}
+			notifications = append(notifications, item)
+		}
+		sortESIMNotifications(notifications)
+		return object{"notifications": notifications}, nil
+	}
 	write["applied"] = true
 	return write, nil
+}
+
+func esimNotificationError(action, lastStep string, result object, httpStatus int, timeout error) error {
+	switch action {
+	case "list":
+		return fmt.Errorf("无法读取 eUICC 的通知列表")
+	case "remove":
+		if stockText(result, "data") == "seqNumber not found" {
+			return fmt.Errorf("未找到指定的待处理通知，请刷新列表")
+		}
+		return fmt.Errorf("未收到 eUICC 的通知移除确认")
+	default:
+		if errors.Is(timeout, context.DeadlineExceeded) {
+			return fmt.Errorf("通知发送超时，请检查设备到运营商服务器的网络连接")
+		}
+		if stockText(result, "data") == "seqNumber not found" {
+			return fmt.Errorf("未找到指定的待处理通知，请刷新列表")
+		}
+		step := stockText(result, "message")
+		if step == "" {
+			step = lastStep
+		}
+		if step == "es9p_handle_notification" || lastStep == "es9p_handle_notification" {
+			if httpStatus == 0 {
+				return fmt.Errorf("无法连接运营商通知服务器，请检查设备 DNS 和外网连接")
+			}
+			return fmt.Errorf("运营商服务器未接受通知（HTTP %d）", httpStatus)
+		}
+		return fmt.Errorf("eSIM 通知发送未完成，请稍后重试")
+	}
 }
 
 func esimWriteError(action string, result object, httpStatus int, timeout error) error {

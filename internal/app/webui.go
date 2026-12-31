@@ -562,12 +562,6 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		} else {
 			data, err = u.ota.route(r.Context(), u.runner(), input)
 		}
-	case "/v1/device/factory-reboot":
-		if u.stock.zte == nil {
-			err = fmt.Errorf("当前平台未提供原厂计划")
-		} else if data, err = u.stock.zte.factoryReboot(r.Context(), password, input); err == nil {
-			data["nextAt"], data["alarmKnown"] = factoryRebootAlarm(r.Context(), u.runner())
-		}
 	case "/v1/device/reboot-history":
 		if u.rebootSchedule == nil {
 			err = fmt.Errorf("当前平台无重启历史")
@@ -579,7 +573,25 @@ func (u *webUI) route(w http.ResponseWriter, r *http.Request, password string, i
 		if u.rebootSchedule == nil {
 			err = fmt.Errorf("当前平台未提供定时重启")
 		} else {
-			data, err = u.rebootSchedule.route(input)
+			var retireFactory func() error
+			if u.stock.zte != nil {
+				retireFactory = func() error {
+					retireErr := u.stock.zte.disableFactoryReboot(r.Context(), password)
+					if retireErr == nil {
+						return nil
+					}
+					if alarm, known := factoryRebootAlarm(r.Context(), u.runner()); known && alarm == "" {
+						return nil
+					}
+					return fmt.Errorf("无法关闭原厂定时重启：%w", retireErr)
+				}
+			}
+			data, err = u.rebootSchedule.route(input, retireFactory)
+			if err == nil && u.stock.zte != nil {
+				if alarm, known := factoryRebootAlarm(r.Context(), u.runner()); known && alarm != "" {
+					data["factoryAlarm"] = alarm
+				}
+			}
 		}
 	case "/v1/hosts":
 		data, err = u.hosts.route(r.Context(), input)

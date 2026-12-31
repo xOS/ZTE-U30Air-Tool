@@ -84,7 +84,11 @@ func TestRebootScheduleCalendarAndSingleExecution(t *testing.T) {
 		want string
 	}{
 		{rebootRule{Mode: "month", Day: 31, Time: "03:00"}, "2026-03-31 03:00:00"},
+		{rebootRule{Mode: "week", Weekday: 6, Time: "06:00"}, "2026-01-31 06:00:00"},
+		{rebootRule{Mode: "week", Weekday: 6, Time: "04:00"}, "2026-02-07 04:00:00"},
+		{rebootRule{Mode: "week", Weekday: 1, Time: "04:00"}, "2026-02-02 04:00:00"},
 		{rebootRule{Mode: "day", Time: "06:00"}, "2026-01-31 06:00:00"},
+		{rebootRule{Mode: "days", Interval: 5, Time: "04:00"}, "2026-02-05 04:00:00"},
 		{rebootRule{Mode: "hour", Minute: 0}, "2026-01-31 06:00:00"},
 		{rebootRule{Mode: "minute", Interval: 5}, "2026-01-31 05:15:00"},
 		{rebootRule{Mode: "once", DateTime: "2026-02-01T03:00"}, "2026-02-01 03:00:00"},
@@ -95,6 +99,12 @@ func TestRebootScheduleCalendarAndSingleExecution(t *testing.T) {
 		}
 	}
 	c := rebootControl{path: filepath.Join(t.TempDir(), "schedule.json"), zone: zone}
+	if _, err := c.route(object{"enabled": true, "mode": "week", "time": "04:00"}, nil); err == nil {
+		t.Fatal("accepted weekly schedule without weekday")
+	}
+	if _, err := c.route(object{"enabled": true, "mode": "days", "interval": 0, "time": "04:00"}, nil); err == nil {
+		t.Fatal("accepted day-interval schedule with zero interval")
+	}
 	due := rebootSchedule{Rule: rebootRule{Enabled: true, Mode: "once"}, NextAt: now}
 	if err := statefile.SaveJSON(c.path, due); err != nil {
 		t.Fatal(err)

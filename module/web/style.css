@@ -4302,7 +4302,7 @@ html:has(.zte-more-menu[open]) { overflow: hidden; }
   box-shadow: var(--menu-shadow);
   backdrop-filter: saturate(150%) blur(14px);
 }
-.zte-confirm-dialog::backdrop, .zte-phone-dialog::backdrop { background: rgba(15, 23, 42, .32); }
+.zte-confirm-dialog::backdrop, .zte-phone-dialog::backdrop, .zte-esim-notifications-dialog::backdrop { background: rgba(15, 23, 42, .32); }
 .zte-confirm-dialog header h2::before { content: none; }
 .zte-confirm-dialog #zte-confirm-facts {
   display: grid;
@@ -4800,10 +4800,151 @@ form > .zte-save-feedback { grid-column: 1 / -1; }
   gap: 12px;
 }
 #zte-reboot-schedule form { min-width: 0; margin: 0; }
-#zte-reboot-schedule form + form { border-top: 1px solid rgba(34,36,38,.1); padding-top: 12px; }
 #zte-reboot-schedule .zte-device-setting-fields { min-width: 0; }
 #zte-reboot-schedule .zte-device-setting-fields > [hidden] { display: none; }
 #zte-reboot-schedule .field-note, #zte-reboot-history .field-note { margin: 0; line-height: 1.6; }
+
+.zte-esim-notifications-dialog {
+  box-sizing: border-box;
+  width: min(520px, calc(100% - 24px));
+  max-height: min(82dvh, 680px);
+  margin: auto;
+  padding: 18px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--card, var(--surface));
+  color: var(--ink);
+  box-shadow: var(--menu-shadow);
+  font-family: inherit;
+  text-align: start;
+}
+.zte-esim-notifications-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.zte-esim-notifications-dialog > header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.zte-esim-notifications-dialog > header h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.4;
+  outline: none;
+  overflow-wrap: anywhere;
+}
+.zte-esim-notifications-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 12px;
+}
+.zte-esim-notifications-bar > .field-note { margin: 0; }
+.zte-esim-notifications-feedback:empty { display: none; }
+.zte-esim-notifications-empty {
+  margin: 0;
+  padding: 28px 14px;
+  border-radius: 12px;
+  background: var(--surface-low);
+  color: var(--admin-muted, var(--muted));
+  font-size: 13px;
+  text-align: center;
+}
+.zte-esim-notification-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.zte-esim-notification-list[hidden],
+.zte-esim-notifications-empty[hidden] { display: none; }
+.zte-esim-notification-item {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-low);
+}
+.zte-esim-notification-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 10px;
+}
+.zte-esim-notification-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.zte-esim-notification-title > strong {
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+}
+.zte-esim-notification-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #e7edf5;
+  color: #495b70;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.zte-esim-notification-badge[data-event="install"],
+.zte-esim-notification-badge[data-event="enable"] { background: #e9f8ef; color: #17603c; }
+.zte-esim-notification-badge[data-event="disable"] { background: #fff3e2; color: #89530c; }
+.zte-esim-notification-badge[data-event="delete"] { background: #fdecec; color: #9c2720; }
+.zte-esim-notification-chip {
+  color: var(--admin-muted, var(--muted));
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.zte-esim-notification-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.zte-esim-notification-meta {
+  display: grid;
+  margin: 0;
+}
+.zte-esim-notification-meta > div {
+  display: grid;
+  grid-template-columns: minmax(4.8em, 6.2em) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 0;
+  border-block-start: 1px solid var(--outline-variant);
+}
+.zte-esim-notification-meta dt {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.zte-esim-notification-meta dd {
+  min-width: 0;
+  margin: 0;
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.zte-esim-notification-meta .zte-sim-identifier dd { font-variant-numeric: tabular-nums; }
 #zte-reboot-history > .advanced-content {
   display: grid;
   align-items: center;

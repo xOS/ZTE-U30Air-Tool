@@ -46,6 +46,7 @@ func TestZTEFactoryDisableAndReadback(t *testing.T) {
 	for _, ignored := range []bool{true, false} {
 		t.Run(fmt.Sprint(ignored), func(t *testing.T) {
 			settings := testZTERebootSettings()
+			writes := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if err := r.ParseForm(); err != nil {
 					t.Error(err)
@@ -59,6 +60,7 @@ func TestZTEFactoryDisableAndReadback(t *testing.T) {
 				case "RD":
 					fmt.Fprint(w, `{"RD":"request"}`)
 				default:
+					writes++
 					if r.Method != "POST" || r.Form.Get("goformId") != "FIX_TIME_REBOOT_SCHEDULE" || r.Form.Get("reboot_schedule_enable") != "0" {
 						t.Error("unexpected factory action")
 					}
@@ -75,11 +77,75 @@ func TestZTEFactoryDisableAndReadback(t *testing.T) {
 			}))
 			defer server.Close()
 			z := zteAPI{base: server.URL, client: server.Client(), cookie: []*http.Cookie{{Name: "zte", Value: "test"}}, proof: sha256.Sum256([]byte("test")), until: time.Now().Add(time.Minute)}
-			plan, err := z.factoryReboot(t.Context(), "test", object{"action": "save", "enabled": false, "mode": "2", "hour1": 21})
-			if ignored && err == nil || !ignored && (err != nil || plan["enabled"] != false) {
-				t.Fatalf("readback %v %v", plan, err)
+			err := z.disableFactoryReboot(t.Context(), "test")
+			if ignored && err == nil || !ignored && err != nil {
+				t.Fatalf("readback %v (writes=%d)", err, writes)
+			}
+			if !ignored {
+				if err := z.disableFactoryReboot(t.Context(), "test"); err != nil || writes != 1 {
+					t.Fatalf("already-disabled factory schedule triggered another write: err=%v writes=%d", err, writes)
+				}
 			}
 		})
+	}
+}
+
+func TestUnifiedRebootScheduleRetiresFactoryPlan(t *testing.T) {
+	settings := testZTERebootSettings()
+	writes := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch r.Form.Get("cmd") {
+		case stockRebootFields:
+			_ = json.NewEncoder(w).Encode(settings)
+		case "wa_inner_version,cr_version":
+			fmt.Fprint(w, `{"wa_inner_version":"web","cr_version":"device"}`)
+		case "RD":
+			fmt.Fprint(w, `{"RD":"request"}`)
+		default:
+			writes++
+			settings["reboot_schedule_enable"] = "0"
+			fmt.Fprint(w, `{"result":"success"}`)
+		}
+	}))
+	defer server.Close()
+
+	zone := time.FixedZone("CST", 8*3600)
+	alarmOutput := "Current Alarm Manager state:\n  tag=*walarm*:com.zte.web.action.ACTION_SCHEDULE_REBOOT_BY_WEEK\n type=RTC_WAKEUP origWhen=2027-01-04 04:00:15.280"
+	u := &webUI{
+		stock: stockAPI{zte: &zteAPI{
+			base: server.URL, client: server.Client(),
+			cookie: []*http.Cookie{{Name: "zte", Value: "test"}},
+			proof:  sha256.Sum256([]byte("test")),
+			until:  time.Now().Add(time.Minute),
+		}},
+		rebootSchedule: &rebootControl{path: filepath.Join(t.TempDir(), "reboot-schedule.json"), wake: make(chan struct{}, 1), zone: zone},
+		command: func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return []byte(alarmOutput), nil
+		},
+	}
+
+	readRec := httptest.NewRecorder()
+	u.route(readRec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8899/v1/device/reboot-schedule", nil), "test", object{})
+	if readRec.Code != http.StatusOK {
+		t.Fatalf("read status = %d: %s", readRec.Code, readRec.Body.String())
+	}
+	var readBody object
+	if err := json.Unmarshal(readRec.Body.Bytes(), &readBody); err != nil || readBody["factoryAlarm"] != "2027-01-04 04:00:15" || writes != 0 {
+		t.Fatalf("read response = %v (writes=%d, err=%v)", readBody, writes, err)
+	}
+
+	alarmOutput = "Current Alarm Manager state:\n"
+	saveRec := httptest.NewRecorder()
+	u.route(saveRec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8899/v1/device/reboot-schedule", nil), "test", object{
+		"enabled": true, "mode": "week", "weekday": 1, "time": "04:00",
+	})
+	if saveRec.Code != http.StatusOK {
+		t.Fatalf("save status = %d: %s", saveRec.Code, saveRec.Body.String())
+	}
+	var saveBody object
+	if err := json.Unmarshal(saveRec.Body.Bytes(), &saveBody); err != nil || writes != 1 || settings["reboot_schedule_enable"] != "0" || saveBody["factoryAlarm"] != nil || stockText(saveBody, "nextAt") == "" {
+		t.Fatalf("save response = %v (writes=%d, err=%v)", saveBody, writes, err)
 	}
 }
 

@@ -207,6 +207,175 @@ esac
 	}
 }
 
+func TestESIMNotificationManagementLifecycle(t *testing.T) {
+	const (
+		eidSE0 = "89044045846727494812345678900001"
+		eidSE1 = "89044045846727494812345678900002"
+		iccid  = "89860012345678901234"
+	)
+	dir := t.TempDir()
+	stateSE0 := filepath.Join(dir, "se0.json")
+	stateSE1 := filepath.Join(dir, "se1.json")
+	logFile := filepath.Join(dir, "ops.log")
+	if err := os.WriteFile(stateSE0, []byte(`[{"seqNumber":9,"profileManagementOperation":"delete","notificationAddress":"smdp.example.com","iccid":"`+iccid+`F"},{"seqNumber":12,"profileManagementOperation":"enable","notificationAddress":"enable.example.com","iccid":"`+iccid+`"},{"seqNumber":14,"profileManagementOperation":"disable","notificationAddress":"fail.example.com","iccid":"`+iccid+`"},{"seqNumber":15,"profileManagementOperation":"install","notificationAddress":"","iccid":null}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stateSE1, []byte(`[{"seqNumber":20,"profileManagementOperation":"install","notificationAddress":"se1.example.com:8443","iccid":"`+iccid+`"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := `#!/bin/sh
+if [ "$LPAC_CUSTOM_ISD_R_AID" = "` + zteESIMAIDs[0] + `" ]; then
+  FILE="` + stateSE0 + `"
+elif [ "$LPAC_CUSTOM_ISD_R_AID" = "` + zteESIMAIDs[1] + `" ]; then
+  FILE="` + stateSE1 + `"
+else
+  exit 1
+fi
+case "$1:$2" in
+notification:list)
+  DATA=$(cat "$FILE")
+  printf '{"type":"lpa","payload":{"code":0,"message":"success","data":%s}}\n' "$DATA"
+  ;;
+notification:process)
+  REMOVE=0
+  if [ "$3" = "-r" ]; then
+    REMOVE=1
+    SEQ="$4"
+  else
+    SEQ="$3"
+  fi
+  printf 'process:%s:%s:%s\n' "$LPAC_CUSTOM_ISD_R_AID" "$REMOVE" "$SEQ" >> "` + logFile + `"
+  if [ "$SEQ" = "14" ]; then
+    printf '{"type":"progress","payload":{"code":0,"message":"es9p_handle_notification","data":"14"}}\n'
+    printf '{"type":"lpa","payload":{"code":-1,"message":"es9p_handle_notification","data":""}}\n'
+    exit 1
+  fi
+  if [ "$REMOVE" = "1" ] && [ "$SEQ" = "12" ]; then
+    printf '%s\n' '[{"seqNumber":9,"profileManagementOperation":"delete","notificationAddress":"smdp.example.com","iccid":"` + iccid + `F"},{"seqNumber":14,"profileManagementOperation":"disable","notificationAddress":"fail.example.com","iccid":"` + iccid + `"},{"seqNumber":15,"profileManagementOperation":"install","notificationAddress":"","iccid":null}]' > "$FILE"
+  fi
+  printf '{"type":"lpa","payload":{"code":0,"message":"success","data":null}}\n'
+  ;;
+notification:remove)
+  SEQ="$3"
+  printf 'remove:%s:%s\n' "$LPAC_CUSTOM_ISD_R_AID" "$SEQ" >> "` + logFile + `"
+  printf '{"type":"apdu","payload":{"func":"logic_channel_open","param":"%s"}}\n' "$LPAC_CUSTOM_ISD_R_AID"
+  read -r reply
+  printf '{"type":"apdu","payload":{"func":"transmit","param":"82E29100"}}\n'
+  read -r reply
+  printf '%s\n' '[{"seqNumber":9,"profileManagementOperation":"delete","notificationAddress":"smdp.example.com","iccid":"` + iccid + `F"},{"seqNumber":14,"profileManagementOperation":"disable","notificationAddress":"fail.example.com","iccid":"` + iccid + `"}]' > "$FILE"
+  exit 1
+  ;;
+esac
+`
+	lpac := filepath.Join(dir, "lpac-notif")
+	if err := os.WriteFile(lpac, []byte(engine), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	atReply := func(command string) (string, error) {
+		switch command {
+		case `AT+CCHO="` + zteESIMAIDs[0] + `"`:
+			return "+CCHO: 2\nOK\n", nil
+		case `AT+CCHO="` + zteESIMAIDs[1] + `"`:
+			return "+CCHO: 3\nOK\n", nil
+		case `AT+CCHO="` + zteISDR + `"`:
+			return "ERROR\n", errExternalATRejected
+		case `AT+CGLA=2,22,"82E2910006BF3E035C015A"`:
+			return `+CGLA: 46,"BF3E125A10` + eidSE0 + `9000"` + "\nOK\n", nil
+		case `AT+CGLA=3,22,"83E2910006BF3E035C015A"`:
+			return `+CGLA: 46,"BF3E125A10` + eidSE1 + `9000"` + "\nOK\n", nil
+		case `AT+CGLA=2,8,"82E29100"`:
+			return `+CGLA: 4,"9000"` + "\nOK\n", nil
+		case "AT+CCHC=2", "AT+CCHC=3":
+			return "OK\n", nil
+		default:
+			return "", fmt.Errorf("unexpected AT command %q", command)
+		}
+	}
+
+	u := &webUI{
+		zteB14:   true,
+		lpacPath: lpac,
+		command: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if len(args) >= 2 && strings.HasPrefix(args[1], "AT+") {
+				out, err := atReply(args[1])
+				return []byte(out), err
+			}
+			for _, arg := range args {
+				if idx := strings.Index(arg, "AT+"); idx >= 0 {
+					cmd := strings.Trim(strings.Fields(arg[idx:])[0], "'\"")
+					out, err := atReply(cmd)
+					return []byte(out), err
+				}
+			}
+			return nil, fmt.Errorf("unexpected system command %s %v", name, args)
+		},
+	}
+
+	// Test 1: list notifications across SE0 + SE1 on external bridge & auto-clean enable/disable
+	items0, err := u.listESIMNotificationsOnModem(t.Context(), esimAPDU{aid: zteESIMAIDs[0], external: func(_ context.Context, cmd string) (string, error) {
+		return atReply(cmd)
+	}}, eidSE0)
+	if err != nil {
+		t.Fatalf("listESIMNotificationsOnModem(SE0) error = %v", err)
+	}
+	if len(items0) != 3 {
+		t.Fatalf("len(items0) = %d, want 3 (seq 12 auto-cleaned, seq 14 kept after failed clean): %v", len(items0), items0)
+	}
+	if items0[0]["seqNumber"] != int64(15) || items0[0]["canRetry"] != false || items0[0]["se"] != 1 ||
+		items0[1]["seqNumber"] != int64(14) || items0[1]["event"] != "disable" || items0[1]["canRetry"] != true ||
+		items0[2]["seqNumber"] != int64(9) || items0[2]["iccid"] != iccid || items0[2]["event"] != "delete" {
+		t.Fatalf("unexpected mapped items: %+v", items0)
+	}
+
+	// Test 2: retry notification without address fails, valid notification succeeds
+	bridge0 := esimAPDU{aid: zteESIMAIDs[0], external: func(_ context.Context, cmd string) (string, error) {
+		return atReply(cmd)
+	}}
+	if _, err := u.manageESIMNotification(t.Context(), bridge0, eidSE0, "notification-retry", 15); err == nil {
+		t.Fatal("retried notification with empty SM-DP+ address")
+	}
+	if _, err := u.manageESIMNotification(t.Context(), bridge0, eidSE0, "notification-retry", 999); err == nil {
+		t.Fatal("retried nonexistent notification sequence")
+	}
+	retried, err := u.manageESIMNotification(t.Context(), bridge0, eidSE0, "notification-retry", 9)
+	if err != nil || retried["notice"] != "通知已重新发送" {
+		t.Fatalf("retry seq 9 failed: %v, %v", retried, err)
+	}
+
+	// Test 3: remove notification requires confirmation, verifies via card readback, and deduplicates receipt
+	if _, err := u.esim(t.Context(), object{"action": "notification-remove", "slot": "0", "aid": zteESIMAIDs[0], "eid": eidSE0, "seqNumber": 15}); err == nil {
+		t.Fatal("removed notification without confirmation")
+	}
+	removeInput := object{
+		"action":    "notification-remove",
+		"requestID": "fedcba9876543210fedcba9876543210",
+		"seqNumber": 15,
+	}
+	removed, err := u.esimReceipts.apply(t.Context(), removeInput, func(opCtx context.Context, _ object) (object, error) {
+		return u.manageESIMNotification(opCtx, bridge0, eidSE0, "notification-remove", 15)
+	})
+	if err != nil || removed["notificationResult"] != "verified" || len(removed["notifications"].([]object)) != 2 {
+		t.Fatalf("remove seq 15 readback failed: %v, %v", removed, err)
+	}
+	replayed, err := u.esimReceipts.apply(t.Context(), removeInput, func(context.Context, object) (object, error) {
+		t.Fatal("replayed notification-remove executed twice")
+		return nil, nil
+	})
+	if err != nil || replayed["notificationResult"] != "verified" {
+		t.Fatalf("replayed receipt mismatch: %v, %v", replayed, err)
+	}
+
+	// Verify SE1 host:port validation works for notification-list
+	items1, err := u.listESIMNotificationsOnModem(t.Context(), esimAPDU{aid: zteESIMAIDs[1], external: func(_ context.Context, cmd string) (string, error) {
+		return atReply(cmd)
+	}}, eidSE1)
+	if err != nil || len(items1) != 1 || items1[0]["canRetry"] != true || items1[0]["se"] != 2 {
+		t.Fatalf("SE1 host:port notification failed: %v, %v", items1, err)
+	}
+}
+
 func TestDownloadedESIMProfileRequiresNewMatchingICCID(t *testing.T) {
 	const existing, expected, unrelated = "89860012345678901234", "89860012345678901235", "89860012345678901236"
 	before := []object{{"iccid": existing}}
