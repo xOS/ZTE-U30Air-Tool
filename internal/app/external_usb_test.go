@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -373,6 +375,69 @@ esac
 	}}, eidSE1)
 	if err != nil || len(items1) != 1 || items1[0]["canRetry"] != true || items1[0]["se"] != 2 {
 		t.Fatalf("SE1 host:port notification failed: %v, %v", items1, err)
+	}
+}
+
+func TestESIMHTTPTrustsGSMARootCIAndRejectsUntrusted(t *testing.T) {
+	pool := esimRootCAs()
+	rest := esimRootCIPEM
+	parsed := 0
+	foundGSMARSP2 := false
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			t.Fatalf("parse embedded GSMA Root CI cert %d: %v", parsed, err)
+		}
+		parsed++
+		if strings.Contains(cert.Subject.CommonName, "GSM Association - RSP2 Root CI1") {
+			foundGSMARSP2 = true
+			if _, err := cert.Verify(x509.VerifyOptions{Roots: pool, CurrentTime: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)}); err != nil {
+				t.Fatalf("GSMA RSP2 Root CI1 did not verify against esimRootCAs: %v", err)
+			}
+		}
+	}
+	if parsed < 7 || !foundGSMARSP2 {
+		t.Fatalf("unexpected embedded GSMA Root CI count=%d foundGSMARSP2=%v", parsed, foundGSMARSP2)
+	}
+
+	if got := validESIMNotificationHost(" rsp-3098.idemia.io "); got != "rsp-3098.idemia.io" {
+		t.Fatalf("validESIMNotificationHost space trim = %q", got)
+	}
+	if got := validESIMNotificationHost("smdp .orange.pl"); got != "smdp.orange.pl" {
+		t.Fatalf("validESIMNotificationHost embedded space = %q", got)
+	}
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/gsma/rsp2/es9plus/handleNotification" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer tlsSrv.Close()
+	srvAddr := tlsSrv.Listener.Addr().(*net.TCPAddr)
+
+	// Dialer returning loopback IP must be blocked by SSRF public-IP check.
+	privateDial := func(_ context.Context, network, _ string) (net.Conn, error) {
+		return net.Dial(network, srvAddr.String())
+	}
+	srvPool := x509.NewCertPool()
+	srvPool.AddCert(tlsSrv.Certificate())
+	blocked := esimHTTPRequest(t.Context(), "rsp.example.com", object{
+		"url":     "https://rsp .example.com/gsma/rsp2/es9plus/handleNotification",
+		"tx":      hex.EncodeToString([]byte(`{}`)),
+		"headers": []any{"Content-Type: application/json", "User-Agent: gsma-rsp-lpad", "X-Admin-Protocol: gsma/rsp/v2.2.0"},
+	}, srvPool, privateDial)
+	if stockInt(blocked, "rcode") != 0 {
+		t.Fatalf("expected private/loopback remote addr to be rejected, got %v", blocked)
 	}
 }
 

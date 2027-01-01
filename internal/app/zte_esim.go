@@ -5,6 +5,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	_ "embed"
 	"encoding/asn1"
 	"encoding/hex"
 	"encoding/json"
@@ -221,13 +224,36 @@ func (a *esimAPDU) reply(ctx context.Context, request object) object {
 	return fail
 }
 
-func esimHTTP(ctx context.Context, host string, input object) object {
+//go:embed assets/esim/gsma-root-ci.pem
+var esimRootCIPEM []byte
+
+var esimRootCAs = sync.OnceValue(func() *x509.CertPool {
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	pool.AppendCertsFromPEM(esimRootCIPEM)
+	return pool
+})
+
+func (u *webUI) esimHTTP(ctx context.Context, host string, input object) object {
+	var externalDial func(context.Context, string, string) (net.Conn, error)
+	if u != nil {
+		if ext := u.externalHTTP.Load(); ext != nil && ext.DialContext != nil {
+			externalDial = ext.DialContext
+		}
+	}
+	return esimHTTPRequest(ctx, host, input, esimRootCAs(), externalDial)
+}
+
+func esimHTTPRequest(ctx context.Context, host string, input object, rootCAs *x509.CertPool, externalDial func(context.Context, string, string) (net.Conn, error)) object {
 	fail := object{"rcode": 0, "rx": ""}
 	payload, err := hex.DecodeString(stockText(input, "tx"))
 	if err != nil {
 		return fail
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, stockText(input, "url"), bytes.NewReader(payload))
+	rawURL := strings.ReplaceAll(strings.TrimSpace(stockText(input, "url")), " ", "")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(payload))
 	if err != nil || req.URL.Scheme != "https" || !strings.EqualFold(req.URL.Host, host) || req.URL.User != nil ||
 		!strings.HasPrefix(req.URL.EscapedPath(), "/gsma/rsp2/es9plus/") {
 		return fail
@@ -238,25 +264,44 @@ func esimHTTP(ctx context.Context, host string, input object) object {
 			req.Header.Set(name, strings.TrimSpace(value))
 		}
 	}
-	client := http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			name, port, err := net.SplitHostPort(address)
+	dialPublic := func(ctx context.Context, network, address string) (net.Conn, error) {
+		if externalDial != nil {
+			conn, err := externalDial(ctx, network, address)
 			if err != nil {
 				return nil, err
 			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, name)
-			if err != nil {
-				return nil, err
+			if addr, ok := conn.RemoteAddr().(*net.TCPAddr); !ok || !addr.IP.IsGlobalUnicast() || addr.IP.IsPrivate() {
+				_ = conn.Close()
+				return nil, errors.New("SM-DP+ 无可用公网地址")
 			}
-			for _, ip := range ips {
-				if ip.IP.IsGlobalUnicast() && !ip.IP.IsPrivate() {
-					if conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port)); err == nil {
-						return conn, nil
-					}
+			return conn, nil
+		}
+		name, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range ips {
+			if ip.IP.IsGlobalUnicast() && !ip.IP.IsPrivate() {
+				if conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port)); err == nil {
+					return conn, nil
 				}
 			}
-			return nil, errors.New("SM-DP+ 无可用公网地址")
-		}}}
+		}
+		return nil, errors.New("SM-DP+ 无可用公网地址")
+	}
+	client := http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: rootCAs},
+			DialContext:       dialPublic,
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fail
@@ -271,7 +316,7 @@ func esimHTTP(ctx context.Context, host string, input object) object {
 }
 
 func validESIMNotificationHost(address string) string {
-	address = strings.TrimSpace(address)
+	address = strings.ReplaceAll(strings.TrimSpace(address), " ", "")
 	if address == "" || strings.ContainsFunc(address, unicode.IsControl) {
 		return ""
 	}
@@ -1363,7 +1408,7 @@ func (u *webUI) listESIMNotificationsOnModem(ctx context.Context, bridge esimAPD
 	items, _ := data["notifications"].([]object)
 	cleaned := map[int64]bool{}
 	if ctx.Err() == nil {
-		cleanCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		cleanCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		tried := 0
 		for _, item := range items {
 			event := stockText(item, "event")
@@ -1403,7 +1448,7 @@ func (u *webUI) listESIMNotificationsOnModem(ctx context.Context, bridge esimAPD
 }
 
 func (u *webUI) listSlotESIMNotifications(ctx context.Context, slot int) (object, error) {
-	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	run := u.runner()
 	seen := map[string]bool{}
@@ -1516,8 +1561,10 @@ func (u *webUI) externalESIM(ctx context.Context, input object, action, host str
 	isNotification := action == "notification-list" || action == "notification-retry" || action == "notification-remove"
 	reading := action == "" || action == "list"
 	limit := 100 * time.Second
-	if reading || action == "notification-list" {
+	if reading {
 		limit = 23 * time.Second
+	} else if action == "notification-list" {
+		limit = 32 * time.Second
 	} else if action == "download" {
 		limit = 165 * time.Second
 	} else if action == "delete" || action == "notification-retry" || action == "notification-remove" {
@@ -1876,7 +1923,7 @@ func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, arg
 			limit = 120 * time.Second
 		}
 	} else if autoClean {
-		limit = 6 * time.Second
+		limit = 9 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
@@ -1921,7 +1968,7 @@ func (u *webUI) runESIMOnModem(ctx context.Context, a esimAPDU, host string, arg
 			}
 			reply = a.reply(ctx, payload)
 		case "http":
-			reply = esimHTTP(ctx, host, payload)
+			reply = u.esimHTTP(ctx, host, payload)
 			if lastStep != "es9p_cancel_session" {
 				httpStatus = stockInt(reply, "rcode")
 			}

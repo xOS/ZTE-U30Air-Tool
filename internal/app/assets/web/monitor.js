@@ -6266,7 +6266,7 @@ function openESIMNotificationsDialog({heading, getCards, call}) {
     if (showFeedback) showSaveResult(feedback, 'pending', '', '读取通知');
     render();
     try {
-      const result = await call('notification-list', {}, 35000);
+      const result = await call('notification-list', {}, 42000);
       if (!dialog.open) return;
       items = Array.isArray(result.notifications) ? result.notifications : [];
       partial = Boolean(result.partial);
